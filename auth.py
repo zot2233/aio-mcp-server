@@ -159,7 +159,9 @@ class OAuthManager:
         exp = rec.get("expires_at")
         now = time.time()
         left = None if exp is None else int(exp - now)
-        if exp is not None and left is not None and left <= 0 and not rec.get("refresh_ref"):
+        if rec.get("state") == "needs_reauth":
+            st = "needs_reauth"
+        elif exp is not None and left is not None and left <= 0 and not rec.get("refresh_ref"):
             st = "needs_reauth"
         elif exp is not None and left is not None and left <= 300:
             st = "expiring"

@@ -39,7 +39,12 @@ cp upstreams.json process_tools.json ~/.config/aisandbox/aio-mcp/
 # headless server
 python3 server.py --config ~/.config/aisandbox/aio-mcp/upstreams.json \
   --socket ~/.config/aisandbox/aio-mcp/server.sock
+
+# or install/update the launchd service under the current user
+./deploy.sh
 ```
+
+`deploy.sh` backs up the previous deployed files to `~/.Trash`, copies the hub modules and configuration, and restarts `com.aisandbox.aio-mcp`. The launch agent keeps the server alive across crashes and logins.
 
 The default socket is `~/.config/aisandbox/aio-mcp/server.sock`. The directory is created with mode `700`, the socket with mode `600`.
 
@@ -97,6 +102,20 @@ Each upstream has a `queue` block:
 
 Defaults in this repo: mixed read/write upstreams (`desktop-commander`, `motrix`, `sop-minimal-fix`, `github`) use `fifo`; the exclusive GUI upstreams (`title-refresh`, `kimi-cu-browser`) use `fifo` with low priority; the pure search upstream (`everything-search`) uses `limit` with `max_concurrency: 4`.
 
+Measured latency (5 calls each, single client) and queue stress (8 concurrent 0.4 s calls against a local mock):
+
+| Upstream / mode | p50 | p95 | Observed max concurrency |
+| --- | --- | --- | --- |
+| github | 0.69 s | 1.58 s | fifo → 1 |
+| everything-search | 0.05 s | 0.24 s | limit 4 → 4 |
+| desktop-commander | 0.01 s | 0.03 s | fifo → 1 |
+| `off` mock | 0.41 s total | — | 8 |
+| `fifo` mock | 3.27 s total | — | 1 |
+| `limit 2` mock | 1.63 s total | — | 2 |
+| `limit 4` mock | 0.82 s total | — | 4 |
+
+`limit 1` behaves identically to `fifo` (max concurrency 1). Stateful or rate-limited servers stay serial even when their latency is low; only stateless query servers get `limit`.
+
 Progress notifications include `mode`, `position`, `eta_sec` (sliding p50), `eta_p95_sec` and `cancellable`. Queued jobs can be cancelled with `aio_cancel`; `aio_task_status` and `aio_queue_stats` expose state and latency quantiles.
 
 ## OAuth
@@ -125,6 +144,15 @@ open build/AIOMCPManager.app
 ```
 
 The GUI uses the official `glassEffect` API from the macOS 27 SDK. Features: upstream list and status, grouped tool inventory, queue mode/concurrency editor, enable/disable, log viewer, connection address and token copy (token goes to the clipboard without being rendered), OAuth authorize/re-authorize/revoke.
+
+The GUI talks to the same Unix socket as the stdio shim and uses the `admin/*` JSON-RPC methods:
+
+- `admin/status`, `admin/tools`, `admin/logs`, `admin/info`
+- `admin/set_queue`, `admin/set_enabled` (changes persist to `upstreams.json`)
+- `admin/oauth_status`, `admin/oauth_begin`, `admin/oauth_revoke`
+- `admin/http_token_copy` (same-uid socket only; never logged or displayed)
+
+Close the GUI at any time; the launchd service keeps running. `AIO_MCP_SOCK` overrides the socket path for both the shim and the GUI.
 
 ## Layout
 
