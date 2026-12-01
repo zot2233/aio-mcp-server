@@ -157,11 +157,12 @@ Close the GUI at any time; the launchd service keeps running. `AIO_MCP_SOCK` ove
 ## Verified behavior
 
 - Queue modes with 8 concurrent calls: `off` → max 8 in flight; `fifo` and `limit 1` → 1; `limit 2` → 2; `limit 4` → 4.
-- HTTP transport: missing or wrong Bearer token → `401` with `WWW-Authenticate: Bearer realm="aio-mcp"`; correct token → `200` and tool list.
+- HTTP transport: missing or wrong Bearer token → `401` with `WWW-Authenticate: Bearer realm="aio-mcp"`; correct token → `200` and tool list. Both downstream `/mcp` (streamable-http) and `/sse` + `/messages` (SSE) initialized, listed tools and completed a real `tools/call`.
 - Upstream transports: `stdio`, `sse` and `streamable-http` each started, listed tools and completed a real `tools/call`.
 - OAuth with a local provider: authorization, no-cache re-resolution, auto-refresh, refresh failure, no-refresh-token expiry, bad state and token-endpoint 500 all produced the expected state.
 - Isolated three-round dry run against a mock upstream: read-only, writes confined to a temp root, invalid arguments, timeout and mid-call crash. Errors came back structured; other upstreams stayed usable; the crashed upstream recovered.
 - `kill -9` on the launchd service: process respawned and the tool list returned to the full count.
+- GUI: the built macOS 27 window rendered the glass panels, all 7 upstreams with live status, the selected upstream's 25 tools and its queue controls.
 
 ## Layout
 
