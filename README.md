@@ -154,6 +154,15 @@ The GUI talks to the same Unix socket as the stdio shim and uses the `admin/*` J
 
 Close the GUI at any time; the launchd service keeps running. `AIO_MCP_SOCK` overrides the socket path for both the shim and the GUI.
 
+## Verified behavior
+
+- Queue modes with 8 concurrent calls: `off` → max 8 in flight; `fifo` and `limit 1` → 1; `limit 2` → 2; `limit 4` → 4.
+- HTTP transport: missing or wrong Bearer token → `401` with `WWW-Authenticate: Bearer realm="aio-mcp"`; correct token → `200` and tool list.
+- Upstream transports: `stdio`, `sse` and `streamable-http` each started, listed tools and completed a real `tools/call`.
+- OAuth with a local provider: authorization, no-cache re-resolution, auto-refresh, refresh failure, no-refresh-token expiry, bad state and token-endpoint 500 all produced the expected state.
+- Isolated three-round dry run against a mock upstream: read-only, writes confined to a temp root, invalid arguments, timeout and mid-call crash. Errors came back structured; other upstreams stayed usable; the crashed upstream recovered.
+- `kill -9` on the launchd service: process respawned and the tool list returned to the full count.
+
 ## Layout
 
 - `server.py` — hub daemon, queue scheduler, tool aggregation, admin RPC.
