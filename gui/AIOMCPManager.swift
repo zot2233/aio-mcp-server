@@ -112,7 +112,9 @@ final class HubClient: ObservableObject {
             buffer.append(contentsOf: buf[0..<n])
             drain()
         }
+        let old = fd
         fd = -1
+        if old >= 0 { close(old) }
         DispatchQueue.main.async {
             self.connected = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.connect() }
