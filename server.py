@@ -30,9 +30,10 @@ import http_transport
 
 HOME = os.path.expanduser("~")
 BASE = os.path.dirname(os.path.abspath(__file__))
+VERSION = "0.1.0"
 DEFAULT_CONFIG = os.path.join(BASE, "upstreams.json")
 DEFAULT_SOCK = os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock")
-FALLBACK_LOG_DIR = os.path.join(HOME, ".config/aisandbox/aio-mcp-logs")
+FALLBACK_LOG_DIR = os.path.join(HOME, ".config/aisandbox/aio-mcp/logs")
 FALLBACK_PROC = os.path.join(BASE, "process_tools.json")
 # 独占上游：会摸前台/GUI，忙时直接拒斥，不排队
 EXCLUSIVE_UPSTREAMS = {"kimi-cu-browser", "title-refresh"}
@@ -324,7 +325,7 @@ class Upstream:
         self._rpc("initialize", {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "aio-mcp", "version": "2.1"},
+            "clientInfo": {"name": "aio-mcp", "version": VERSION},
         }, timeout=self.start_timeout)
         self._write({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
         msg = self._rpc("tools/list", {}, timeout=self.start_timeout)
@@ -1118,7 +1119,7 @@ class AioServer:
             send({"jsonrpc": "2.0", "id": mid, "result": {
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "aio-mcp-server", "version": "0.1.0"},
+                "serverInfo": {"name": "aio-mcp-server", "version": VERSION},
             }})
         elif method in ("notifications/initialized", "notifications/cancelled"):
             return
@@ -1185,7 +1186,7 @@ class AioServer:
                 "upstreams": ups, "oauth": oauth,
                 "tools_total": len(self.tools_list()),
                 "macos": released.get("macos"),
-                "server_version": "0.1.0",
+                "server_version": VERSION,
             }
         if method == "admin/tools":
             groups = {}
@@ -1378,7 +1379,7 @@ class AioServer:
 
     # ---------- 生命周期 ----------
     def start(self):
-        self.logger.log(f"server start pid={os.getpid()} socket={self.sock_path} version=2.1 "
+        self.logger.log(f"server start pid={os.getpid()} socket={self.sock_path} version={VERSION} "
                         f"upstreams={len(self.upstreams)} process_tools="
                         f"{'on' if self.proc_routes else 'off'}")
         for u in self.upstreams:

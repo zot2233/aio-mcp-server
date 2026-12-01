@@ -27,7 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     contentRect: NSRect(x: 0, y: 0, width: 1000, height: 640),
                     styleMask: [.titled, .closable, .miniaturizable, .resizable],
                     backing: .buffered, defer: false)
-                win.title = "All-in-One MCP"
+                win.title = "AIO MCP"
                 win.contentView = NSHostingView(rootView: ContentView())
                 win.center()
                 win.makeKeyAndOrderFront(nil)
@@ -46,7 +46,7 @@ struct AIOMCPManagerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup("All-in-One MCP") {
+        WindowGroup("AIO MCP") {
             ContentView()
         }
         .windowStyle(.hiddenTitleBar)

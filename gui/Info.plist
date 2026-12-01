@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>All-in-One MCP</string>
+    <string>AIO MCP</string>
     <key>CFBundleDisplayName</key>
-    <string>All-in-One MCP</string>
+    <string>AIO MCP</string>
     <key>CFBundleIdentifier</key>
     <string>com.aisandbox.aio-mcp-manager</string>
     <key>CFBundleExecutable</key>

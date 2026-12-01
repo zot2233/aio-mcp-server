@@ -1,8 +1,8 @@
-# All-in-One MCP
+# AIO MCP
 
 **One MCP server for all your MCP servers**
 
-All-in-One MCP (AIO MCP) is a local MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one endpoint, merges their tools, and exposes them to Claude, Cursor, Trae, Qoder, WorkBuddy and any other MCP client. It is also a practical MCP manager: queue policies, OAuth, logs and tool inventory live in one place.
+AIO MCP is a local MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one endpoint, merges their tools, and exposes them to Claude, Cursor, Trae, Qoder, WorkBuddy and any other MCP client. It is also a practical MCP manager: queue policies, OAuth, logs and tool inventory live in one place.
 
 ## Why
 
@@ -10,7 +10,7 @@ Most MCP clients want their own server entries, their own credentials and their 
 
 ## Features
 
-- **MCP gateway / aggregator**: merges `tools/list` from every upstream; name conflicts get a stable prefix and a recorded mapping.
+- **MCP gateway / aggregator**: merges `tools/list` from every upstream; name conflicts get a stable prefix and a recorded mapping. The default install exposes **127 tools**: 85 upstream, 39 process and 3 native (`aio_cancel`, `aio_task_status`, `aio_queue_stats`).
 - **MCP proxy with queue policies**: per-upstream `off`, `fifo` or `limit` with configurable concurrency, timeout and priority.
 - **Local-first auth**: IDE connects over a Unix domain socket (directory `700`, socket `600`, kernel peer-uid check). No token in IDE config.
 - **OAuth 2.1 + PKCE**: the hub is the OAuth client. Authorization-code with loopback callback, refresh tokens in the macOS Keychain, automatic refresh before expiry.
@@ -100,7 +100,9 @@ Each upstream has a `queue` block:
 | `fifo` | Strictly serial per upstream | stateful or read/write mixed servers |
 | `limit` | At most N concurrent | stateless queries that tolerate parallelism |
 
-Defaults in this repo: mixed read/write upstreams (`desktop-commander`, `motrix`, `sop-minimal-fix`, `github`) use `fifo`; the exclusive GUI upstreams (`title-refresh`, `kimi-cu-browser`) use `fifo` with low priority; the pure search upstream (`everything-search`) uses `limit` with `max_concurrency: 4`.
+Defaults in this repo: mixed read/write upstreams (`desktop-commander`, `motrix`, `sop-minimal-fix`, `github`) use `fifo`; the exclusive GUI upstreams (`title-refresh`, `kimi-cu-browser`) use `fifo` with low priority; the pure search upstream (`everything-search`) uses `limit` with `max_concurrency: 4`; process tools use `process_concurrency: 4`.
+
+There is **no global concurrency cap and no queue-length cap**. Limits are per upstream (`max_concurrency`) or per process pool (`process_concurrency`), and queued jobs are unbounded. A `limit` value applies only to that upstream; it does not throttle the hub.
 
 Measured latency (5 calls each, single client) and queue stress (8 concurrent 0.4 s calls against a local mock):
 

@@ -204,7 +204,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "square.stack.3d.up")
-                Text("All-in-One MCP").font(.headline)
+                Text("AIO MCP").font(.headline)
             }
             .padding(.top, 8)
 
@@ -270,7 +270,7 @@ struct ContentView: View {
         } else {
             VStack(spacing: 14) {
                 Image(systemName: "wand.and.stars").font(.system(size: 44))
-                Text("All-in-One MCP").font(.largeTitle.bold())
+                Text("AIO MCP").font(.largeTitle.bold())
                 Text("One MCP server for all your MCP servers")
                     .foregroundStyle(.secondary)
                 if let s = status {
