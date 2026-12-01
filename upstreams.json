@@ -1,0 +1,88 @@
+{
+  "http": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 8787,
+    "token_ref": "keychain://aio-mcp/http-token"
+  },
+  "settings": {
+    "wait_limit_sec": 60,
+    "default_eta_sec": 8,
+    "start_timeout_sec": 30,
+    "restart_backoff_sec": 3,
+    "process_concurrency": 4,
+    "process_tools_enabled": true,
+    "process_manifest": "process_tools.json",
+    "log_dir": "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/logs/aio-mcp",
+    "log_keep_days": 14,
+    "log_max_total_mb": 50
+  },
+  "upstreams": [
+    {
+      "name": "desktop-commander",
+      "prefix": "desktop_commander_",
+      "command": "~/.local/node/bin/node",
+      "args": ["~/.local/node/lib/node_modules/@wonderwhy-er/desktop-commander/dist/index.js"],
+      "timeout_sec": 180,
+      "enabled": true,
+      "queue": {"mode": "fifo", "max_concurrency": 1, "timeout_sec": 60, "priority": 60}
+    },
+    {
+      "name": "motrix",
+      "prefix": "motrix_",
+      "command": "~/.local/aria2-mcp-venv/bin/python",
+      "args": ["~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/tools/motrix-mcp/server.py"],
+      "timeout_sec": 180,
+      "enabled": true,
+      "queue": {"mode": "fifo", "max_concurrency": 1, "timeout_sec": 60, "priority": 50}
+    },
+    {
+      "name": "sop-minimal-fix",
+      "prefix": "sop_minimal_fix_",
+      "command": "~/.local/node/bin/node",
+      "args": ["~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/tools/sop-minimal-fix-mcp/server.js"],
+      "timeout_sec": 180,
+      "enabled": true,
+      "queue": {"mode": "fifo", "max_concurrency": 1, "timeout_sec": 60, "priority": 70}
+    },
+    {
+      "name": "github",
+      "prefix": "github_",
+      "command": "~/.local/bin/github-mcp-launch",
+      "args": [],
+      "timeout_sec": 180,
+      "enabled": true,
+      "queue": {"mode": "fifo", "max_concurrency": 1, "timeout_sec": 90, "priority": 40}
+    },
+    {
+      "name": "everything-search",
+      "prefix": "everything_search_",
+      "command": "~/.local/bin/uvx",
+      "args": ["--from", "mcp-server-everything-search", "mcp-server-everything-search"],
+      "timeout_sec": 180,
+      "enabled": true,
+      "queue": {"mode": "limit", "max_concurrency": 4, "timeout_sec": 30, "priority": 100}
+    },
+    {
+      "name": "title-refresh",
+      "prefix": "title_refresh_",
+      "command": "~/.local/node/bin/node",
+      "args": ["~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/tools/title-refresh-mcp/server.js"],
+      "timeout_sec": 180,
+      "enabled": true,
+      "queue": {"mode": "fifo", "max_concurrency": 1, "timeout_sec": 45, "priority": 10}
+    },
+    {
+      "name": "kimi-cu-browser",
+      "prefix": "kimi_cu_",
+      "command": "/usr/bin/python3",
+      "args": [
+        "~/.config/aisandbox/aio-mcp/kimi_cu_mcp_wrapper.py",
+        "mcp", "-s", "user", "--surface", "codeact"
+      ],
+      "timeout_sec": 180,
+      "enabled": true,
+      "queue": {"mode": "fifo", "max_concurrency": 1, "timeout_sec": 45, "priority": 10}
+    }
+  ]
+}

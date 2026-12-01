@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aio-mcp-server"
+version = "0.1.0"
+description = "One MCP server for all your MCP servers: gateway, proxy, aggregator, hub and manager."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+keywords = ["mcp", "model-context-protocol", "mcp-server", "mcp-gateway",
+            "mcp-proxy", "mcp-manager", "mcp-hub", "oauth", "macos"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+]
+
+[project.scripts]
+aio-mcp-server = "server:main"
+
+[tool.setuptools]
+py-modules = ["server", "shim", "auth", "http_transport", "probe"]

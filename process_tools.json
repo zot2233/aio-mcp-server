@@ -1,0 +1,1050 @@
+{
+  "source": "/Users/pcrzot/Library/Application Support/MacRemote/tools.json",
+  "extracted_at": "2026-12-02T00:17:08",
+  "count": 39,
+  "tools": [
+    {
+      "id": "gh_run",
+      "name": "GitHub CLI",
+      "summary": "Run GitHub CLI by passing argv directly. Repository mutations ask for approval on this Mac.",
+      "executablePath": "/opt/homebrew/bin/gh",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 45,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "jq_run",
+      "name": "jq CLI",
+      "summary": "Run jq by passing argv directly.",
+      "executablePath": "/opt/homebrew/bin/jq",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 15,
+      "outputByteLimit": 2097152,
+      "capability": "readOnly",
+      "category": "text"
+    },
+    {
+      "id": "rg_run",
+      "name": "Ripgrep CLI",
+      "summary": "Run ripgrep by passing argv directly.",
+      "executablePath": "/Applications/aisandboxlocal/bin/rg",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 20,
+      "outputByteLimit": 2097152,
+      "capability": "readOnly",
+      "category": "text"
+    },
+    {
+      "id": "ffmpeg_run",
+      "name": "FFmpeg CLI",
+      "summary": "Run FFmpeg by passing argv directly. Media conversion writes ask for approval on this Mac.",
+      "executablePath": "/Applications/aisandboxlocal/bin/ffmpeg",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 3600,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "imageProcessing"
+    },
+    {
+      "id": "uv_run",
+      "name": "UV CLI",
+      "summary": "Run uv by passing argv directly for Python package and project workflows.",
+      "executablePath": "/Users/pcrzot/.local/bin/uv",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "uvx_run",
+      "name": "UVX CLI",
+      "summary": "Run uvx by passing argv directly for Python tool execution.",
+      "executablePath": "/Users/pcrzot/.local/bin/uvx",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "git_run",
+      "name": "Git CLI",
+      "summary": "Run git by passing argv directly against local repositories, using `-C {repo}` to select the repository. `status`, `log`, `diff`, and `show` are read-only; `commit`, `push`, `reset`, `rebase`, and `clean` modify repositories or remotes.",
+      "executablePath": "/usr/bin/git",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 45,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "pandoc_run",
+      "name": "Pandoc CLI",
+      "summary": "Convert documents between Markdown, HTML, DOCX, PDF, and more by passing argv directly; conversions write output files.",
+      "executablePath": "/Applications/aisandboxlocal/bin/pandoc",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "text"
+    },
+    {
+      "id": "swift_run",
+      "name": "Swift CLI",
+      "summary": "Run Swift by passing argv directly for package, build, and script workflows.",
+      "executablePath": "/usr/bin/swift",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "xcodebuild_run",
+      "name": "xcodebuild CLI",
+      "summary": "Run xcodebuild by passing argv directly for Apple platform build workflows.",
+      "executablePath": "/usr/bin/xcodebuild",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "node_run",
+      "name": "Node CLI",
+      "summary": "Run Node.js by passing argv directly for JavaScript workflows.",
+      "executablePath": "/Users/pcrzot/.local/node/bin/node",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "npm_run",
+      "name": "npm CLI",
+      "summary": "Run npm by passing argv directly for package and script workflows.",
+      "executablePath": "/Users/pcrzot/.local/node/bin/npm",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "python3_run",
+      "name": "Python 3 CLI",
+      "summary": "Run Python 3 by passing argv directly for scripts and module workflows.",
+      "executablePath": "/Users/pcrzot/.local/bin/python3",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "ruby_run",
+      "name": "Ruby CLI",
+      "summary": "Run Ruby by passing argv directly for scripts and developer workflows.",
+      "executablePath": "/usr/bin/ruby",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "perl_run",
+      "name": "Perl CLI",
+      "summary": "Run Perl by passing argv directly for scripts and text workflows.",
+      "executablePath": "/usr/bin/perl",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "curl_run",
+      "name": "Curl CLI",
+      "summary": "Run curl by passing argv directly for HTTP requests. Each call needs host approval unless the user has marked this tool Always Allowed; requests can reach any host, so include the full URL and method in the argv for the approval prompt.",
+      "executablePath": "/usr/bin/curl",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 45,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "utilities"
+    },
+    {
+      "id": "rsync_run",
+      "name": "Rsync CLI",
+      "summary": "Run rsync by passing argv directly to copy or mirror files locally or to remote hosts. `--delete` and overwrites destroy data at the destination; each call needs host approval unless the user has marked this tool Always Allowed.",
+      "executablePath": "/usr/bin/rsync",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "filesystem"
+    },
+    {
+      "id": "sqlite3_run",
+      "name": "SQLite CLI",
+      "summary": "Run sqlite3 by passing argv directly for database inspection and mutation workflows.",
+      "executablePath": "/usr/bin/sqlite3",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "developer"
+    },
+    {
+      "id": "shortcuts_run",
+      "name": "Shortcuts CLI",
+      "summary": "Run Shortcuts by passing argv directly. Running shortcuts may trigger app, Automation, and data-access prompts.",
+      "executablePath": "/usr/bin/shortcuts",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "utilities"
+    },
+    {
+      "id": "osascript_run",
+      "name": "AppleScript CLI",
+      "summary": "Run osascript by passing argv directly for AppleScript and JavaScript for Automation workflows.",
+      "executablePath": "/usr/bin/osascript",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "utilities"
+    },
+    {
+      "id": "automator_run",
+      "name": "Automator CLI",
+      "summary": "Run Automator by passing argv directly for local automation workflows.",
+      "executablePath": "/usr/bin/automator",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "utilities"
+    },
+    {
+      "id": "screencapture_run",
+      "name": "Screen Capture CLI",
+      "summary": "Run screencapture by passing argv directly for screenshot workflows.",
+      "executablePath": "/usr/sbin/screencapture",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 60,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "imageProcessing"
+    },
+    {
+      "id": "mdfind_run",
+      "name": "Spotlight Search CLI",
+      "summary": "Run mdfind by passing argv directly for Spotlight metadata search.",
+      "executablePath": "/usr/bin/mdfind",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 20,
+      "outputByteLimit": 2097152,
+      "capability": "readOnly",
+      "category": "filesystem"
+    },
+    {
+      "id": "mdls_run",
+      "name": "Metadata CLI",
+      "summary": "Run mdls by passing argv directly for Spotlight metadata inspection.",
+      "executablePath": "/usr/bin/mdls",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 20,
+      "outputByteLimit": 2097152,
+      "capability": "readOnly",
+      "category": "filesystem"
+    },
+    {
+      "id": "qlmanage_run",
+      "name": "Quick Look CLI",
+      "summary": "Run qlmanage by passing argv directly for Quick Look inspection and thumbnail workflows.",
+      "executablePath": "/usr/bin/qlmanage",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 30,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "filesystem"
+    },
+    {
+      "id": "textutil_run",
+      "name": "Textutil CLI",
+      "summary": "Run textutil by passing argv directly for document conversion and inspection workflows.",
+      "executablePath": "/usr/bin/textutil",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 30,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "text"
+    },
+    {
+      "id": "pdftotext_extract",
+      "name": "PDF Extract Text",
+      "summary": "Extract plain text from a PDF to stdout.",
+      "executablePath": "/Users/pcrzot/.zcode/preinstalled-tools/production/bin/pdftotext",
+      "argumentPattern": [
+        "{path}",
+        "-"
+      ],
+      "parameters": [
+        {
+          "kind": "string",
+          "maximumLength": 1024,
+          "name": "path",
+          "required": true,
+          "title": "Path"
+        }
+      ],
+      "timeoutSeconds": 30,
+      "outputByteLimit": 2097152,
+      "capability": "readOnly",
+      "category": "text"
+    },
+    {
+      "id": "pdfinfo_info",
+      "name": "PDF Info",
+      "summary": "Return page count, dimensions, and metadata for a PDF.",
+      "executablePath": "/Users/pcrzot/.zcode/preinstalled-tools/production/bin/pdfinfo",
+      "argumentPattern": [
+        "{path}"
+      ],
+      "parameters": [
+        {
+          "kind": "string",
+          "maximumLength": 1024,
+          "name": "path",
+          "required": true,
+          "title": "Path"
+        }
+      ],
+      "timeoutSeconds": 10,
+      "outputByteLimit": 524288,
+      "capability": "readOnly",
+      "category": "text"
+    },
+    {
+      "id": "gh_repo_view",
+      "name": "GitHub Repo View",
+      "summary": "Return selected GitHub repository metadata as JSON.",
+      "executablePath": "/opt/homebrew/bin/gh",
+      "argumentPattern": [
+        "repo",
+        "view",
+        "{repository}",
+        "--json",
+        "nameWithOwner,description,url,isPrivate,defaultBranchRef"
+      ],
+      "parameters": [
+        {
+          "kind": "string",
+          "maximumLength": 1024,
+          "name": "repository",
+          "required": true,
+          "title": "Repository"
+        }
+      ],
+      "timeoutSeconds": 15,
+      "outputByteLimit": 1048576,
+      "capability": "readOnly",
+      "category": "developer"
+    },
+    {
+      "id": "jq_file",
+      "name": "jq File",
+      "summary": "Apply a jq filter to a JSON file.",
+      "executablePath": "/opt/homebrew/bin/jq",
+      "argumentPattern": [
+        "{filter}",
+        "{path}"
+      ],
+      "parameters": [
+        {
+          "kind": "string",
+          "maximumLength": 512,
+          "name": "filter",
+          "required": true,
+          "title": "Filter"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1024,
+          "name": "path",
+          "required": true,
+          "title": "Path"
+        }
+      ],
+      "timeoutSeconds": 10,
+      "outputByteLimit": 2097152,
+      "capability": "readOnly",
+      "category": "text"
+    },
+    {
+      "id": "rg_search",
+      "name": "Ripgrep Search",
+      "summary": "Search files with ripgrep using smart case and line numbers.",
+      "executablePath": "/Applications/aisandboxlocal/bin/rg",
+      "argumentPattern": [
+        "--line-number",
+        "--smart-case",
+        "{pattern}",
+        "{path}"
+      ],
+      "parameters": [
+        {
+          "kind": "string",
+          "maximumLength": 512,
+          "name": "pattern",
+          "required": true,
+          "title": "Pattern"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1024,
+          "name": "path",
+          "required": true,
+          "title": "Path"
+        }
+      ],
+      "timeoutSeconds": 20,
+      "outputByteLimit": 2097152,
+      "capability": "readOnly",
+      "category": "text"
+    },
+    {
+      "id": "utilities_current_date",
+      "name": "Current Date",
+      "summary": "Return the current local timestamp.",
+      "executablePath": "/bin/date",
+      "argumentPattern": [
+        "+%Y-%m-%dT%H:%M:%S%z"
+      ],
+      "parameters": [],
+      "timeoutSeconds": 5,
+      "outputByteLimit": 65536,
+      "capability": "readOnly",
+      "category": "utilities"
+    },
+    {
+      "id": "utilities_disk_usage",
+      "name": "Disk Usage",
+      "summary": "Return mounted filesystem usage.",
+      "executablePath": "/bin/df",
+      "argumentPattern": [
+        "-h"
+      ],
+      "parameters": [],
+      "timeoutSeconds": 10,
+      "outputByteLimit": 524288,
+      "capability": "readOnly",
+      "category": "utilities"
+    },
+    {
+      "id": "utilities_uptime",
+      "name": "System Uptime",
+      "summary": "Return uptime and load averages.",
+      "executablePath": "/usr/bin/uptime",
+      "argumentPattern": [],
+      "parameters": [],
+      "timeoutSeconds": 5,
+      "outputByteLimit": 65536,
+      "capability": "readOnly",
+      "category": "utilities"
+    },
+    {
+      "id": "utilities_network_interfaces",
+      "name": "Network Interfaces",
+      "summary": "Return local network interface details.",
+      "executablePath": "/sbin/ifconfig",
+      "argumentPattern": [],
+      "parameters": [],
+      "timeoutSeconds": 10,
+      "outputByteLimit": 1048576,
+      "capability": "readOnly",
+      "category": "utilities"
+    },
+    {
+      "id": "image_info",
+      "name": "Image Info",
+      "summary": "Return dimensions and format for an image.",
+      "executablePath": "/usr/bin/sips",
+      "argumentPattern": [
+        "-g",
+        "pixelWidth",
+        "-g",
+        "pixelHeight",
+        "-g",
+        "format",
+        "{path}"
+      ],
+      "parameters": [
+        {
+          "kind": "string",
+          "maximumLength": 1024,
+          "name": "path",
+          "required": true,
+          "title": "Path"
+        }
+      ],
+      "timeoutSeconds": 10,
+      "outputByteLimit": 262144,
+      "capability": "readOnly",
+      "category": "imageProcessing"
+    },
+    {
+      "id": "image_convert_png",
+      "name": "Convert To PNG",
+      "summary": "Write a PNG copy of an input image.",
+      "executablePath": "/usr/bin/sips",
+      "argumentPattern": [
+        "-s",
+        "format",
+        "png",
+        "{input}",
+        "--out",
+        "{output}"
+      ],
+      "parameters": [
+        {
+          "kind": "string",
+          "maximumLength": 2048,
+          "name": "input",
+          "required": true,
+          "title": "Input"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 256,
+          "name": "output",
+          "required": true,
+          "title": "Output"
+        }
+      ],
+      "timeoutSeconds": 20,
+      "outputByteLimit": 524288,
+      "capability": "write",
+      "category": "imageProcessing"
+    },
+    {
+      "id": "image_resize_width",
+      "name": "Resize Width",
+      "summary": "Write a resized image copy at a target width.",
+      "executablePath": "/usr/bin/sips",
+      "argumentPattern": [
+        "--resampleWidth",
+        "{width}",
+        "{input}",
+        "--out",
+        "{output}"
+      ],
+      "parameters": [
+        {
+          "kind": "string",
+          "maximumLength": 256,
+          "name": "width",
+          "required": true,
+          "title": "Width"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 2048,
+          "name": "input",
+          "required": true,
+          "title": "Input"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 256,
+          "name": "output",
+          "required": true,
+          "title": "Output"
+        }
+      ],
+      "timeoutSeconds": 20,
+      "outputByteLimit": 524288,
+      "capability": "write",
+      "category": "imageProcessing"
+    },
+    {
+      "id": "obsidian_run",
+      "name": "Obsidian CLI",
+      "summary": "Run the Obsidian CLI by passing argv directly to read, search, and edit notes in local vaults. Requires Obsidian to be installed; vault writes modify note files on disk.",
+      "executablePath": "/usr/local/bin/obsidian",
+      "argumentPattern": [
+        "{args}"
+      ],
+      "parameters": [
+        {
+          "kind": "stringArray",
+          "name": "args",
+          "required": false,
+          "title": "Arguments"
+        },
+        {
+          "kind": "string",
+          "maximumLength": 1048576,
+          "name": "stdin",
+          "required": false,
+          "title": "Standard Input"
+        }
+      ],
+      "timeoutSeconds": 30,
+      "outputByteLimit": 2097152,
+      "capability": "destructive",
+      "category": "text"
+    }
+  ]
+}

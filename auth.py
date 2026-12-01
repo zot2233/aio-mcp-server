@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""凭据与授权：refs + records 分层，业务只拿引用，不缓存明文。
+
+- records: 非敏感元数据（provider、过期时间、状态），存 JSON，可公开读。
+- refs: 指向钥匙串条目的引用（keychain://service/account）或环境变量（env:NAME）。
+- 每次解析都重新读钥匙串，替换凭据后下一次调用立即生效，无需重启。
+- 不打印任何令牌值。
+"""
+import base64
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import threading
+import time
+import urllib.parse
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(HOME, ".config/aisandbox/aio-mcp")
+RECORDS_PATH = os.path.join(STATE_DIR, "oauth_records.json")
+
+KEYCHAIN_SERVICE = "aio-mcp"
+
+
+class CredentialError(Exception):
+    pass
+
+
+class CredentialStore:
+    """refs -> 明文，只在调用点短暂存在；不做任何跨调用缓存。"""
+
+    def __init__(self, service=KEYCHAIN_SERVICE):
+        self.service = service
+
+    # ---------- refs ----------
+    @staticmethod
+    def parse_ref(ref):
+        if not ref:
+            return None
+        if ref.startswith("keychain://"):
+            rest = ref[len("keychain://"):]
+            svc, _, acct = rest.partition("/")
+            return ("keychain", svc, acct)
+        if ref.startswith("env:"):
+            return ("env", ref[4:], "")
+        return None
+
+    def resolve(self, ref):
+        parsed = self.parse_ref(ref)
+        if not parsed:
+            raise CredentialError("invalid credential ref")
+        kind, a, b = parsed
+        if kind == "env":
+            v = os.environ.get(a)
+            if not v:
+                raise CredentialError(f"env {a} not set")
+            return v
+        return self.keychain_get(a, b)
+
+    # ---------- keychain ----------
+    def keychain_get(self, service, account):
+        try:
+            cp = subprocess.run(
+                ["security", "find-generic-password", "-a", account, "-s", service, "-w"],
+                capture_output=True, text=True, timeout=10)
+        except Exception as e:
+            raise CredentialError(f"keychain read failed: {type(e).__name__}")
+        if cp.returncode != 0:
+            raise CredentialError("keychain item not found")
+        return cp.stdout.rstrip("\n")
+
+    def keychain_set(self, service, account, value):
+        cp = subprocess.run(
+            ["security", "add-generic-password", "-U", "-a", account, "-s", service,
+             "-w", value],
+            capture_output=True, text=True, timeout=10)
+        if cp.returncode != 0:
+            raise CredentialError("keychain write failed")
+
+    def keychain_delete(self, service, account):
+        subprocess.run(
+            ["security", "delete-generic-password", "-a", account, "-s", service],
+            capture_output=True, text=True, timeout=10)
+
+    def ref_for(self, account, service=None):
+        return f"keychain://{service or self.service}/{account}"
+
+
+class OAuthRecordStore:
+    """非敏感授权记录；原子写，权限 600。"""
+
+    def __init__(self, path=RECORDS_PATH):
+        self.path = path
+        self.lock = threading.Lock()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    def all(self):
+        with self.lock:
+            return self._read()
+
+    def get(self, provider):
+        return self.all().get(provider)
+
+    def upsert(self, provider, record):
+        with self.lock:
+            data = self._read()
+            data[provider] = record
+            self._write(data)
+            return record
+
+    def remove(self, provider):
+        with self.lock:
+            data = self._read()
+            data.pop(provider, None)
+            self._write(data)
+
+    def _read(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                return json.load(f) or {}
+        except Exception:
+            return {}
+
+    def _write(self, data):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+
+
+def pkce_pair():
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(48)).decode().rstrip("=")
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    return verifier, challenge
+
+
+class OAuthManager:
+    """OAuth 2.1 授权码 + PKCE，本地回环回调；refresh token 存钥匙串。
+
+    状态：unauthorized / authorized / expiring / needs_reauth
+    """
+
+    def __init__(self, store=None, records=None):
+        self.store = store or CredentialStore()
+        self.records = records or OAuthRecordStore()
+        self.pending = {}          # state -> pkce verifier
+        self.pending_lock = threading.Lock()
+
+    # ---------- 状态 ----------
+    def status(self, provider):
+        rec = self.records.get(provider)
+        if not rec:
+            return {"provider": provider, "state": "unauthorized",
+                    "expires_at": None, "seconds_left": None,
+                    "has_refresh_token": False}
+        exp = rec.get("expires_at")
+        now = time.time()
+        left = None if exp is None else int(exp - now)
+        if exp is not None and left is not None and left <= 0 and not rec.get("refresh_ref"):
+            st = "needs_reauth"
+        elif exp is not None and left is not None and left <= 300:
+            st = "expiring"
+        else:
+            st = "authorized"
+        return {"provider": provider, "state": st, "expires_at": exp,
+                "seconds_left": left,
+                "has_refresh_token": bool(rec.get("refresh_ref")),
+                "scopes": rec.get("scopes") or []}
+
+    # ---------- 授权 ----------
+    def begin(self, provider, cfg):
+        """生成授权 URL；调用方负责打开浏览器，回调由 wait_callback 接收。"""
+        verifier, challenge = pkce_pair()
+        state = secrets.token_urlsafe(24)
+        with self.pending_lock:
+            self.pending[state] = {"verifier": verifier, "cfg": cfg}
+        redirect_uri = cfg["redirect_uri"]
+        params = {
+            "response_type": "code",
+            "client_id": cfg["client_id"],
+            "redirect_uri": redirect_uri,
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+        if cfg.get("scopes"):
+            params["scope"] = " ".join(cfg["scopes"])
+        url = cfg["authorize_url"] + ("&" if "?" in cfg["authorize_url"] else "?") \
+            + urllib.parse.urlencode(params)
+        return {"authorize_url": url, "state": state, "redirect_uri": redirect_uri}
+
+    def finish(self, provider, code, state):
+        with self.pending_lock:
+            entry = self.pending.pop(state, None)
+        if not entry:
+            raise CredentialError("unknown or expired state")
+        cfg = entry["cfg"]
+        data = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": cfg["client_id"],
+            "redirect_uri": cfg["redirect_uri"],
+            "code_verifier": entry["verifier"],
+        }).encode()
+        tok = self._token_request(cfg["token_url"], data, cfg.get("client_secret_ref"))
+        self._save_tokens(provider, cfg, tok)
+        return self.status(provider)
+
+    def refresh(self, provider):
+        rec = self.records.get(provider)
+        if not rec or not rec.get("refresh_ref"):
+            rec = dict(rec or {})
+            rec["state"] = "needs_reauth"
+            raise CredentialError("no refresh token; re-authorization required")
+        refresh_token = self.store.resolve(rec["refresh_ref"])
+        cfg = rec.get("cfg") or {}
+        data = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": cfg.get("client_id", ""),
+        }).encode()
+        try:
+            tok = self._token_request(cfg["token_url"], data)
+        except Exception:
+            rec["state"] = "needs_reauth"
+            self.records.upsert(provider, rec)
+            raise
+        self._save_tokens(provider, cfg, tok)
+        return self.status(provider)
+
+    def access_token(self, provider):
+        """每次调用重新解析；临近过期自动刷新。不返回给日志。"""
+        st = self.status(provider)
+        if st["state"] == "unauthorized":
+            raise CredentialError("not authorized")
+        if st["state"] == "needs_reauth":
+            raise CredentialError("re-authorization required")
+        if st["state"] == "expiring":
+            self.refresh(provider)
+            st = self.status(provider)
+        rec = self.records.get(provider)
+        if not rec or not rec.get("access_ref"):
+            raise CredentialError("access token ref missing")
+        return self.store.resolve(rec["access_ref"])
+
+    def revoke(self, provider):
+        rec = self.records.get(provider)
+        if rec:
+            for key in ("access_ref", "refresh_ref"):
+                ref = rec.get(key)
+                if not ref:
+                    continue
+                parsed = self.store.parse_ref(ref)
+                if parsed and parsed[0] == "keychain":
+                    self.store.keychain_delete(parsed[1], parsed[2])
+        self.records.remove(provider)
+        return self.status(provider)
+
+    # ---------- 内部 ----------
+    def _token_request(self, token_url, data, client_secret_ref=None):
+        import urllib.request
+        headers = {"Content-Type": "application/x-www-form-urlencoded",
+                   "Accept": "application/json"}
+        req = urllib.request.Request(token_url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            raise CredentialError(f"token endpoint HTTP {e.code}")
+        except Exception as e:
+            raise CredentialError(f"token endpoint failed: {type(e).__name__}")
+
+    def _save_tokens(self, provider, cfg, tok):
+        now = time.time()
+        expires_in = tok.get("expires_in")
+        expires_at = now + float(expires_in) if expires_in else None
+        access_account = f"{provider}-access"
+        access_ref = self.store.ref_for(access_account)
+        self.store.keychain_set(self.store.service, access_account, tok["access_token"])
+        refresh_ref = None
+        if tok.get("refresh_token"):
+            refresh_account = f"{provider}-refresh"
+            refresh_ref = self.store.ref_for(refresh_account)
+            self.store.keychain_set(self.store.service, refresh_account,
+                                    tok["refresh_token"])
+        else:
+            rec = self.records.get(provider) or {}
+            refresh_ref = rec.get("refresh_ref")
+        self.records.upsert(provider, {
+            "provider": provider,
+            "access_ref": access_ref,
+            "refresh_ref": refresh_ref,
+            "expires_at": expires_at,
+            "scopes": (cfg.get("scopes") or []),
+            "cfg": {k: cfg.get(k) for k in
+                    ("client_id", "token_url", "authorize_url", "redirect_uri")},
+            "updated_at": now,
+        })

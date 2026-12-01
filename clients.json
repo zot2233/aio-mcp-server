@@ -1,0 +1,43 @@
+[
+  {
+    "id": "AI_sync",
+    "path": "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/mcp/mcp.json",
+    "servers_path": ["mcpServers"]
+  },
+  {
+    "id": "WorkBuddy",
+    "path": "~/.workbuddy/mcp.json",
+    "servers_path": ["mcpServers"]
+  },
+  {
+    "id": "ZCode",
+    "path": "~/.zcode/cli/config.json",
+    "servers_path": ["mcp", "servers"]
+  },
+  {
+    "id": "MiniMax",
+    "path": "~/.minimax/mcp.json",
+    "servers_path": ["mcpServers"]
+  },
+  {
+    "id": "Qoder",
+    "path": "~/.qoder/settings.json",
+    "servers_path": ["mcpServers"]
+  },
+  {
+    "id": "QoderCN",
+    "path": "~/.qoder-cn/settings.json",
+    "servers_path": ["mcpServers"]
+  },
+  {
+    "id": "TraeCN",
+    "path": "~/Library/Application Support/Trae CN/User/mcp.json",
+    "servers_path": ["mcpServers"]
+  },
+  {
+    "id": "TraeWorkspace",
+    "path": "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/.trae/mcp.json",
+    "servers_path": ["mcpServers"],
+    "optional": true
+  }
+]

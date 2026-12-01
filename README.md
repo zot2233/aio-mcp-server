@@ -1,0 +1,140 @@
+# All-in-One MCP
+
+**One MCP server for all your MCP servers**
+
+All-in-One MCP (AIO MCP) is a local MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one endpoint, merges their tools, and exposes them to Claude, Cursor, Trae, Qoder, WorkBuddy and any other MCP client. It is also a practical MCP manager: queue policies, OAuth, logs and tool inventory live in one place.
+
+## Why
+
+Most MCP clients want their own server entries, their own credentials and their own copy of every tool. AIO MCP replaces that fan-out with a single MCP server. Your IDE talks to one local socket; the hub talks to all upstreams, applies per-upstream queueing, refreshes OAuth tokens, and keeps one failing server from taking down the rest.
+
+## Features
+
+- **MCP gateway / aggregator**: merges `tools/list` from every upstream; name conflicts get a stable prefix and a recorded mapping.
+- **MCP proxy with queue policies**: per-upstream `off`, `fifo` or `limit` with configurable concurrency, timeout and priority.
+- **Local-first auth**: IDE connects over a Unix domain socket (directory `700`, socket `600`, kernel peer-uid check). No token in IDE config.
+- **OAuth 2.1 + PKCE**: the hub is the OAuth client. Authorization-code with loopback callback, refresh tokens in the macOS Keychain, automatic refresh before expiry.
+- **Credential refs, not plaintext**: business code only sees refs; every operation re-resolves the secret, so rotating a key takes effect on the next call without a restart.
+- **Transports**: upstream `stdio`, `sse`, `streamable-http`; downstream stdio shim, HTTP (streamable-http and SSE) with Bearer auth and `WWW-Authenticate` challenges.
+- **Failure isolation**: a broken upstream is marked red; other upstreams keep serving.
+- **GUI**: native SwiftUI manager using the official macOS 27 `glassEffect` liquid glass API (no material fallback). Manage enable/disable, tools, queue policy, logs and OAuth state.
+- **Headless**: the server runs under launchd; the GUI is only a control panel and can be closed at any time.
+
+## Install
+
+Requirements: macOS 27+, Python 3.11+, Xcode 27 for the GUI.
+
+```sh
+git clone <repo>
+cd aio-mcp-server
+python3 -m venv .venv
+.venv/bin/pip install -e .
+mkdir -p ~/.config/aisandbox/aio-mcp
+cp upstreams.json process_tools.json ~/.config/aisandbox/aio-mcp/
+```
+
+## Run
+
+```sh
+# headless server
+python3 server.py --config ~/.config/aisandbox/aio-mcp/upstreams.json \
+  --socket ~/.config/aisandbox/aio-mcp/server.sock
+```
+
+The default socket is `~/.config/aisandbox/aio-mcp/server.sock`. The directory is created with mode `700`, the socket with mode `600`.
+
+### Connect an MCP client (recommended)
+
+Point the client at the stdio shim; it forwards to the local socket:
+
+```json
+{
+  "mcpServers": {
+    "all-in-one-mcp": {
+      "command": "/absolute/path/to/shim.py",
+      "args": []
+    }
+  }
+}
+```
+
+`shim.py` resolves the socket from `AIO_MCP_SOCK` or the default path. No token is required on this path.
+
+### HTTP transport (optional)
+
+Enable in `upstreams.json`:
+
+```json
+"http": {
+  "enabled": true,
+  "host": "127.0.0.1",
+  "port": 8787,
+  "token_ref": "keychain://aio-mcp/http-token"
+}
+```
+
+Store the token in the Keychain once (value is never read from config):
+
+```sh
+security add-generic-password -U -a http-token -s aio-mcp -w
+```
+
+Requests without a valid `Authorization: Bearer ...` get `401` with `WWW-Authenticate: Bearer realm="aio-mcp"`. Correct tokens get `200`. `token_ref` may also be `env:AIO_MCP_TOKEN` for ephemeral setups.
+
+## Queue policies
+
+Each upstream has a `queue` block:
+
+```json
+"queue": { "mode": "fifo", "max_concurrency": 1, "timeout_sec": 60, "priority": 50 }
+```
+
+| Mode | Behavior | Typical use |
+| --- | --- | --- |
+| `off` | Direct dispatch, no queue | independent read-only calls |
+| `fifo` | Strictly serial per upstream | stateful or read/write mixed servers |
+| `limit` | At most N concurrent | stateless queries that tolerate parallelism |
+
+Defaults in this repo: mixed read/write upstreams (`desktop-commander`, `motrix`, `sop-minimal-fix`, `github`) use `fifo`; the exclusive GUI upstreams (`title-refresh`, `kimi-cu-browser`) use `fifo` with low priority; the pure search upstream (`everything-search`) uses `limit` with `max_concurrency: 4`.
+
+Progress notifications include `mode`, `position`, `eta_sec` (sliding p50), `eta_p95_sec` and `cancellable`. Queued jobs can be cancelled with `aio_cancel`; `aio_task_status` and `aio_queue_stats` expose state and latency quantiles.
+
+## OAuth
+
+Upstreams that support OAuth declare:
+
+```json
+"oauth": {
+  "authorize_url": "https://provider.example/authorize",
+  "token_url": "https://provider.example/token",
+  "client_id": "...",
+  "scopes": ["read", "write"],
+  "redirect_uri": "http://127.0.0.1:8765/callback"
+}
+```
+
+The hub generates a PKCE verifier and state, opens the authorization URL, receives the code on the loopback callback, and stores access/refresh tokens in the Keychain. Expiring tokens are refreshed automatically. The GUI shows `authorized`, `expiring` or `needs_reauth`, plus remaining lifetime, and never displays token values.
+
+The local GitHub upstream in this repository uses the `gh` CLI and does not need OAuth. A hosted GitHub MCP upstream can use the generic OAuth flow above once a GitHub OAuth app `client_id` is registered.
+
+## GUI
+
+```sh
+./build_gui.sh
+open build/AIOMCPManager.app
+```
+
+The GUI uses the official `glassEffect` API from the macOS 27 SDK. Features: upstream list and status, grouped tool inventory, queue mode/concurrency editor, enable/disable, log viewer, connection address and token copy (token goes to the clipboard without being rendered), OAuth authorize/re-authorize/revoke.
+
+## Layout
+
+- `server.py` — hub daemon, queue scheduler, tool aggregation, admin RPC.
+- `shim.py` — stdio-to-Unix-socket bridge for MCP clients.
+- `http_transport.py` — downstream HTTP/SSE server and upstream sse/streamable-http client.
+- `auth.py` — credential refs, Keychain records, OAuth state machine.
+- `gui/` — SwiftUI manager.
+- `upstreams.json`, `process_tools.json` — configuration and CLI tool manifest.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
