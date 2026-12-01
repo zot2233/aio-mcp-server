@@ -10,10 +10,12 @@ BK="$HOME/.Trash/${TS}_pre-deploy-aio-mcp"
 
 mkdir -p "$DST" "$LOG_DIR" "$BK"
 if [ -f "$DST/server.py" ]; then
-  cp -p "$DST/server.py" "$DST/shim.py" "$DST/upstreams.json" "$DST/process_tools.json" "$BK/" 2>/dev/null || true
+  cp -p "$DST/server.py" "$DST/shim.py" "$DST/auth.py" "$DST/http_transport.py" \
+    "$DST/upstreams.json" "$DST/process_tools.json" "$BK/" 2>/dev/null || true
 fi
 
-cp -p "$SRC/server.py" "$SRC/shim.py" "$SRC/upstreams.json" "$SRC/process_tools.json" "$DST/"
+cp -p "$SRC/server.py" "$SRC/shim.py" "$SRC/auth.py" "$SRC/http_transport.py" \
+  "$SRC/probe.py" "$SRC/upstreams.json" "$SRC/process_tools.json" "$DST/"
 cp -p "$SRC/vendor/kimi_cu_mcp_wrapper.py" "$DST/kimi_cu_mcp_wrapper.py"
 chmod 755 "$DST/server.py" "$DST/shim.py"
 

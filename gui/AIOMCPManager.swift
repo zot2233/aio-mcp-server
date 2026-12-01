@@ -91,6 +91,7 @@ final class HubClient: ObservableObject {
                 DispatchQueue.main.async {
                     self.connected = false
                     self.lastError = "中枢未运行或 socket 不可达"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.connect() }
                 }
                 return
             }
@@ -111,7 +112,11 @@ final class HubClient: ObservableObject {
             buffer.append(contentsOf: buf[0..<n])
             drain()
         }
-        DispatchQueue.main.async { self.connected = false }
+        fd = -1
+        DispatchQueue.main.async {
+            self.connected = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.connect() }
+        }
     }
 
     private func drain() {
