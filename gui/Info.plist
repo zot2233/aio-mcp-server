@@ -12,6 +12,10 @@
     <string>AIOMCPManager</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>CFBundleIconName</key>
+    <string>AIOMCP</string>
+    <key>CFBundleIconFile</key>
+    <string>AIOMCP</string>
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>CFBundleVersion</key>

@@ -225,7 +225,8 @@ class OAuthManager:
             "client_id": cfg.get("client_id", ""),
         }).encode()
         try:
-            tok = self._token_request(cfg["token_url"], data)
+            tok = self._token_request(cfg["token_url"], data,
+                                      cfg.get("client_secret_ref"))
         except Exception:
             rec["state"] = "needs_reauth"
             self.records.upsert(provider, rec)
@@ -266,6 +267,9 @@ class OAuthManager:
         import urllib.request
         headers = {"Content-Type": "application/x-www-form-urlencoded",
                    "Accept": "application/json"}
+        if client_secret_ref:
+            secret = self.store.resolve(client_secret_ref)
+            data += b"&" + urllib.parse.urlencode({"client_secret": secret}).encode()
         req = urllib.request.Request(token_url, data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
@@ -298,6 +302,7 @@ class OAuthManager:
             "expires_at": expires_at,
             "scopes": (cfg.get("scopes") or []),
             "cfg": {k: cfg.get(k) for k in
-                    ("client_id", "token_url", "authorize_url", "redirect_uri")},
+                    ("client_id", "client_secret_ref", "token_url",
+                     "authorize_url", "redirect_uri")},
             "updated_at": now,
         })

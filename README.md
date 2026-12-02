@@ -1,8 +1,8 @@
-# AIO MCP
+# AIO MCP — Local MCP Gateway, Aggregator & Manager for macOS
 
-**One MCP server for all your MCP servers**
+**One MCP server for all your MCP servers — local-first, 127 tools, native SwiftUI manager.**
 
-AIO MCP is a local MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one endpoint, merges their tools, and exposes them to Claude, Cursor, Trae, Qoder, WorkBuddy and any other MCP client. It is also a practical MCP manager: queue policies, OAuth, logs and tool inventory live in one place.
+AIO MCP is a local-first MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one Unix-socket endpoint, merges their tools (127 by default), and exposes them to Claude, Cursor, Trae, Qoder, WorkBuddy and any other MCP client. Unlike cloud MCP gateways or Go-based all-in-one servers, AIO MCP keeps credentials on-device (macOS Keychain), applies per-upstream queue policies and mutex groups, and ships a native SwiftUI MCP manager with liquid-glass UI, OAuth 2.1 + PKCE, structured JSONL logs, and live tool inventory — all in one place.
 
 ## Why
 

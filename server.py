@@ -12,6 +12,7 @@ import argparse
 import collections
 import datetime as _dt
 import glob
+import hashlib
 import json
 import os
 import queue
@@ -24,6 +25,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 
 import auth
 import http_transport
@@ -35,8 +37,6 @@ DEFAULT_CONFIG = os.path.join(BASE, "upstreams.json")
 DEFAULT_SOCK = os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock")
 FALLBACK_LOG_DIR = os.path.join(HOME, ".config/aisandbox/aio-mcp/logs")
 FALLBACK_PROC = os.path.join(BASE, "process_tools.json")
-# 独占上游：会摸前台/GUI，忙时直接拒斥，不排队
-EXCLUSIVE_UPSTREAMS = {"kimi-cu-browser", "title-refresh"}
 
 TASKS = {}
 TASKS_LOCK = threading.Lock()
@@ -48,13 +48,139 @@ def expand(p):
     return os.path.expanduser(os.path.expandvars(str(p)))
 
 
+def public_name(name):
+    """对外暴露名：连字符统一转为下划线，其余字符保持不变。"""
+    return str(name or "").replace("-", "_")
+
+
+def allocate_name(desired, raw, owner, seen):
+    """分配不撞车的对外名；撞车时加可读后缀，避免无意义数字尾随。
+
+    - desired: 期望名（可能含连字符）
+    - raw: 原始名，用于判断是否来自连字符形式
+    - owner: 归属方（上游名/process），作为可读后缀来源
+    """
+    base = public_name(desired)
+    if base not in seen:
+        return base
+    owner = public_name(owner)
+    dash = "__dash" if "-" in str(raw or "") else ""
+    candidates = []
+    if dash:
+        candidates.append(base + dash)
+    candidates.append(f"{base}__{owner}")
+    if dash:
+        candidates.append(f"{base}__{owner}{dash}")
+    candidates.append(f"{base}__{owner}_alt")
+    for cand in candidates:
+        cand = public_name(cand)
+        if cand not in seen:
+            return cand
+    # 极端重复：仍给出可读的 dup 后缀，不用裸数字
+    for letter in "abcdefghijklmnopqrstuvwxyz":
+        cand = f"{base}__{owner}_dup{letter}"
+        if cand not in seen:
+            return cand
+    raise ValueError(f"cannot allocate public name for {desired}")
+
+
+# 日志脱敏：按 key 名与常见密钥形态清洗，密钥永远不落盘
+_SECRET_KEY_RE = re.compile(
+    r"(pass(word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|"
+    r"client[_-]?secret|cookie|authorization|credential|refresh[_-]?token)",
+    re.I,
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|pwd|cookie|authorization|api[_-]?key|"
+    r"access[_-]?key|refresh[_-]?token|client[_-]?secret)(\s*[=:]\s*)([\"']?)"
+    r"(?:bearer\s+)?([^\s,;\"'}\]]+)([\"']?)"
+)
+_SECRET_VALUE_RES = [
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 ***"),
+    (re.compile(r"(?i)\b(sk|rk|pk)-[A-Za-z0-9._-]{8,}"), r"\1-***"),
+    (re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}"), r"\1_***"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{8,}"), "xox*-***"),
+    (re.compile(r"\bAKIA[0-9A-Z]{12,}"), "AKIA***"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+     "***JWT***"),
+]
+
+
+def _redact_text(text):
+    if not isinstance(text, str):
+        text = str(text)
+    text = _SECRET_KV_RE.sub(lambda m: m.group(1) + m.group(2) + m.group(3)
+                             + "***" + m.group(5), text)
+    for pat, repl in _SECRET_VALUE_RES:
+        text = pat.sub(repl, text)
+    return text
+
+
+def _redact_value(value, key=None, depth=0):
+    if depth > 10:
+        return "<max-depth>"
+    if key is not None and _SECRET_KEY_RE.search(str(key)):
+        return "***"
+    if isinstance(value, dict):
+        return {k: _redact_value(v, k, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(v, None, depth + 1) for v in value]
+    if isinstance(value, bytes):
+        return f"<bytes:{len(value)}>"
+    if isinstance(value, str):
+        return _redact_text(value)
+    return value
+
+
+def _clip(text, limit):
+    text = str(text)
+    if limit and len(text) > int(limit):
+        cut = int(limit)
+        return text[:cut] + f"...[+{len(text) - cut} chars]"
+    return text
+
+
+def _result_text(result):
+    if not isinstance(result, dict):
+        return ""
+    parts = []
+    for item in result.get("content") or []:
+        if isinstance(item, dict) and item.get("type") == "text":
+            parts.append(str(item.get("text") or ""))
+    return "\n".join(parts)
+
+
+def _classify_error(text):
+    raw = str(text or "")
+    low = raw.lower()
+    if "unknown tool" in low:
+        return "UNKNOWN_TOOL"
+    if "timeout" in low or "超时" in raw:
+        return "TIMEOUT"
+    if "暂不可用" in raw or "not ready" in low or "disabled" in low or "restarting" in low:
+        return "UPSTREAM_UNAVAILABLE"
+    if "互斥组" in raw:
+        return "MUTEX_BUSY"
+    if "拒绝并发" in raw or "占用" in raw:
+        return "UPSTREAM_BUSY"
+    if "已取消" in raw:
+        return "CANCELLED"
+    return "TOOL_ERROR"
+
+
 class Logger:
+    """JSONL 事件日志：一行一条事件，保留按天切分与总量上限。"""
+
     def __init__(self, cfg):
         self.dir = expand(cfg.get("log_dir") or FALLBACK_LOG_DIR)
         self.keep_days = int(cfg.get("log_keep_days", 14))
         self.max_bytes = int(float(cfg.get("log_max_total_mb", 20)) * 1024 * 1024)
+        self.result_chars = int(cfg.get("log_result_summary_chars", 600))
+        self.args_chars = int(cfg.get("log_args_chars", 2000))
+        self.error_chars = int(cfg.get("log_error_chars", 800))
         self.lock = threading.Lock()
         self.day = self._today()
+        self.seq = 0
         try:
             os.makedirs(self.dir, exist_ok=True)
             probe = os.path.join(self.dir, ".write-test")
@@ -64,6 +190,8 @@ class Logger:
         except Exception:
             self.dir = FALLBACK_LOG_DIR
             os.makedirs(self.dir, exist_ok=True)
+        self._migrate_legacy()
+        self._seed_seq()
         self.prune()
 
     @staticmethod
@@ -72,6 +200,34 @@ class Logger:
 
     def _path(self):
         return os.path.join(self.dir, f"aio-mcp-{self._today()}.log")
+
+    def _migrate_legacy(self):
+        """首启升级：把当日旧的纯文本日志改名隔离，保证新文件是纯 JSONL。"""
+        path = self._path()
+        try:
+            if not os.path.exists(path) or os.path.getsize(path) == 0:
+                return
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 4096))
+                tail = f.read().decode("utf-8", "replace")
+            lines = [ln for ln in tail.splitlines() if ln.strip()]
+            if not lines or lines[-1].lstrip().startswith("{"):
+                return
+            dst = path[:-4] + ".legacy.log"
+            if os.path.exists(dst):
+                dst = path[:-4] + f".legacy-{int(time.time())}.log"
+            os.replace(path, dst)
+        except Exception:
+            pass
+
+    def _seed_seq(self):
+        try:
+            with open(self._path(), encoding="utf-8", errors="replace") as f:
+                self.seq = sum(1 for _ in f)
+        except Exception:
+            self.seq = 0
 
     def prune(self):
         files = sorted(glob.glob(os.path.join(self.dir, "aio-mcp-*.log")))
@@ -116,19 +272,73 @@ class Logger:
         except Exception:
             return []
 
-    def log(self, msg):
+    def emit(self, event, level="info", **fields):
+        """写一条结构化事件；字段先脱敏，整行 JSON，物理上永远一行。"""
         now = time.time()
-        stamp = time.strftime("[%Y-%m-%d %H:%M:%S", time.localtime(now))
-        line = stamp + f".{int((now % 1) * 1000):03d}] " + str(msg) + "\n"
+        iso = _dt.datetime.fromtimestamp(now).astimezone().isoformat(timespec="milliseconds")
         with self.lock:
             if self._today() != self.day:
                 self.day = self._today()
                 self.prune()
+            self.seq += 1
+            seq = self.seq
+            path = self._path()
+            rec = {"ts": iso, "epoch": round(now, 3), "seq": seq,
+                   "ref": f"{os.path.basename(path)}#{seq}",
+                   "level": level, "event": event}
+            for key, value in fields.items():
+                if key in ("ts", "epoch", "seq", "ref", "level", "event"):
+                    continue
+                rec[key] = _redact_value(value, key)
+            line = json.dumps(rec, ensure_ascii=False, separators=(",", ":"),
+                              default=str) + "\n"
             try:
-                with open(self._path(), "a", encoding="utf-8") as f:
+                with open(path, "a", encoding="utf-8") as f:
                     f.write(line)
             except Exception:
                 pass
+            return seq
+
+    def log(self, msg):
+        self.emit("log", msg=str(msg))
+
+    def summarize_args(self, args):
+        clean = _redact_value(args if args is not None else {})
+        try:
+            blob = json.dumps(clean, ensure_ascii=False, separators=(",", ":"),
+                              default=str)
+        except Exception:
+            blob = str(clean)
+        out = {"args": clean}
+        if len(blob) > self.args_chars:
+            out["args"] = _clip(blob, self.args_chars)
+            out["args_truncated"] = True
+            out["args_chars"] = len(blob)
+            out["args_sha256"] = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+        return out
+
+    def summarize_result(self, result):
+        try:
+            raw = json.dumps(result, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:
+            raw = str(result)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        text = _result_text(result) or raw
+        text = _redact_text(text)
+        truncated = len(text) > self.result_chars
+        summary = text[:self.result_chars]
+        if truncated:
+            summary += f"...[+{len(text) - self.result_chars} chars]"
+        return {
+            "result_chars": len(raw),
+            "result_bytes": len(raw.encode("utf-8")),
+            "result_truncated": truncated,
+            "result_sha256": digest,
+            "result_summary": summary,
+        }
+
+    def summarize_error(self, text):
+        return _clip(_redact_text(str(text)), self.error_chars)
 
 
 class UpstreamError(Exception):
@@ -168,13 +378,18 @@ class Job:
         self.event = threading.Event()
         self.spec = None
         self.upstream = None
+        self.pool = None
+        self.group = None
+        self.up_limit = 1
+        self.tool_limit = 1
 
     def notify_update(self):
         if not self.notify:
             return
         try:
             self.notify({
-                "ticket": self.ticket, "position": self.position,
+                "ticket": self.ticket, "tool": self.tool, "kind": self.kind,
+                "position": self.position,
                 "eta_sec": round(self.eta, 1),
                 "eta_p95_sec": round(self.eta_p95, 1),
                 "estimated": self.estimated,
@@ -189,7 +404,8 @@ class Job:
         if not self.notify:
             return
         try:
-            self.notify({"ticket": self.ticket, "position": 0, "eta_sec": 0,
+            self.notify({"ticket": self.ticket, "tool": self.tool, "kind": self.kind,
+                         "position": 0, "eta_sec": 0,
                          "eta_p95_sec": 0, "estimated": False,
                          "mode": self.mode, "cancellable": self.cancellable,
                          "started": True})
@@ -204,11 +420,328 @@ def new_ticket():
         return TICKET
 
 
+class MutexBusy(Exception):
+    """互斥组冲突：同组已有工具在场，直接拒绝并回报占用方，不排队。"""
+
+    def __init__(self, group, owner):
+        self.group = group
+        self.owner = owner
+        state = "执行中" if owner.state == "running" else "排队中"
+        super().__init__(
+            f"互斥组 {group} 被 {owner.tool}（ticket={owner.ticket}，{state}）占用")
+
+
+class Limits:
+    """三层并发上限：全局 → 上游 → 工具。
+
+    默认继承上层；工具层只在需要特殊对待时单写。
+    下层高于上层时自动钳到上层（只能更严，不能更松）。
+    """
+
+    def __init__(self, cfg, settings, logger=None):
+        self.logger = logger
+        lim = cfg.get("limits") or {}
+        g = lim.get("global") or {}
+        try:
+            self.global_max = int(g.get("max_concurrency",
+                                       settings.get("global_max_concurrency", 8)))
+        except (TypeError, ValueError):
+            self.global_max = 8
+        if self.global_max <= 0:
+            self.global_max = 8
+        self.global_basis = str(g.get("basis") or "")
+        self.tools = {}
+        for name, spec in (lim.get("tools") or {}).items():
+            if not isinstance(spec, dict):
+                spec = {"max_concurrency": spec}
+            try:
+                n = int(spec.get("max_concurrency", 0))
+            except (TypeError, ValueError):
+                n = 0
+            self.tools[name] = {"max_concurrency": n,
+                                "basis": str(spec.get("basis") or "")}
+        self.mutex_groups = {}
+        self.tool_group = {}
+        for gname, spec in (lim.get("mutex_groups") or {}).items():
+            if isinstance(spec, list):
+                spec = {"tools": spec}
+            tools = [str(t) for t in (spec.get("tools") or [])]
+            self.mutex_groups[gname] = {"tools": tools,
+                                        "basis": str(spec.get("basis") or "")}
+            for t in tools:
+                self.tool_group[t] = gname
+
+    def group_for(self, tool):
+        return self.tool_group.get(tool)
+
+    def upstream_limit(self, pool):
+        limit = pool.max_concurrency if pool.queue_mode != "off" else self.global_max
+        if limit <= 0:
+            limit = self.global_max
+        if limit > self.global_max:
+            if self.logger:
+                self.logger.log(
+                    f"limits clamp upstream={pool.name} want={limit} "
+                    f"global={self.global_max} (下层不得高于全局)")
+            limit = self.global_max
+        return limit
+
+    def tool_limit(self, tool, up_limit):
+        spec = self.tools.get(tool)
+        if not spec:
+            return up_limit
+        want = spec["max_concurrency"]
+        if want <= 0:
+            return up_limit
+        if want > up_limit:
+            if self.logger:
+                self.logger.log(
+                    f"limits clamp tool={tool} want={want} upstream={up_limit} "
+                    f"(工具层不得高于上游层)")
+            return up_limit
+        return want
+
+
+class ProcessPool:
+    """进程工具的伪上游：让 process 工具与上游共用同一套三层调度。"""
+
+    def __init__(self, max_concurrency, timeout, priority):
+        self.name = "process"
+        self.queue_mode = "limit"
+        self.max_concurrency = max(1, int(max_concurrency))
+        self.queue_timeout = float(timeout)
+        self.queue_priority = int(priority)
+        self.enabled = True
+        self.ready = True
+        self.ever_ready = True
+        self.waiting = []
+        self.active_jobs = {}
+        self.active = None
+        self.routes = {}
+        self.tools = []
+        self.durations = collections.defaultdict(lambda: collections.deque(maxlen=20))
+
+    def quantile_for(self, native, q):
+        d = self.durations.get(native)
+        if not d:
+            return 8.0, True
+        vals = sorted(d)
+        if len(vals) == 1:
+            return vals[0], False
+        idx = min(len(vals) - 1, max(0, int(round(q * (len(vals) - 1)))))
+        return vals[idx], False
+
+
+class Scheduler:
+    """集中准入调度：全局、上游、工具三层计数同时满足才开跑。
+
+    - 并发超限只排队，不拒绝。
+    - 互斥组在提交时原子占位，冲突立即抛 MutexBusy，不静默排队。
+    """
+
+    def __init__(self, server, limits, pools, logger):
+        self.server = server
+        self.limits = limits
+        self.pools = pools
+        self.logger = logger
+        self.cv = threading.Condition()
+        self.waiting = []
+        self.running = {}
+        self.up_running = collections.Counter()
+        self.tool_running = collections.Counter()
+        self.group_owner = {}
+        self.stopping = False
+        self.thread = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        with self.cv:
+            self.stopping = True
+            self.cv.notify_all()
+
+    def refresh(self):
+        with self.cv:
+            for job in self.waiting:
+                job.up_limit = self.limits.upstream_limit(job.pool)
+                job.tool_limit = self.limits.tool_limit(job.tool, job.up_limit)
+            self._recompute_locked()
+            self.cv.notify_all()
+
+    def submit(self, job, up_limit, tool_limit, group=None):
+        with self.cv:
+            if group:
+                owner = self.group_owner.get(group)
+                if owner is not None and owner is not job:
+                    raise MutexBusy(group, owner)
+                self.group_owner[group] = job
+            job.up_limit = up_limit
+            job.tool_limit = tool_limit
+            job.group = group
+            job.state = "queued"
+            self.waiting.append(job)
+            self.waiting.sort(key=lambda x: (x.priority, x.enqueued))
+            self._recompute_locked()
+            self.cv.notify_all()
+        job.notify_update()
+        return job
+
+    def _loop(self):
+        while True:
+            with self.cv:
+                job = None
+                while not self.stopping:
+                    job = self._pick_locked()
+                    if job is not None:
+                        break
+                    self.cv.wait(0.2)
+                if self.stopping:
+                    return
+                self.waiting.remove(job)
+                self.running[job.ticket] = job
+                pool = job.pool
+                self.up_running[pool.name] += 1
+                self.tool_running[(pool.name, job.tool)] += 1
+                job.state = "running"
+                job.started_at = time.time()
+                self._recompute_locked()
+                waiters = list(self.waiting)
+            job.notify_started()
+            for w in waiters:
+                w.notify_update()
+            self.logger.emit("queue_start", upstream=pool.name, tool=job.tool,
+                             native=job.native, ticket=job.ticket, mode=job.mode,
+                             waited_ms=round((job.started_at - job.enqueued) * 1000, 1),
+                             limits={"global": self.limits.global_max,
+                                     "upstream": job.up_limit,
+                                     "tool": job.tool_limit})
+            threading.Thread(target=self._execute, args=(job,), daemon=True).start()
+
+    def _pick_locked(self):
+        if len(self.running) >= self.limits.global_max:
+            return None
+        for job in self.waiting:
+            pool = job.pool
+            up = job.upstream
+            if up is not None and up.ever_ready and not up.ready:
+                continue
+            if self.up_running[pool.name] >= job.up_limit:
+                continue
+            if self.tool_running[(pool.name, job.tool)] >= job.tool_limit:
+                continue
+            return job
+        return None
+
+    def _execute(self, job):
+        try:
+            if job.kind == "process":
+                self.server._run_process(job)
+            else:
+                job.upstream.execute(job)
+        except Exception as e:
+            job.error = f"{type(e).__name__}: {e}"
+            job.state = "error"
+            job.result = {"content": [{"type": "text",
+                                       "text": f"{job.tool} 失败：{job.error}"}],
+                          "isError": True}
+            self.logger.emit("queue_error", upstream=job.pool.name, tool=job.tool,
+                             native=job.native, ticket=job.ticket, error=job.error[:300])
+        finally:
+            self.finish(job)
+
+    def finish(self, job):
+        with self.cv:
+            self.running.pop(job.ticket, None)
+            pool = job.pool
+            self.up_running[pool.name] = max(0, self.up_running[pool.name] - 1)
+            key = (pool.name, job.tool)
+            self.tool_running[key] = max(0, self.tool_running[key] - 1)
+            if job.group and self.group_owner.get(job.group) is job:
+                self.group_owner.pop(job.group, None)
+            job.finished_at = job.finished_at or time.time()
+            self._recompute_locked()
+            waiters = list(self.waiting)
+            self.cv.notify_all()
+        job.event.set()
+        for w in waiters:
+            w.notify_update()
+
+    def cancel(self, ticket):
+        with self.cv:
+            for j in list(self.waiting):
+                if j.ticket == ticket and not j.cancelled:
+                    j.cancelled = True
+                    j.state = "cancelled"
+                    j.finished_at = time.time()
+                    self.waiting.remove(j)
+                    if j.group and self.group_owner.get(j.group) is j:
+                        self.group_owner.pop(j.group, None)
+                    self._recompute_locked()
+                    self.cv.notify_all()
+                    j.event.set()
+                    for w in list(self.waiting):
+                        w.notify_update()
+                    return True
+            if ticket in self.running:
+                return False
+        return None
+
+    def snapshot(self):
+        with self.cv:
+            return {
+                "waiting": len(self.waiting),
+                "running": len(self.running),
+                "up_running": dict(self.up_running),
+                "tool_running": {f"{k[0]}/{k[1]}": v
+                                 for k, v in self.tool_running.items() if v},
+                "group_owner": {g: (j.tool, j.ticket, j.state)
+                                for g, j in self.group_owner.items()},
+            }
+
+    def _recompute_locked(self):
+        now = time.time()
+        for pool in self.pools:
+            active = [j for j in self.running.values() if j.pool is pool]
+            wait = [j for j in self.waiting if j.pool is pool]
+            pool.active_jobs = {j.ticket: j for j in active}
+            pool.active = active[-1] if active else None
+            pool.waiting = wait
+            conc = pool.max_concurrency if pool.queue_mode != "off" else self.limits.global_max
+            conc = max(1, min(int(conc or 1), self.limits.global_max))
+            remain = 0.0
+            est0 = False
+            for x in active:
+                p50, is_est = pool.quantile_for(x.native, 0.50)
+                est0 = est0 or is_est
+                if x.started_at:
+                    remain += max(0.2, p50 - (now - x.started_at))
+                else:
+                    remain += p50
+            ahead_work = remain
+            ahead_p95 = remain
+            pos = len(active)
+            for j in wait:
+                pos += 1
+                j.position = pos
+                p50, e1 = pool.quantile_for(j.native, 0.50)
+                p95, _ = pool.quantile_for(j.native, 0.95)
+                j.eta = (ahead_work + p50) / conc
+                j.eta_p95 = (ahead_p95 + p95) / conc
+                j.estimated = est0 or e1
+                ahead_work += p50
+                ahead_p95 += p95
+
+
 class Upstream:
-    def __init__(self, spec, settings, logger):
+    def __init__(self, spec, settings, logger, exposed_name=None):
         self.spec = spec
-        self.name = spec["name"]
-        self.prefix = spec.get("prefix", self.name + "_")
+        self.raw_name = spec["name"]
+        self.display_name = spec.get("display_name") or self.raw_name
+        self.name = exposed_name or public_name(self.raw_name)
+        self.raw_prefix = spec.get("prefix", self.raw_name + "_")
+        self.prefix = public_name(self.raw_prefix)
         if spec.get("command"):
             self.cmd = [expand(spec["command"])] + [expand(a) for a in spec.get("args", [])]
         else:
@@ -217,6 +750,7 @@ class Upstream:
         self.start_timeout = float(settings.get("start_timeout_sec", 30))
         self.backoff = float(settings.get("restart_backoff_sec", 3))
         self.env_spec = spec.get("env") or {}
+        self.token_provider = None
         self.enabled = bool(spec.get("enabled", True))
         self.transport = str(spec.get("transport") or "stdio").lower()
         self.remote_rpc = (http_transport.HttpUpstreamRpc(spec, logger)
@@ -235,10 +769,11 @@ class Upstream:
         self.restart_lock = threading.Lock()
         self.tools = []
         self.routes = {}
+        self.exposed_tools = []
+        self.on_ready = None
         self.waiting = []
         self.active = None
         self.active_jobs = {}
-        self.cv = threading.Condition()
         self.durations = collections.defaultdict(lambda: collections.deque(maxlen=20))
         # 排队策略：off=直通并发 / fifo=严格串行 / limit=最多 N 并发
         q = spec.get("queue") or {}
@@ -253,17 +788,11 @@ class Upstream:
             self.max_concurrency = max(1, int(q.get("max_concurrency", 2)))
         self.queue_timeout = float(q.get("timeout_sec", settings.get("wait_limit_sec", 60)))
         self.queue_priority = int(q.get("priority", 100))
-        self.workers = []
-        self.ensure_workers(self.max_concurrency if self.queue_mode != "off" else 0)
+        self.scheduler = None
+        self.limits = None
         self.watchdog_thread = threading.Thread(target=self.watchdog_loop, daemon=True)
         self.watchdog_thread.start()
         self.retry_thread = None
-
-    def ensure_workers(self, n):
-        while len(self.workers) < n:
-            t = threading.Thread(target=self.worker_loop, daemon=True)
-            t.start()
-            self.workers.append(t)
 
     # ---------- 进程 ----------
     def _env(self):
@@ -280,6 +809,9 @@ class Upstream:
                 v = os.environ.get(v[2:-1], "")
             if v:
                 env[k] = v
+        token_env = (self.spec.get("oauth") or {}).get("token_env")
+        if token_env and self.token_provider:
+            env[token_env] = self.token_provider()
         return env
 
     def start_once(self):
@@ -290,16 +822,11 @@ class Upstream:
                 self._start_proc()
             self.ready = True
             self.ever_ready = True
-            self.routes = {}
-            for t in self.tools:
-                native = t.get("name")
-                if not native:
-                    continue
-                exposed = native if native.startswith(self.prefix) else self.prefix + native
-                self.routes[exposed] = native
-            with self.cv:
-                self.cv.notify_all()
-            self.logger.log(f"upstream {self.name} ready tools={len(self.tools)} exposed={len(self.routes)}")
+            if callable(self.on_ready):
+                self.on_ready()
+            raw = "" if self.name == self.raw_name else f" raw_name={self.raw_name}"
+            self.logger.log(f"upstream {self.name} ready tools={len(self.tools)} "
+                            f"exposed={len(self.routes)}{raw}")
             return True
         except Exception as e:
             self.ready = False
@@ -487,34 +1014,6 @@ class Upstream:
         idx = min(len(vals) - 1, max(0, int(round(q * (len(vals) - 1)))))
         return vals[idx], False
 
-    def _recompute_locked(self):
-        now = time.time()
-        conc = self.max_concurrency if self.queue_mode != "off" else max(1, len(self.active_jobs))
-        # 先算当前在跑任务的剩余时间（p50 估计）
-        remain = 0.0
-        est0 = False
-        for x in self.active_jobs.values():
-            p50, is_est = self.quantile_for(x.native, 0.50)
-            est0 = est0 or is_est
-            if x.started_at:
-                remain += max(0.2, p50 - (now - x.started_at))
-            else:
-                remain += p50
-        ahead_work = remain
-        ahead_p95 = remain
-        # 位次按队列顺序 + 正在执行数
-        pos = len(self.active_jobs)
-        for j in self.waiting:
-            pos += 1
-            j.position = pos
-            p50, e1 = self.quantile_for(j.native, 0.50)
-            p95, _ = self.quantile_for(j.native, 0.95)
-            j.eta = (ahead_work + p50) / max(1, conc)
-            j.eta_p95 = (ahead_p95 + p95) / max(1, conc)
-            j.estimated = est0 or e1
-            ahead_work += p50
-            ahead_p95 += p95
-
     def submit(self, exposed, native, params, notify):
         if not self.enabled:
             raise UpstreamDown(f"upstream {self.name} disabled")
@@ -525,31 +1024,36 @@ class Upstream:
         job.mode = self.queue_mode
         job.priority = self.queue_priority
         job.upstream = self
+        job.pool = self
         with TASKS_LOCK:
             TASKS[tk] = job
+        up_limit = self.limits.upstream_limit(self)
+        tool_limit = self.limits.tool_limit(exposed, up_limit)
+        group = self.limits.group_for(exposed)
+        try:
+            self.scheduler.submit(job, up_limit, tool_limit, group)
+        except MutexBusy:
+            with TASKS_LOCK:
+                TASKS.pop(tk, None)
+            raise
         if self.queue_mode == "off":
             job.cancellable = False
-            threading.Thread(target=self._run_job, args=(job, True), daemon=True).start()
-            self.logger.log(f"direct up={self.name} tool={native} ticket={tk} mode=off")
-            return job
-        with self.cv:
-            self.waiting.append(job)
-            # priority 小的先跑；同优先级保持入队顺序
-            self.waiting.sort(key=lambda x: (x.priority, x.enqueued))
-            self._recompute_locked()
-            self.cv.notify_all()
-        job.notify_update()
-        self.logger.log(f"enqueue up={self.name} tool={native} ticket={tk} mode={self.queue_mode} "
-                        f"pos={job.position} eta={job.eta:.1f}s p95={job.eta_p95:.1f}s "
-                        f"qlen={len(self.waiting)}")
+            self.logger.emit("queue_direct", upstream=self.name, tool=exposed,
+                             native=native, ticket=tk, mode="off",
+                             limits={"global": self.limits.global_max,
+                                     "upstream": up_limit, "tool": tool_limit})
+        else:
+            self.logger.emit("queue_enqueue", upstream=self.name, tool=exposed,
+                             native=native, ticket=tk, mode=self.queue_mode, position=job.position,
+                             eta_sec=round(job.eta, 1), eta_p95_sec=round(job.eta_p95, 1),
+                             queue_len=len(self.waiting),
+                             limits={"global": self.limits.global_max,
+                                     "upstream": up_limit, "tool": tool_limit})
         return job
 
-    def _run_job(self, job, direct=False):
-        if not direct:
-            job.state = "running"
-            job.started_at = time.time()
-            job.cancellable = False
-        job.notify_started()
+    def execute(self, job):
+        """由 Scheduler 准入后调用：只做 RPC 与耗时记录，收尾交给 Scheduler.finish。"""
+        job.cancellable = False
         t0 = time.time()
         resp = None
         err = None
@@ -563,71 +1067,23 @@ class Upstream:
         ran = time.time() - t0
         if err is None:
             self.durations[job.native].append(ran)
-        with self.cv:
-            job.finished_at = time.time()
-            job.result = resp
-            job.error = err
-            job.state = "done" if err is None else "error"
-            self.active_jobs.pop(job.ticket, None)
-            self.active = next(iter(self.active_jobs.values()), None)
-            self._recompute_locked()
-            waiters = list(self.waiting)
-        job.event.set()
-        for w in waiters:
-            w.notify_update()
-        self.logger.log(f"done up={self.name} tool={job.native} ticket={job.ticket} "
-                        f"ran={ran:.2f}s err={1 if err else 0} qlen={len(self.waiting)}")
+        job.result = resp
+        job.error = err
+        job.state = "done" if err is None else "error"
+        self.logger.emit("queue_done", upstream=self.name, tool=job.tool,
+                         native=job.native, ticket=job.ticket,
+                         status="ok" if err is None else "error",
+                         duration_ms=round(ran * 1000, 1),
+                         queue_len=len(self.waiting),
+                         **({"error_code": _classify_error(err),
+                             "error": self.logger.summarize_error(err)}
+                            if err else self.logger.summarize_result(resp)))
         if err and ("timeout" in err.lower() or "died" in err.lower()):
             self.restart_async(err[:120])
-
-    def worker_loop(self):
-        while not self.stopping:
-            with self.cv:
-                while not self.stopping and (
-                    not self.waiting or (self.ever_ready and not self.ready)
-                    or len(self.active_jobs) >= self.max_concurrency
-                ):
-                    self.cv.wait(0.5)
-                if self.stopping:
-                    return
-                job = self.waiting.pop(0)
-                if job.cancelled:
-                    job.event.set()
-                    continue
-                self.active_jobs[job.ticket] = job
-                self.active = job
-                job.started_at = time.time()
-                self._recompute_locked()
-                waiters = list(self.waiting)
-            job.notify_started()
-            for w in waiters:
-                w.notify_update()
-            self.logger.log(f"start up={self.name} tool={job.native} ticket={job.ticket} "
-                            f"mode={self.queue_mode} waited={time.time() - job.enqueued:.2f}s")
-            self._run_job(job)
-
-    def cancel(self, ticket):
-        with self.cv:
-            for j in list(self.waiting):
-                if j.ticket == ticket and not j.cancelled:
-                    j.cancelled = True
-                    j.state = "cancelled"
-                    j.finished_at = time.time()
-                    self.waiting.remove(j)
-                    self._recompute_locked()
-                    self.cv.notify_all()
-                    j.event.set()
-                    for w in list(self.waiting):
-                        w.notify_update()
-                    return True
-            if ticket in self.active_jobs:
-                return False   # 已在执行，不可取消
-        return None
+        return ran
 
     def stop(self):
         self.stopping = True
-        with self.cv:
-            self.cv.notify_all()
         if self.remote_rpc is not None:
             self.remote_rpc.stop()
         else:
@@ -640,6 +1096,13 @@ class AioServer:
         with open(self.cfg_path, encoding="utf-8") as f:
             cfg = json.load(f)
         self.cfg = cfg
+        _sw = cfg.get("tool_switches") or {}
+        self.disabled_tools = {str(x) for x in (_sw.get("disabled") or []) if str(x)}
+        self.kill_switch = bool((cfg.get("kill_switch") or {}).get("enabled"))
+        self.started_at_iso = _dt.datetime.now().astimezone().isoformat(
+            timespec="milliseconds")
+        self.tool_health = {}
+        self.health_lock = threading.Lock()
         settings = cfg.get("settings") or {}
         if log_dir_override:
             settings["log_dir"] = log_dir_override
@@ -648,18 +1111,43 @@ class AioServer:
         self.sock_path = sock_path
         self.wait_limit = float(settings.get("wait_limit_sec", 60))
         self.process_concurrency = int(settings.get("process_concurrency", 4))
-        self.proc_sem = threading.Semaphore(self.process_concurrency)
-        self.proc_running = 0
-        self.proc_waiting = 0
-        self.proc_lock = threading.Lock()
-        self.upstreams = [Upstream(s, settings, self.logger)
-                          for s in cfg.get("upstreams", [])]
+        self.limits = Limits(cfg, settings, self.logger)
+        self.name_lock = threading.Lock()
+        self.tool_aliases = {}
+        self.upstream_aliases = {}
+        self.proc_aliases = {}
+        self.name_renames = []
+        self.name_collisions = []
+        self._base_names = {t["name"] for t in self.admin_tools()}
+        seen_names = set()
+        self.upstreams = []
+        for s in cfg.get("upstreams", []):
+            raw = s.get("name") or ""
+            exposed = allocate_name(raw, raw, "upstream", seen_names)
+            seen_names.add(exposed)
+            if exposed != raw:
+                self.upstream_aliases[raw] = exposed
+            _up = Upstream(s, settings, self.logger, exposed)
+            if self.kill_switch:
+                _up.enabled = False
+            self.upstreams.append(_up)
+        self.process_pool = ProcessPool(self.process_concurrency, self.wait_limit, 100)
+        self.scheduler = Scheduler(self, self.limits,
+                                   self.upstreams + [self.process_pool], self.logger)
+        for _u in self.upstreams:
+            _u.scheduler = self.scheduler
+            _u.limits = self.limits
+        self.scheduler.start()
         self.cred_store = auth.CredentialStore()
         self.oauth = auth.OAuthManager(self.cred_store)
+        self.auth_intent = {}      # provider -> {"since": epoch}
+        self.auth_failures = {}    # provider -> {"reason": str, "at": epoch}
         for _u in self.upstreams:
-            if _u.spec.get("oauth") and _u.remote_rpc is not None:
-                _u.remote_rpc.set_token_provider(
-                    lambda n=_u.name: self.oauth.access_token(n))
+            if _u.spec.get("oauth"):
+                _u.token_provider = (lambda n=_u.raw_name:
+                                     self.oauth.access_token(n))
+                if _u.remote_rpc is not None:
+                    _u.remote_rpc.set_token_provider(_u.token_provider)
         self.sse_sessions = {}
         self.http_stopping = False
         self.http_transport = None
@@ -671,6 +1159,8 @@ class AioServer:
             if not os.path.isabs(p):
                 p = os.path.join(BASE, p)
             self._load_process_tools(p)
+        for _u in self.upstreams:
+            _u.on_ready = self._rebuild_exposed_tools
         self.prune_thread = threading.Thread(target=self._prune_loop, daemon=True)
         self.prune_thread.start()
 
@@ -704,6 +1194,7 @@ class AioServer:
         except Exception as e:
             self.logger.log(f"process manifest load fail: {e}")
             return
+        seen = set(self._base_names)
         for spec in tools:
             tid = spec.get("id")
             if not tid:
@@ -711,17 +1202,23 @@ class AioServer:
             if tid in self.proc_routes:
                 self.logger.log(f"process tool duplicate id={tid}")
                 continue
-            self.proc_routes[tid] = spec
-            self.proc_defs.append(self._process_def(spec))
+            name = allocate_name(tid, tid, "process", seen)
+            seen.add(name)
+            if name != tid:
+                self.proc_aliases[tid] = name
+                self.tool_aliases[tid] = name
+            self.proc_routes[name] = spec
+            self.proc_defs.append(self._process_def(spec, name))
         self.logger.log(f"process tools loaded={len(self.proc_defs)} path={path}")
 
     @staticmethod
-    def _process_def(spec):
+    def _process_def(spec, exposed_name=None):
+        exposed = exposed_name or public_name(spec["id"])
         props = {}
         required = []
         for p in spec.get("parameters") or []:
-            name = p.get("name")
-            if not name:
+            pname = p.get("name")
+            if not pname:
                 continue
             if p.get("kind") == "stringArray":
                 schema = {"type": "array", "items": {"type": "string"}}
@@ -729,12 +1226,12 @@ class AioServer:
                 schema = {"type": "string"}
             if p.get("maximumLength"):
                 schema["maxLength"] = p["maximumLength"]
-            props[name] = schema
+            props[pname] = schema
             if p.get("required"):
-                required.append(name)
+                required.append(pname)
         cap = spec.get("capability")
         return {
-            "name": spec["id"],
+            "name": exposed,
             "description": spec.get("summary") or spec.get("name") or spec["id"],
             "inputSchema": {"type": "object", "properties": props, "required": required},
             "annotations": {
@@ -784,16 +1281,7 @@ class AioServer:
         spec = job.spec
         args = job.params
         started = time.time()
-        with self.proc_lock:
-            self.proc_waiting += 1
-        self.proc_sem.acquire()
-        with self.proc_lock:
-            self.proc_waiting -= 1
-            self.proc_running += 1
         try:
-            job.started_at = time.time()
-            job.state = "running"
-            job.notify_started()
             argv = self._build_argv(spec, args)
             timeout = float(spec.get("timeoutSeconds", 60))
             limit = int(spec.get("outputByteLimit", 2 * 1024 * 1024))
@@ -820,15 +1308,21 @@ class AioServer:
             job.error = f"{type(e).__name__}: {e}"
             job.state = "error"
         finally:
-            with self.proc_lock:
-                self.proc_running -= 1
-            job.finished_at = time.time()
+            ran = time.time() - started
+            if job.error is None:
+                self.process_pool.durations[job.native].append(ran)
             if job.error:
                 job.result = {"content": [{"type": "text", "text": f"{job.tool} 失败：{job.error}"}],
                               "isError": True}
-            job.event.set()
-            self.logger.log(f"proc done tool={job.tool} ticket={job.ticket} "
-                            f"ran={time.time() - started:.2f}s err={1 if job.error else 0}")
+            info = {"tool": job.tool, "original": job.native, "ticket": job.ticket,
+                    "status": "error" if job.error else "ok",
+                    "duration_ms": round(ran * 1000, 1)}
+            if job.error:
+                info["error_code"] = _classify_error(job.error)
+                info["error"] = self.logger.summarize_error(job.error)
+            elif job.result is not None:
+                info.update(self.logger.summarize_result(job.result))
+            self.logger.emit("process_done", **info)
 
     def _env_for_process(self):
         env = os.environ.copy()
@@ -861,19 +1355,65 @@ class AioServer:
             "inputSchema": {"type": "object", "properties": {}},
         }]
 
-    def tools_list(self):
-        out = self.admin_tools() + list(self.proc_defs)
+    def _rebuild_exposed_tools(self):
+        """统一分配对外工具名：连字符转下划线，撞车加可读后缀，并保留旧名别名。"""
+        with self.name_lock:
+            seen = set(self._base_names) | set(self.proc_routes)
+            aliases = dict(self.proc_aliases)
+            renamed = []
+            collisions = []
+            for u in self.upstreams:
+                u.routes = {}
+                u.exposed_tools = []
+                for t in u.tools:
+                    native = t.get("name")
+                    if not native:
+                        continue
+                    raw_exposed = (native if str(native).startswith(u.raw_prefix)
+                                   else u.raw_prefix + native)
+                    desired = public_name(raw_exposed)
+                    exposed = allocate_name(desired, native, u.name, seen)
+                    if exposed != desired:
+                        collisions.append({"upstream": u.name, "tool": native,
+                                           "wanted": desired, "exposed": exposed})
+                    seen.add(exposed)
+                    u.routes[exposed] = native
+                    u.exposed_tools.append((exposed, t))
+                    if raw_exposed != exposed:
+                        aliases[raw_exposed] = exposed
+                        renamed.append({"old": raw_exposed, "new": exposed,
+                                        "upstream": u.name})
+                    legacy = u.raw_name + "_" + str(native)
+                    if legacy != raw_exposed:
+                        aliases.setdefault(legacy, exposed)
+            # 与真实工具名同名的旧名不作为别名，否则会遮蔽新路由
+            aliases = {k: v for k, v in aliases.items() if k not in seen and k != v}
+            self.tool_aliases = aliases
+            self.name_renames = renamed
+            self.name_collisions = collisions
+            if renamed:
+                for r in renamed:
+                    self.logger.log(f"tool name normalized old={r['old']} new={r['new']} "
+                                    f"up={r['upstream']}")
+            if collisions:
+                for c in collisions:
+                    self.logger.log(f"tool name collision up={c['upstream']} "
+                                    f"tool={c['tool']} wanted={c['wanted']} "
+                                    f"exposed={c['exposed']}")
+        return renamed, collisions
+
+    def tools_list(self, ignore_switches=False):
+        def switched_off(name):
+            return (not ignore_switches) and name in self.disabled_tools
+
+        out = [t for t in self.admin_tools() if not switched_off(t["name"])]
+        out += [t for t in self.proc_defs if not switched_off(t["name"])]
         seen = {t["name"] for t in out}
         for u in self.upstreams:
             if not u.enabled or not u.ever_ready:
                 continue
-            for t in u.tools:
-                native = t.get("name")
-                if not native:
-                    continue
-                exposed = native if native.startswith(u.prefix) else u.prefix + native
-                if exposed in seen:
-                    self.logger.log(f"tool name conflict {exposed} up={u.name}")
+            for exposed, t in u.exposed_tools:
+                if exposed in seen or switched_off(exposed):
                     continue
                 seen.add(exposed)
                 item = {
@@ -887,6 +1427,100 @@ class AioServer:
                     item["_meta"] = {"upstream_ready": False}
                 out.append(item)
         return out
+
+    def tool_owner(self, name):
+        """工具归属：native / process / 上游名；未知返回 None。"""
+        if name in self.NATIVE_TOOLS:
+            return "native"
+        if name in self.proc_routes:
+            return "process"
+        for u in self.upstreams:
+            if name in u.routes:
+                return u.name
+        up = self._upstream_for_tool(name)
+        return up.name if up else None
+
+    def _upstream_for_tool(self, name):
+        """按路由或前缀反查上游；上游未启动时也能识别。"""
+        for u in self.upstreams:
+            if name in u.routes:
+                return u
+        for u in self.upstreams:
+            pref = public_name(u.raw_prefix)
+            if pref and name.startswith(pref):
+                return u
+        return None
+
+    def disabled_reason(self, name):
+        """返回关闭原因；未关闭返回 None。"""
+        if name in self.disabled_tools:
+            return "该工具已关闭"
+        for u in self.upstreams:
+            if name in u.routes and not u.enabled:
+                return f"该工具已关闭（所属上游 {u.name} 已停用）"
+        return None
+
+    def all_tool_names(self):
+        """当前可加载的工具名（含显式关闭项），不含未启用上游的工具。"""
+        names = [t["name"] for t in self.admin_tools()]
+        names += [t["name"] for t in self.proc_defs]
+        for u in self.upstreams:
+            if not u.enabled or not u.ever_ready:
+                continue
+            names += [exposed for exposed, _ in u.exposed_tools]
+        return sorted(set(names))
+
+    def persist_tool_switches(self):
+        ts = self.cfg.setdefault("tool_switches", {})
+        ts["disabled"] = sorted(self.disabled_tools)
+        self.save_config()
+
+    def _set_tools_enabled(self, names, enabled):
+        known = set(self.all_tool_names()) | set(self.disabled_tools)
+        resolved = []
+        for raw in names:
+            if not raw:
+                continue
+            name, _ = self.resolve_tool_alias(str(raw))
+            if name not in known:
+                raise ValueError(f"unknown tool {raw}")
+            if name not in resolved:
+                resolved.append(name)
+        if enabled:
+            for n in resolved:
+                self.disabled_tools.discard(n)
+        else:
+            self.disabled_tools.update(resolved)
+        self.persist_tool_switches()
+        self.logger.log(f"admin tools {'enable' if enabled else 'disable'} "
+                        f"n={len(resolved)} set={','.join(resolved)[:200]}")
+        return {"enabled": enabled, "tools": resolved,
+                "disabled_total": len(self.disabled_tools),
+                "tools_total": len(self.tools_list())}
+
+    def _schema_stats(self):
+        def size(items):
+            return len(json.dumps({"tools": items}, ensure_ascii=False).encode("utf-8"))
+
+        current = self.tools_list()
+        full = self.tools_list(ignore_switches=True)
+        return {
+            "current_tools": len(current),
+            "current_schema_bytes": size(current),
+            "all_switches_on_tools": len(full),
+            "all_switches_on_schema_bytes": size(full),
+            "saved_tools": len(full) - len(current),
+            "saved_schema_bytes": size(full) - size(current),
+        }
+
+    def resolve_tool_alias(self, name):
+        """旧名 → 新名；真实工具名优先，避免别名遮蔽现行路由。"""
+        if name in self.proc_routes or any(name in u.routes for u in self.upstreams):
+            return name, None
+        new = self.tool_aliases.get(name)
+        if new:
+            return new, name
+        return name, None
 
     def find_route(self, name):
         spec = self.proc_routes.get(name)
@@ -933,74 +1567,377 @@ class AioServer:
             })
         return notify
 
-    def _error(self, send, mid, text):
+    def _error(self, send, mid, text, *, code="INTERNAL_ERROR", tool=None,
+               upstream=None, raw=None, cause=None, retryable=False,
+               suggestion=None, extra=None, client_name=None,
+               client_version=None, severity=None, rule=None):
+        """统一错误信封：固定字段，供 IDE 解析；同时保留人话文本。"""
+        now = time.time()
+        ts = _dt.datetime.fromtimestamp(now).astimezone().isoformat(timespec="milliseconds")
+        trace_id = str(mid) if mid is not None else uuid.uuid4().hex[:16]
+        raw_text = raw if raw is not None else text
+        if cause is None:
+            cause = {"type": "Error", "detail": text}
+        if severity is None:
+            severity, rule = self._note_failure(tool, code, ts)
+        seq = self.logger.emit("tool_error", trace_id=trace_id, code=code,
+                               severity=severity, rule=rule,
+                               tool=tool, upstream=upstream,
+                               client_name=client_name or "unknown",
+                               client_version=client_version or "",
+                               raw=str(raw_text)[:2000], cause=cause,
+                               retryable=bool(retryable))
+        path = self.logger._path()
+        err = {
+            "code": code,
+            "severity": severity,
+            "rule": rule,
+            "message": text,
+            "tool": tool,
+            "upstream": upstream,
+            "client_name": client_name or "unknown",
+            "client_version": client_version or "",
+            "cause": cause,
+            "raw": raw_text,
+            "ts": ts,
+            "trace_id": trace_id,
+            "log": {"path": path, "line": seq,
+                    "ref": f"{os.path.basename(path)}#{seq}"},
+            "retryable": bool(retryable),
+            "suggestion": suggestion or "查看对应日志行定位原因；如需重试请稍后再试。",
+        }
+        if extra:
+            err.update(extra)
         send({"jsonrpc": "2.0", "id": mid,
-              "result": {"content": [{"type": "text", "text": text}], "isError": True}})
+              "result": {"content": [{"type": "text", "text": text}],
+                         "structuredContent": {"ok": False, "error": err},
+                         "isError": True}})
 
-    def handle_call(self, req, send):
+    NATIVE_TOOLS = {"aio_task_status", "aio_cancel", "aio_queue_stats"}
+
+    def handle_call(self, req, send, conn_ctx=None):
         mid = req.get("id")
+        client_name = (conn_ctx or {}).get("client_name") or "unknown"
+        client_version = (conn_ctx or {}).get("client_version") or ""
         params = req.get("params") or {}
-        name = params.get("name")
+        requested = params.get("name")
+        name, alias_from = self.resolve_tool_alias(requested)
         args = params.get("arguments") or {}
         token = (params.get("_meta") or {}).get("progressToken")
         notify = self.make_notify(send, token)
+        started = time.time()
+        ctx = {"upstream": "native" if name in self.NATIVE_TOOLS else None,
+               "kind": "native" if name in self.NATIVE_TOOLS else None,
+               "native": name, "client_name": client_name,
+               "client_version": client_version}
+        done = {"logged": False}
+
+        def alias_notice():
+            if not alias_from:
+                return None
+            return (f"注意：工具 {alias_from} 已更名为 {name}，本次已按新名路由；"
+                    f"后续请直接使用 {name}。")
+
+        def log_call(obj=None, exc=None):
+            if done["logged"]:
+                return
+            done["logged"] = True
+            status = "ok"
+            summary = {}
+            err_code = None
+            err = None
+            if exc is not None:
+                status = "error"
+                err_code = "INTERNAL_ERROR"
+                err = self.logger.summarize_error(f"{type(exc).__name__}: {exc}")
+            elif obj is not None:
+                if obj.get("error"):
+                    status = "error"
+                    e = obj["error"]
+                    err_code = e.get("code")
+                    err = self.logger.summarize_error(e.get("message") or e)
+                else:
+                    # 上游 success 是完整 JSON-RPC 响应；进程 success 是裸 result
+                    if "result" in obj:
+                        result = obj.get("result") or {}
+                    elif any(k in obj for k in ("content", "isError", "structuredContent")):
+                        result = obj
+                    else:
+                        result = {}
+                    if result.get("isError"):
+                        status = "error"
+                        text = _result_text(result)
+                        err_code = _classify_error(text)
+                        err = self.logger.summarize_error(text)
+                    elif (result.get("_meta") or {}).get("ticket"):
+                        status = "queued"
+                    if result:
+                        summary = self.logger.summarize_result(result)
+            fields = {
+                "call_id": mid,
+                "upstream": ctx["upstream"],
+                "tool": name,
+                "original": alias_from or ctx["native"] or requested,
+                "native": ctx["native"],
+                "kind": ctx["kind"],
+                "client_name": client_name,
+                "client_version": client_version,
+                "status": status,
+                "ok": status == "ok",
+                "duration_ms": round((time.time() - started) * 1000, 1),
+            }
+            if alias_from:
+                fields["alias"] = True
+            fields.update(self.logger.summarize_args(args))
+            fields.update(summary)
+            if err_code is not None:
+                fields["error_code"] = err_code
+            if err:
+                fields["error"] = err
+            if status == "ok":
+                self._note_success(name)
+            done["fields"] = fields
+            seq = self.logger.emit("tool_call", **fields)
+            fields["ref"] = f"{os.path.basename(self.logger._path())}#{seq}"
+
+        def send_logged(obj):
+            notice = alias_notice()
+            if notice and isinstance(obj, dict):
+                result = obj.get("result")
+                if not isinstance(result, dict):
+                    result = obj
+                content = result.get("content")
+                if not isinstance(content, list):
+                    content = []
+                    result["content"] = content
+                content.append({"type": "text", "text": notice})
+            log_call(obj=obj)
+            # 每次工具调用都向 agent 回传本次调用的强相关元信息，便于其判断与重试。
+            # 放在 result._meta.aio，不触碰 content / isError / structuredContent，兼容现有客户端。
+            if isinstance(obj, dict):
+                # 标准 JSON-RPC 结果在 obj["result"]；process 路径的简化结果直接是 obj 本身。
+                result = obj.get("result") if isinstance(obj.get("result"), dict) else obj
+                meta = result.get("_meta")
+                if not isinstance(meta, dict):
+                    meta = {}
+                f = done.get("fields") or {}
+                aio = {
+                    "tool": f.get("tool", name),
+                    "upstream": f.get("upstream"),
+                    "status": f.get("status"),
+                    "duration_ms": f.get("duration_ms"),
+                    "call_id": f.get("call_id"),
+                    "client": client_name,
+                }
+                for key in ("ticket", "queue_position", "eta_sec", "error_code", "ref"):
+                    if key in f:
+                        aio[key] = f[key]
+                existing = meta.get("aio")
+                if isinstance(existing, dict):
+                    aio.update(existing)
+                meta["aio"] = aio
+                result["_meta"] = meta
+            send(obj)
+
+        up_owner = self._upstream_for_tool(name)
+        owner_label = (up_owner.name if up_owner else
+                       "process" if name in self.proc_routes else
+                       "native" if name in self.NATIVE_TOOLS else None)
+        reason = self.disabled_reason(name)
+        if reason:
+            ctx.update(upstream=owner_label or "native",
+                       kind="disabled" if name in self.disabled_tools else "upstream_disabled")
+            self._error(send_logged, mid,
+                        f"{reason}：{name}。可在管理入口重新开启后再调用。",
+                        code=("TOOL_DISABLED" if name in self.disabled_tools
+                              else "UPSTREAM_DISABLED"),
+                        tool=name, upstream=owner_label, raw=reason,
+                        cause={"type": "Disabled", "detail": reason},
+                        retryable=False,
+                        suggestion="在管理入口重新开启该工具或所属上游后重试。",
+                        client_name=client_name, client_version=client_version)
+            return
+
+        if up_owner is not None:
+            auth = self._auth_snapshot(up_owner)
+            if auth["required"] and not auth["usable"]:
+                code = ("AUTH_REQUIRED" if auth["state"] == "unauthorized"
+                        else "AUTH_INVALID")
+                ctx.update(upstream=up_owner.name, kind="auth")
+                self._error(send_logged, mid,
+                            f"鉴权不可用：{auth['missing']}（{up_owner.name}）",
+                            code=code, tool=name, upstream=up_owner.name,
+                            raw=auth.get("last_error") or auth["missing"],
+                            cause={"type": "Auth", "state": auth["state"]},
+                            retryable=False,
+                            suggestion="先在管理入口完成该上游的 OAuth 授权再调用。",
+                            client_name=client_name, client_version=client_version)
+                return
+
+        if up_owner is not None and not up_owner.enabled:
+            ctx.update(upstream=up_owner.name, kind="upstream_disabled")
+            self._error(send_logged, mid,
+                        f"所属上游已停用：{up_owner.name}（工具 {name}）",
+                        code="UPSTREAM_DISABLED", tool=name,
+                        upstream=up_owner.name,
+                        raw=f"upstream {up_owner.name} disabled",
+                        cause={"type": "UpstreamDisabled", "detail": up_owner.name},
+                        retryable=False,
+                        suggestion="在管理入口启用该上游后重试。",
+                        client_name=client_name, client_version=client_version)
+            return
+        if up_owner is not None and not up_owner.ready:
+            ctx.update(upstream=up_owner.name, kind="upstream_not_ready")
+            self._error(send_logged, mid,
+                        f"上游未就绪：{up_owner.name}（工具 {name}）",
+                        code="UPSTREAM_NOT_READY", tool=name,
+                        upstream=up_owner.name,
+                        raw=(getattr(up_owner, "last_error", None) or "upstream not ready"),
+                        cause={"type": "UpstreamNotReady",
+                               "detail": getattr(up_owner, "last_error", None) or "not ready"},
+                        retryable=True,
+                        suggestion="上游正在启动或暂时不可用，稍后重试。",
+                        client_name=client_name, client_version=client_version)
+            return
+
         try:
             if name == "aio_task_status":
-                self._task_status(send, mid, args)
+                self._task_status(send_logged, mid, args)
                 return
             if name == "aio_cancel":
-                self._cancel(send, mid, args)
+                self._cancel(send_logged, mid, args)
                 return
             if name == "aio_queue_stats":
-                self._queue_stats(send, mid)
+                self._queue_stats(send_logged, mid)
                 return
             kind, route = self.find_route(name)
             if kind == "process":
-                self._process_call(req, mid, name, route, args, notify, send)
+                ctx.update(upstream="process", kind="process",
+                           native=route.get("id") or name)
+                self._process_call(req, mid, name, route, args, notify, send_logged,
+                                   client_name=client_name,
+                                   client_version=client_version)
                 return
             if kind == "upstream":
-                self._upstream_call(req, mid, name, route, args, notify, send)
+                up, native = route
+                ctx.update(upstream=up.name, kind="upstream", native=native)
+                self._upstream_call(req, mid, name, route, args, notify, send_logged,
+                                    client_name=client_name,
+                                    client_version=client_version)
                 return
-            self._error(send, mid, f"unknown tool {name}")
+            self._error(send_logged, mid, f"未知工具：{name}",
+                        code="UNKNOWN_TOOL", tool=name, upstream=owner_label,
+                        raw=f"unknown tool {name}",
+                        cause={"type": "UnknownTool", "detail": name},
+                        retryable=False,
+                        suggestion="检查工具名或先调用 tools/list 获取可用工具。",
+                        client_name=client_name, client_version=client_version)
         except Exception as e:
-            self.logger.log(f"call fail tool={name} err={type(e).__name__}: {e}")
-            self._error(send, mid, f"{name} 失败：{type(e).__name__}: {e}")
+            log_call(exc=e)
+            self._error(send_logged, mid, f"{name} 失败：{type(e).__name__}: {e}",
+                        code="INTERNAL_ERROR", tool=name, upstream=owner_label,
+                        raw=f"{type(e).__name__}: {e}",
+                        cause={"type": type(e).__name__, "detail": str(e)},
+                        retryable=False,
+                        suggestion="查看日志该行异常栈定位；修复后再试。",
+                        client_name=client_name, client_version=client_version)
 
-    def _upstream_call(self, req, mid, name, route, args, notify, send):
+    def _upstream_call(self, req, mid, name, route, args, notify, send,
+                       client_name=None, client_version=None):
         up, native = route
-        if up.name in EXCLUSIVE_UPSTREAMS and up.active is not None:
-            occ = up.active.ticket
-            self.logger.log(f"reject exclusive up={up.name} tool={name} occupied_by={occ}")
-            self._error(send, mid,
-                        f"上游 {up.name} 被 ticket={occ} 占用，拒绝并发调用；"
-                        f"稍后重试或先查 aio_task_status(ticket={occ})")
-            return
         try:
             job = up.submit(name, native, args, notify)
+        except MutexBusy as e:
+            self.logger.emit("call_reject", upstream=up.name, tool=name,
+                             ticket=e.owner.ticket, reason="mutex_busy",
+                             group=e.group, owner_tool=e.owner.tool)
+            self._error(send, mid,
+                        f"工具 {name} 被互斥组 {e.group} 的 {e.owner.tool}"
+                        f"（ticket={e.owner.ticket}，{e.owner.state}）占用，已拒绝；"
+                        f"稍后重试或先查 aio_task_status(ticket={e.owner.ticket})",
+                        code="MUTEX_BUSY", tool=name, upstream=up.name,
+                        raw=f"MutexBusy group={e.group} owner={e.owner.tool} "
+                            f"ticket={e.owner.ticket}",
+                        cause={"type": "MutexBusy", "group": e.group,
+                               "owner_tool": e.owner.tool,
+                               "owner_ticket": e.owner.ticket},
+                        retryable=True,
+                        suggestion="等待占用方结束，或先查 aio_task_status 后重试。",
+                        client_name=client_name, client_version=client_version)
+            return
         except UpstreamDown as e:
-            self._error(send, mid, f"{name} 暂不可用：{e}")
+            self._error(send, mid, f"{name} 暂不可用：{e}",
+                        code="UPSTREAM_DOWN", tool=name, upstream=up.name,
+                        raw=str(e), cause={"type": "UpstreamDown", "detail": str(e)},
+                        retryable=True,
+                        suggestion="上游进程未运行或已退出，稍后重试；持续失败请查看日志。",
+                        client_name=client_name, client_version=client_version)
             return
         wait = up.queue_timeout
         if job.event.wait(wait):
             if job.cancelled:
-                self._error(send, mid, f"{name} 已取消（ticket={job.ticket}）")
+                self._error(send, mid, f"{name} 已取消（ticket={job.ticket}）",
+                            code="CANCELLED", tool=name, upstream=up.name,
+                            raw="cancelled", cause={"type": "Cancelled",
+                                                    "ticket": job.ticket},
+                            retryable=False,
+                            suggestion="如需结果请重新发起调用。",
+                            client_name=client_name, client_version=client_version)
             elif job.error:
-                self._error(send, mid, f"{name} 执行失败：{job.error}")
+                low = str(job.error).lower()
+                is_auth = any(k in low for k in ("auth", "unauthorized", "401", "token"))
+                self._error(send, mid, f"{name} 执行失败：{job.error}",
+                            code="AUTH_INVALID" if is_auth else "UPSTREAM_ERROR",
+                            tool=name, upstream=up.name, raw=str(job.error),
+                            cause={"type": "UpstreamError",
+                                   "detail": str(job.error)[:500]},
+                            retryable=not is_auth,
+                            suggestion=("重新完成该上游鉴权后重试。" if is_auth else
+                                        "查看日志该行原始 stderr；稍后重试。"),
+                            client_name=client_name, client_version=client_version)
             else:
                 resp = dict(job.result or {})
-                resp["id"] = mid
-                send(resp)
+                inner = resp.get("result") if isinstance(resp.get("result"), dict) else resp
+                if inner.get("isError"):
+                    text = _result_text(inner)
+                    self._error(send, mid, text,
+                                code="UPSTREAM_ERROR", tool=name, upstream=up.name,
+                                raw=text,
+                                cause={"type": "UpstreamError",
+                                       "detail": text[:500]},
+                                retryable=True,
+                                suggestion="查看日志该行上游返回原文；修正参数或稍后重试。",
+                                client_name=client_name,
+                                client_version=client_version)
+                    return
+            resp["id"] = mid
+            # 上游成功结果也回传本次调用元信息（send 是 send_logged 注入的闭包）。
+            pmeta = resp.get("_meta")
+            if not isinstance(pmeta, dict):
+                pmeta = {}
+            pmeta.setdefault("aio", {
+                "tool": name, "upstream": up.name, "status": "ok",
+                "ticket": job.ticket, "call_id": mid, "client": client_name,
+                "duration_ms": round((time.time() - (job.started_at or time.time())) * 1000, 1),
+            })
+            resp["_meta"] = pmeta
+            send(resp)
             return
+        if job.state == "running":
+            text = (f"仍在执行（mode={up.queue_mode}）：ticket={job.ticket}，"
+                    f"已运行 {time.time() - (job.started_at or time.time()):.0f} 秒。"
+                    f"取结果：aio_task_status(ticket={job.ticket})。")
+        else:
+            text = (f"排队中（mode={up.queue_mode}）：ticket={job.ticket} "
+                    f"前面还有 {max(0, job.position - 1)} 个请求，"
+                    f"预计还需 {job.eta:.0f} 秒（p95 {job.eta_p95:.0f} 秒）"
+                    f"{'（估算，样本不足）' if job.estimated else ''}。"
+                    f"可取消：aio_cancel(ticket={job.ticket})；"
+                    f"取结果：aio_task_status(ticket={job.ticket})。")
         send({
             "jsonrpc": "2.0", "id": mid,
             "result": {
-                "content": [{"type": "text", "text":
-                             f"排队中（mode={up.queue_mode}）：ticket={job.ticket} "
-                             f"前面还有 {max(0, job.position - 1)} 个请求，"
-                             f"预计还需 {job.eta:.0f} 秒（p95 {job.eta_p95:.0f} 秒）"
-                             f"{'（估算，样本不足）' if job.estimated else ''}。"
-                             f"可取消：aio_cancel(ticket={job.ticket})；"
-                             f"取结果：aio_task_status(ticket={job.ticket})。"}],
+                "content": [{"type": "text", "text": text}],
                 "isError": False,
                 "_meta": {"ticket": job.ticket, "position": job.position,
                           "eta_sec": round(job.eta, 1),
@@ -1010,30 +1947,91 @@ class AioServer:
             },
         })
 
-    def _process_call(self, req, mid, name, spec, args, notify, send):
+    def _process_call(self, req, mid, name, spec, args, notify, send,
+                      client_name=None, client_version=None):
         tk = new_ticket()
-        job = Job(tk, "process", name, name, args, notify)
+        job = Job(tk, "process", name, spec.get("id") or name, args, notify)
         job.spec = spec
+        job.pool = self.process_pool
+        job.mode = self.process_pool.queue_mode
+        job.priority = self.process_pool.queue_priority
         with TASKS_LOCK:
             TASKS[tk] = job
-        job.notify_update()
-        thread = threading.Thread(target=self._run_process, args=(job,), daemon=True)
-        thread.start()
+        up_limit = self.limits.upstream_limit(self.process_pool)
+        tool_limit = self.limits.tool_limit(name, up_limit)
+        group = self.limits.group_for(name)
+        try:
+            self.scheduler.submit(job, up_limit, tool_limit, group)
+        except MutexBusy as e:
+            with TASKS_LOCK:
+                TASKS.pop(tk, None)
+            self.logger.emit("call_reject", upstream="process", tool=name,
+                             ticket=e.owner.ticket, reason="mutex_busy",
+                             group=e.group, owner_tool=e.owner.tool)
+            self._error(send, mid,
+                        f"工具 {name} 被互斥组 {e.group} 的 {e.owner.tool}"
+                        f"（ticket={e.owner.ticket}，{e.owner.state}）占用，已拒绝；"
+                        f"稍后重试或先查 aio_task_status(ticket={e.owner.ticket})",
+                        code="MUTEX_BUSY", tool=name, upstream="process",
+                        raw=f"MutexBusy group={e.group} owner={e.owner.tool} "
+                            f"ticket={e.owner.ticket}",
+                        cause={"type": "MutexBusy", "group": e.group,
+                               "owner_tool": e.owner.tool,
+                               "owner_ticket": e.owner.ticket},
+                        retryable=True,
+                        suggestion="等待占用方结束，或先查 aio_task_status 后重试。",
+                        client_name=client_name, client_version=client_version)
+            return
         ev = job.event.wait(self.wait_limit)
-        self.logger.log(f"proc wait tool={name} ticket={tk} ev={ev} "
-                        f"result={'yes' if job.result is not None else 'no'}")
+        self.logger.emit("process_wait", tool=name, original=job.native, ticket=tk,
+                         finished=bool(ev), state=job.state)
         if ev:
+            if job.error:
+                self._error(send, mid, f"{name} 执行失败：{job.error}",
+                            code="PROCESS_ERROR", tool=name, upstream="process",
+                            raw=str(job.error),
+                            cause={"type": "ProcessError",
+                                   "detail": str(job.error)[:500]},
+                            retryable=True,
+                            suggestion="查看日志该行原始 stderr；修正参数或稍后重试。",
+                            client_name=client_name, client_version=client_version)
+                return
             resp = dict(job.result or {})
+            if resp.get("isError"):
+                text = _result_text(resp)
+                self._error(send, mid, text,
+                            code="PROCESS_ERROR", tool=name, upstream="process",
+                            raw=text,
+                            cause={"type": "ProcessError", "detail": text[:500]},
+                            retryable=True,
+                            suggestion="查看日志该行原始 stderr；修正参数或稍后重试。",
+                            client_name=client_name, client_version=client_version)
+                return
             resp["id"] = mid
+            pmeta = resp.get("_meta")
+            if not isinstance(pmeta, dict):
+                pmeta = {}
+            pmeta.setdefault("aio", {
+                "tool": name, "upstream": "process", "status": "ok",
+                "ticket": tk, "call_id": mid, "client": client_name,
+                "duration_ms": round((time.time() - (job.started_at or time.time())) * 1000, 1),
+            })
+            resp["_meta"] = pmeta
             send(resp)
-            self.logger.log(f"proc sent tool={name} ticket={tk} mid={mid}")
             return
         send({
             "jsonrpc": "2.0", "id": mid,
             "result": {
                 "content": [{"type": "text", "text":
-                             f"仍在执行：ticket={tk}。可用 aio_task_status(ticket={tk}) 取结果。"}],
-                "isError": False, "_meta": {"ticket": tk},
+                             f"排队中：ticket={tk}，前面还有 {max(0, job.position - 1)} 个请求，"
+                             f"预计还需 {job.eta:.0f} 秒（p95 {job.eta_p95:.0f} 秒）"
+                             f"{'（估算，样本不足）' if job.estimated else ''}。"
+                             f"可用 aio_task_status(ticket={tk}) 取结果。"}],
+                "isError": False,
+                "_meta": {"ticket": tk, "position": job.position,
+                          "eta_sec": round(job.eta, 1),
+                          "eta_p95_sec": round(job.eta_p95, 1),
+                          "mode": job.mode},
             },
         })
 
@@ -1064,10 +2062,10 @@ class AioServer:
             j = TASKS.get(tk)
         if not j:
             text = f"ticket {tk} 不存在"
-        elif j.upstream is None:
-            text = f"ticket {tk} 不是上游排队任务，无法取消"
+        elif j.pool is None:
+            text = f"ticket {tk} 不是排队任务，无法取消"
         else:
-            r = j.upstream.cancel(tk)
+            r = self.scheduler.cancel(tk)
             if r is True:
                 text = f"ticket={tk} 已取消"
             elif r is False:
@@ -1091,10 +2089,23 @@ class AioServer:
                          f"timeout={u.queue_timeout:.0f}s prio={u.queue_priority} "
                          f"qlen={len(u.waiting)} active={len(u.active_jobs)} "
                          f"tools={len(u.routes)} latency={avg}")
-        with self.proc_lock:
-            running, waiting = self.proc_running, self.proc_waiting
+        p = self.process_pool
         lines.append(f"process: enabled={bool(self.proc_routes)} tools={len(self.proc_routes)} "
-                     f"running={running} waiting={waiting} limit={self.process_concurrency}")
+                     f"running={len(p.active_jobs)} waiting={len(p.waiting)} "
+                     f"limit={p.max_concurrency}")
+        lines.append(f"global: max_concurrency={self.limits.global_max} "
+                     f"running={len(self.scheduler.running)} "
+                     f"basis={self.limits.global_basis}")
+        if self.limits.tools:
+            parts = [f"{name}={spec['max_concurrency']}"
+                     for name, spec in sorted(self.limits.tools.items())]
+            lines.append("tool_limits: " + ", ".join(parts))
+        snap = self.scheduler.snapshot()
+        for gname, spec in self.limits.mutex_groups.items():
+            owner = snap["group_owner"].get(gname)
+            owner_text = f"{owner[0]}#{owner[1]}" if owner else "-"
+            lines.append(f"mutex {gname}: owner={owner_text} "
+                         f"tools={len(spec['tools'])} basis={spec['basis']}")
         send({"jsonrpc": "2.0", "id": mid,
               "result": {"content": [{"type": "text", "text": "\n".join(lines)}]}})
 
@@ -1108,11 +2119,15 @@ class AioServer:
                         TASKS.pop(tk, None)
 
     # ---------- 请求分发 ----------
-    def process_message(self, req, send):
+    def process_message(self, req, send, conn_ctx=None):
         method = req.get("method")
         mid = req.get("id")
         params = req.get("params") or {}
         if method == "initialize":
+            info = params.get("clientInfo") or {}
+            if conn_ctx is not None:
+                conn_ctx["client_name"] = str(info.get("name") or "").strip() or "unknown"
+                conn_ctx["client_version"] = str(info.get("version") or "")
             pv = params.get("protocolVersion")
             if not isinstance(pv, str) or not pv:
                 pv = "2024-11-05"
@@ -1128,7 +2143,8 @@ class AioServer:
         elif method == "tools/list":
             send({"jsonrpc": "2.0", "id": mid, "result": {"tools": self.tools_list()}})
         elif method == "tools/call":
-            threading.Thread(target=self.handle_call, args=(req, send), daemon=True).start()
+            threading.Thread(target=self.handle_call,
+                             args=(req, send, conn_ctx), daemon=True).start()
         elif method and method.startswith("admin/"):
             if method not in ("admin/status", "admin/tools"):
                 self.logger.log(f"admin {method}")
@@ -1162,13 +2178,262 @@ class AioServer:
             return {"jsonrpc": "2.0", "id": req.get("id"),
                     "error": {"code": -32000, "message": "timeout"}}
 
+    # ---------- 鉴权与工具上限 ----------
+    AUTH_INTENT_TIMEOUT = 600
+
+    def _auth_snapshot(self, up):
+        cfg = up.spec.get("oauth") or {}
+        snap = {"required": bool(cfg), "state": "not_required", "usable": True,
+                "missing": None, "expires_at": None, "seconds_left": None,
+                "has_refresh_token": False, "scopes": cfg.get("scopes") or [],
+                "pending": False, "last_error": None, "last_error_at": None}
+        if not cfg:
+            return snap
+        intent = self.auth_intent.get(up.raw_name)
+        if intent and time.time() - intent.get("since", 0) > self.AUTH_INTENT_TIMEOUT:
+            self.auth_intent.pop(up.raw_name, None)
+            self.auth_failures[up.raw_name] = {
+                "reason": "授权超时，已回到关闭", "at": time.time()}
+            intent = None
+        st = self.oauth.status(up.raw_name)
+        state = st.get("state")
+        missing = None
+        if state == "unauthorized":
+            missing = "尚未授权，需要完成 OAuth 授权"
+        elif state == "needs_reauth":
+            missing = "授权已失效，需要重新授权"
+        elif state == "expiring":
+            missing = "访问令牌即将过期，将自动刷新"
+        snap.update(st)
+        fail = self.auth_failures.get(up.raw_name)
+        snap.update({"state": state, "usable": state in ("authorized", "expiring"),
+                     "missing": missing, "pending": bool(self.auth_intent.get(up.raw_name)),
+                     "last_error": fail.get("reason") if fail else None,
+                     "last_error_at": fail.get("at") if fail else None})
+        return snap
+
+    def _upstream_status(self, up):
+        auth = self._auth_snapshot(up)
+        return {"upstream": up.name, "raw_name": up.raw_name,
+                "enabled": up.enabled, "ready": up.ready,
+                "usable": bool(up.enabled and up.ready and auth["usable"]),
+                "auth": auth}
+
+    def _enable_after_auth(self, provider):
+        up = next((u for u in self.upstreams if u.raw_name == provider), None)
+        self.auth_intent.pop(provider, None)
+        if up is None:
+            return False
+        up.enabled = True
+        up.spec["enabled"] = True
+        ok = up.start_once()
+        if ok:
+            self.auth_failures.pop(provider, None)
+            self.logger.log(f"auth enable up={up.name} ok=True")
+        else:
+            up.enabled = False
+            up.spec["enabled"] = False
+            up.stop()
+            self.auth_failures[provider] = {
+                "reason": "授权后上游启动失败", "at": time.time()}
+            self.logger.log(f"auth enable up={up.name} ok=False")
+        self.save_config()
+        return ok
+
+    def _error_policy(self):
+        p = self.cfg.get("error_policy") or {}
+        try:
+            thr = int(p.get("consecutive_failure_threshold", 3))
+        except (TypeError, ValueError):
+            thr = 3
+        return {"consecutive_failure_threshold": max(1, thr)}
+
+    def _note_failure(self, tool, code, ts):
+        """单次失败记 warning；连续失败达阈值/整链故障记 error。返回 (severity, rule)。"""
+        thr = self._error_policy()["consecutive_failure_threshold"]
+        if code in ("TOOL_DISABLED", "UPSTREAM_DISABLED", "UNKNOWN_TOOL", "MUTEX_BUSY"):
+            return "warning", code
+        with self.health_lock:
+            h = self.tool_health.setdefault(tool or "unknown", {
+                "consecutive_failures": 0, "total_failures": 0,
+                "last_error_code": None, "last_failure_at": None,
+                "last_success_at": None})
+            h["consecutive_failures"] += 1
+            h["total_failures"] += 1
+            h["last_error_code"] = code
+            h["last_failure_at"] = ts
+            n = h["consecutive_failures"]
+        if code in ("UPSTREAM_DOWN", "AUTH_INVALID", "AUTH_REQUIRED",
+                    "SCHEDULER_ERROR", "INTERNAL_ERROR"):
+            return "error", code
+        if n >= thr:
+            return "error", "CONSECUTIVE_FAILURES"
+        return "warning", "SINGLE_CALL_FAILURE"
+
+    def _note_success(self, tool):
+        with self.health_lock:
+            h = self.tool_health.get(tool or "unknown")
+            if h:
+                h["consecutive_failures"] = 0
+                h["last_success_at"] = _dt.datetime.now().astimezone().isoformat(
+                    timespec="milliseconds")
+
+    def _health(self):
+        thr = self._error_policy()["consecutive_failure_threshold"]
+        reasons = []
+        for u in self.upstreams:
+            if not u.enabled:
+                continue
+            if not u.ready:
+                reasons.append({"code": "UPSTREAM_NOT_READY", "severity": "warning",
+                                "upstream": u.name})
+            if u.spec.get("oauth"):
+                a = self._auth_snapshot(u)
+                if not a["usable"]:
+                    reasons.append({"code": "AUTH_INVALID", "severity": "error",
+                                    "upstream": u.name,
+                                    "detail": a.get("missing")})
+        with self.health_lock:
+            for t, h in self.tool_health.items():
+                if h["consecutive_failures"] >= thr:
+                    reasons.append({"code": "CONSECUTIVE_FAILURES",
+                                    "severity": "error", "tool": t,
+                                    "count": h["consecutive_failures"],
+                                    "threshold": thr})
+        status = ("error" if any(r["severity"] == "error" for r in reasons)
+                  else ("warning" if reasons else "ok"))
+        return {"status": status, "reasons": reasons,
+                "policy": self._error_policy()}
+
+    def _client_stats(self, client_filter=None, include_history=False):
+        """按 initialize 上报的 clientInfo 聚合调用次数/失败数/最近活跃时间。"""
+        agg = {}
+        since = "" if include_history else self.started_at_iso
+        log_dir = os.path.dirname(self.logger._path())
+        _files = [self.logger._path()]
+        _today = _dt.date.today()
+        for i in range(1, 15):
+            p = os.path.join(log_dir, "aio-mcp-%s.log" % (
+                _today - _dt.timedelta(days=i)).strftime("%Y%m%d"))
+            if os.path.exists(p):
+                _files.append(p)
+        for path in _files:
+            if "legacy" in os.path.basename(path):
+                continue
+            try:
+                fh = open(path, encoding="utf-8")
+            except OSError:
+                continue
+            with fh:
+                for line in fh:
+                    is_call = '"event":"tool_call"' in line
+                    is_err = '"event":"tool_error"' in line
+                    if not (is_call or is_err):
+                        continue
+                    try:
+                        o = json.loads(line)
+                    except Exception:
+                        continue
+                    if since and (o.get("ts") or "") < since:
+                        continue
+                    cn = o.get("client_name") or "unknown"
+                    if client_filter and cn != client_filter:
+                        continue
+                    st = agg.setdefault(cn, {
+                        "client_name": cn, "calls": 0, "failures": 0,
+                        "errors": 0, "last_active": None, "versions": []})
+                    if is_call:
+                        st["calls"] += 1
+                        if o.get("status") == "error":
+                            st["failures"] += 1
+                    elif o.get("severity") == "error":
+                        st["errors"] += 1
+                    ver = o.get("client_version") or ""
+                    if ver and ver not in st["versions"]:
+                        st["versions"].append(ver)
+                    ts = o.get("ts")
+                    if ts and (st["last_active"] is None or ts > st["last_active"]):
+                        st["last_active"] = ts
+        return {"since": since or None, "filter": client_filter,
+                "clients": sorted(agg.values(), key=lambda x: x["client_name"])}
+
+    def _tool_limit_info(self, raw):
+        name, _ = self.resolve_tool_alias(str(raw or ""))
+        owner = self.tool_owner(name)
+        if owner is None:
+            raise ValueError(f"unknown tool {raw}")
+        pool = None
+        if owner == "process":
+            pool = self.process_pool
+        elif owner != "native":
+            pool = next((u for u in self.upstreams if u.name == owner), None)
+        up_limit = (self.limits.global_max if pool is None
+                    else self.limits.upstream_limit(pool))
+        spec = self.limits.tools.get(name) or {}
+        configured = int(spec.get("max_concurrency", 0) or 0)
+        p95_ms = None
+        if pool is not None and hasattr(pool, "routes"):
+            native = pool.routes.get(name)
+            if native:
+                sec, estimated = pool.quantile_for(native, 0.95)
+                p95_ms = round(sec * 1000, 1) if not estimated else None
+        return {"tool": name, "owner": owner, "configured": configured,
+                "inherit": configured <= 0,
+                "effective": self.limits.tool_limit(name, up_limit),
+                "upstream_limit": up_limit, "global_max": self.limits.global_max,
+                "clamped": configured > up_limit if configured > 0 else False,
+                "measured_p95_ms": p95_ms, "basis": spec.get("basis") or ""}
+
+    def _set_tool_limit(self, params):
+        raw = params.get("tool") or params.get("name")
+        name, _ = self.resolve_tool_alias(str(raw or ""))
+        owner = self.tool_owner(name)
+        if owner is None:
+            raise ValueError(f"unknown tool {raw}")
+        try:
+            requested = int(params.get("max_concurrency"))
+        except (TypeError, ValueError):
+            raise ValueError("max_concurrency 必须是整数")
+        if requested < 0:
+            raise ValueError("max_concurrency 必须 >= 0（0 = 继承上游）")
+        info = self._tool_limit_info(name)
+        old, up_limit = info["configured"], info["upstream_limit"]
+        effective = up_limit if requested == 0 else min(requested, up_limit)
+        clamped = requested > up_limit
+        actor = str(params.get("actor") or "admin")
+        tools = self.cfg.setdefault("limits", {}).setdefault("tools", {})
+        entry = tools.get(name) or {}
+        if not isinstance(entry, dict):
+            entry = {"max_concurrency": entry}
+        entry["max_concurrency"] = requested
+        entry["basis"] = str(params.get("basis") or (
+            f"admin set {time.strftime('%Y-%m-%d %H:%M:%S')} actor={actor} "
+            f"old={old} new={requested} effective={effective}"
+            + (f" clamped_to={up_limit}" if clamped else "")))
+        tools[name] = entry
+        self.limits.tools[name] = {"max_concurrency": requested,
+                                   "basis": entry["basis"]}
+        self.scheduler.refresh()
+        self.save_config()
+        self.logger.log(f"admin set_tool_limit tool={name} actor={actor} "
+                        f"old={old} new={requested} effective={effective} "
+                        f"upstream={up_limit} clamped={clamped}")
+        out = self._tool_limit_info(name)
+        out.update({"requested": requested, "clamped": clamped,
+                    "clamped_to": up_limit if clamped else None,
+                    "message": (f"请求 {requested}，已被钳到 {up_limit}（上游上限）"
+                                if clamped else f"已生效：{effective}")})
+        return out
+
     # ---------- GUI 管理接口 ----------
     def _admin(self, method, params):
         if method == "admin/status":
             ups = []
             for u in self.upstreams:
                 ups.append({
-                    "name": u.name, "enabled": u.enabled, "ready": u.ready,
+                    "name": u.name, "raw_name": u.raw_name,
+                    "display_name": u.display_name,
+                    "enabled": u.enabled, "ready": u.ready,
                     "tools": len(u.routes), "mode": u.queue_mode,
                     "max_concurrency": u.max_concurrency,
                     "timeout_sec": u.queue_timeout, "priority": u.queue_priority,
@@ -1178,15 +2443,21 @@ class AioServer:
             oauth = {}
             for u in self.upstreams:
                 if u.spec.get("oauth"):
-                    oauth[u.name] = self.oauth.status(u.name)
+                    oauth[u.name] = self.oauth.status(u.raw_name)
             released = self.status_file_data()
             return {
                 "pid": os.getpid(), "socket": self.sock_path,
                 "http": self.http_address(),
                 "upstreams": ups, "oauth": oauth,
                 "tools_total": len(self.tools_list()),
+                "tools_disabled": len(self.disabled_tools),
+                "kill_switch": self.kill_switch,
+                "health": self._health(),
                 "macos": released.get("macos"),
                 "server_version": VERSION,
+                "global_max_concurrency": self.limits.global_max,
+                "mutex_groups": {g: {"tools": s["tools"], "basis": s["basis"]}
+                                 for g, s in self.limits.mutex_groups.items()},
             }
         if method == "admin/tools":
             groups = {}
@@ -1199,7 +2470,7 @@ class AioServer:
                         break
                 groups.setdefault(owner, []).append(
                     {"name": name, "description": t.get("description", "")})
-            return {"groups": groups}
+            return {"groups": groups, "disabled": sorted(self.disabled_tools)}
         if method == "admin/set_queue":
             up = self._find_upstream(params.get("upstream"))
             q = params.get("queue") or {}
@@ -1214,8 +2485,7 @@ class AioServer:
                 up.queue_timeout = float(q["timeout_sec"])
             if "priority" in q:
                 up.queue_priority = int(q["priority"])
-            if mode != "off":
-                up.ensure_workers(up.max_concurrency)
+            self.scheduler.refresh()
             up.spec["queue"] = {
                 "mode": up.queue_mode,
                 "max_concurrency": up.max_concurrency,
@@ -1226,13 +2496,57 @@ class AioServer:
             self.logger.log(f"admin set_queue up={up.name} mode={up.queue_mode} "
                             f"conc={up.max_concurrency}")
             return {"upstream": up.name, "queue": up.spec["queue"]}
+        if method == "admin/set_display_name":
+            up = self._find_upstream(params.get("upstream"))
+            raw = params.get("display_name")
+            if not isinstance(raw, str):
+                raise ValueError("display_name must be a non-empty string")
+            name = raw.strip()
+            if not (1 <= len(name) <= 40):
+                raise ValueError("display_name length must be 1-40 after strip")
+            up.display_name = name
+            up.spec["display_name"] = name
+            self.save_config()
+            self.logger.log(f"admin set_display_name up={up.name} name={name}")
+            return {"upstream": up.name, "display_name": up.display_name}
         if method == "admin/set_enabled":
             up = self._find_upstream(params.get("upstream"))
             enabled = bool(params.get("enabled"))
             if enabled and not up.enabled:
+                auth = self._auth_snapshot(up)
+                if auth["required"] and not auth["usable"] and auth["state"] == "expiring":
+                    try:
+                        self.oauth.refresh(up.raw_name)
+                    except Exception:
+                        pass
+                    auth = self._auth_snapshot(up)
+                if auth["required"] and not auth["usable"]:
+                    cfg = up.spec.get("oauth") or {}
+                    info = self.oauth.begin(up.raw_name, cfg)
+                    self.auth_failures.pop(up.raw_name, None)
+                    self.auth_intent[up.raw_name] = {"since": time.time()}
+                    self._ensure_oauth_callback(up.raw_name, cfg)
+                    auth = self._auth_snapshot(up)
+                    self.logger.log(f"admin enable up={up.name} auth_required "
+                                    f"state={auth['state']}")
+                    return {"upstream": up.name, "enabled": up.enabled,
+                            "ready": up.ready, "auth_required": True,
+                            "auth": auth, "authorize_url": info["authorize_url"],
+                            "oauth_state": info["state"],
+                            "message": "需要授权：请在浏览器完成登录，成功后开关会自动打开。"}
                 up.enabled = True
                 up.spec["enabled"] = True
                 ok = up.start_once()
+                if not ok and auth["required"]:
+                    up.enabled = False
+                    up.spec["enabled"] = False
+                    up.stop()
+                    self.auth_failures[up.raw_name] = {
+                        "reason": "鉴权失败或上游启动失败", "at": time.time()}
+                    self.save_config()
+                    return {"upstream": up.name, "enabled": False, "ready": False,
+                            "auth_required": True, "auth": self._auth_snapshot(up),
+                            "message": "鉴权失败或上游启动失败，开关已回到关闭。"}
                 if not ok:
                     up.retry_async()
                 self.logger.log(f"admin enable up={up.name} ok={ok}")
@@ -1240,9 +2554,97 @@ class AioServer:
                 up.enabled = False
                 up.spec["enabled"] = False
                 up.stop()
+                self.auth_intent.pop(up.raw_name, None)
                 self.logger.log(f"admin disable up={up.name}")
             self.save_config()
-            return {"upstream": up.name, "enabled": up.enabled, "ready": up.ready}
+            return self._upstream_status(up)
+        if method == "admin/tool_switches":
+            items = [{"name": n, "owner": self.tool_owner(n),
+                      "enabled": n not in self.disabled_tools}
+                     for n in self.all_tool_names()]
+            for n in sorted(self.disabled_tools):
+                if n not in {x["name"] for x in items}:
+                    items.append({"name": n, "owner": self.tool_owner(n), "enabled": False})
+            return {"disabled": sorted(self.disabled_tools),
+                    "enabled_count": sum(1 for x in items if x["enabled"]),
+                    "disabled_count": len(self.disabled_tools),
+                    "tools": sorted(items, key=lambda x: x["name"])}
+        if method == "admin/set_tool_enabled":
+            name = params.get("tool") or params.get("name")
+            return self._set_tools_enabled([name], bool(params.get("enabled")))
+        if method == "admin/set_tools_enabled":
+            tools = params.get("tools") or []
+            if isinstance(tools, str):
+                tools = [tools]
+            return self._set_tools_enabled(tools, bool(params.get("enabled")))
+        if method == "admin/set_upstream_tools_enabled":
+            up = self._find_upstream(params.get("upstream"))
+            return self._set_tools_enabled(sorted(up.routes), bool(params.get("enabled")))
+        if method == "admin/schema_stats":
+            return self._schema_stats()
+        if method in ("admin/upstream_status", "admin/auth_status"):
+            name = params.get("upstream") or params.get("provider")
+            if name:
+                return self._upstream_status(self._find_upstream(name))
+            return {"upstreams": [self._upstream_status(u) for u in self.upstreams]}
+        if method == "admin/tool_limit":
+            return self._tool_limit_info(params.get("tool") or params.get("name"))
+        if method == "admin/set_tool_limit":
+            return self._set_tool_limit(params)
+        if method == "admin/client_stats":
+            return self._client_stats(
+                params.get("client") or params.get("client_name"),
+                bool(params.get("all")))
+        if method == "admin/error_policy":
+            return self._error_policy()
+        if method == "admin/set_error_policy":
+            try:
+                thr = int(params.get("consecutive_failure_threshold"))
+            except (TypeError, ValueError):
+                raise ValueError("consecutive_failure_threshold 必须是整数")
+            if thr < 1:
+                raise ValueError("consecutive_failure_threshold 必须 >= 1")
+            p = self.cfg.setdefault("error_policy", {})
+            old = p.get("consecutive_failure_threshold", 3)
+            p["consecutive_failure_threshold"] = thr
+            self.save_config()
+            self.logger.log(f"admin set_error_policy actor={params.get('actor') or 'admin'} "
+                            f"old={old} new={thr}")
+            return {"consecutive_failure_threshold": thr,
+                    "old": old, "message": f"阈值已从 {old} 改为 {thr}"}
+        if method == "admin/kill_switch":
+            if "enabled" not in params:
+                return {"enabled": self.kill_switch, "scope": "upstreams",
+                        "enabled_upstreams": sum(1 for u in self.upstreams if u.enabled),
+                        "ready_upstreams": sum(1 for u in self.upstreams if u.ready)}
+            target = bool(params.get("enabled"))
+            old = self.kill_switch
+            self.kill_switch = target
+            self.cfg.setdefault("kill_switch", {})["enabled"] = target
+            for u in self.upstreams:
+                if target:
+                    u.enabled = False
+                    u.spec["enabled"] = False
+                    u.stop()
+                else:
+                    u.enabled = True
+                    u.spec["enabled"] = True
+            if not target:
+                for u in self.upstreams:
+                    if not u.ready and not u.start_once():
+                        u.retry_async()
+            self.auth_intent.clear()
+            self.save_config()
+            self.logger.log(f"admin kill_switch actor={params.get('actor') or 'admin'} "
+                            f"old={old} new={target}")
+            return {"enabled": self.kill_switch, "scope": "upstreams",
+                    "enabled_upstreams": sum(1 for u in self.upstreams if u.enabled),
+                    "ready_upstreams": sum(1 for u in self.upstreams if u.ready)}
+        if method == "admin/aliases":
+            return {"upstreams": dict(self.upstream_aliases),
+                    "tools": dict(self.tool_aliases),
+                    "renamed": list(self.name_renames),
+                    "collisions": list(self.name_collisions)}
         if method == "admin/logs":
             return {"lines": self.logger.tail(int(params.get("lines", 120)))}
         if method == "admin/info":
@@ -1265,24 +2667,32 @@ class AioServer:
             out = {}
             for u in self.upstreams:
                 if u.spec.get("oauth"):
-                    out[u.name] = self.oauth.status(u.name)
+                    out[u.name] = self.oauth.status(u.raw_name)
             return out
         if method == "admin/oauth_begin":
             up = self._find_upstream(params.get("provider"))
             cfg = up.spec.get("oauth")
             if not cfg:
                 raise ValueError("upstream has no oauth config")
-            info = self.oauth.begin(up.name, cfg)
-            self._ensure_oauth_callback(up.name, cfg)
+            info = self.oauth.begin(up.raw_name, cfg)
+            self._ensure_oauth_callback(up.raw_name, cfg)
             return info
         if method == "admin/oauth_revoke":
             up = self._find_upstream(params.get("provider"))
-            return self.oauth.revoke(up.name)
+            return self.oauth.revoke(up.raw_name)
+        if method == "admin/oauth_cancel":
+            up = self._find_upstream(params.get("provider"))
+            was = bool(self.auth_intent.pop(up.raw_name, None))
+            self.auth_failures[up.raw_name] = {
+                "reason": "用户取消授权", "at": time.time()}
+            self.logger.log(f"admin oauth_cancel provider={up.raw_name} pending={was}")
+            return self._upstream_status(up)
         raise ValueError(f"unknown admin method {method}")
 
     def _find_upstream(self, name):
+        public = self.upstream_aliases.get(name, name)
         for u in self.upstreams:
-            if u.name == name:
+            if u.name == public or u.raw_name == name or u.prefix.rstrip("_") == public:
                 return u
         raise ValueError(f"unknown upstream {name}")
 
@@ -1301,7 +2711,11 @@ class AioServer:
         redirect = _up.urlsplit(cfg["redirect_uri"])
         host, port, path = redirect.hostname or "127.0.0.1", redirect.port or 8765, \
             redirect.path or "/callback"
-        if getattr(self, "_oauth_srv", None) is not None:
+        srvs = getattr(self, "_oauth_srvs", None)
+        if srvs is None:
+            self._oauth_srvs = {}
+            srvs = self._oauth_srvs
+        if (host, port) in srvs:
             return
         hub = self
 
@@ -1317,9 +2731,16 @@ class AioServer:
                     if _up.urlsplit(self.path).path != path:
                         raise ValueError("bad path")
                     hub.oauth.finish(provider, code, state)
-                    msg = "授权成功，可以关闭此页面。"
+                    if provider in hub.auth_intent:
+                        hub._enable_after_auth(provider)
+                    msg = "授权成功，开关已自动打开，可以关闭此页面。"
                 except Exception as e:
-                    msg = f"授权失败：{type(e).__name__}"
+                    hub.auth_intent.pop(provider, None)
+                    hub.auth_failures[provider] = {
+                        "reason": f"授权失败：{type(e).__name__}", "at": time.time()}
+                    hub.logger.log(f"oauth callback fail provider={provider} "
+                                   f"error={type(e).__name__}")
+                    msg = f"授权失败：{type(e).__name__}，开关保持关闭。"
                 body = ("<html><meta charset='utf-8'><body>" + msg + "</body></html>").encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1328,7 +2749,7 @@ class AioServer:
                 self.wfile.write(body)
 
         srv = ThreadingHTTPServer((host, port), H)
-        self._oauth_srv = srv
+        srvs[(host, port)] = srv
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     # ---------- 连接 ----------
@@ -1347,6 +2768,7 @@ class AioServer:
             return
         f = conn.makefile("rw", buffering=1, encoding="utf-8")
         send_lock = threading.Lock()
+        conn_ctx = {"client_name": "unknown", "client_version": ""}
 
         def send(obj):
             data = json.dumps(obj, ensure_ascii=False) + "\n"
@@ -1368,7 +2790,7 @@ class AioServer:
                     send({"jsonrpc": "2.0", "id": None,
                           "error": {"code": -32700, "message": "parse error"}})
                     continue
-                self.process_message(req, send)
+                self.process_message(req, send, conn_ctx)
         except Exception:
             pass
         finally:
@@ -1440,6 +2862,7 @@ class AioServer:
                 sess["queue"].put(None)
             except Exception:
                 pass
+        self.scheduler.stop()
         for u in self.upstreams:
             u.stop()
         try:
@@ -1448,13 +2871,155 @@ class AioServer:
             pass
 
 
+def _parse_when(value, end=False):
+    """解析 30m / 2h / 1d / YYYY-MM-DD / ISO8601 / epoch。"""
+    raw = str(value).strip()
+    now = time.time()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd])", raw, re.I)
+    if m:
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2).lower()]
+        return now - float(m.group(1)) * mult
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        dt = _dt.datetime.strptime(raw, "%Y-%m-%d").astimezone()
+        ts = dt.timestamp()
+        return ts + 86399.999 if end else ts
+    if re.fullmatch(r"\d+(\.\d+)?", raw):
+        return float(raw)
+    try:
+        dt = _dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.astimezone()
+        return dt.timestamp()
+    except ValueError:
+        raise SystemExit(
+            f"无法解析时间 {raw!r}；支持 30m/2h/1d、YYYY-MM-DD、ISO8601、epoch")
+
+
+def _format_event(rec):
+    ts = str(rec.get("ts", ""))
+    event = str(rec.get("event", ""))
+    if event == "tool_call":
+        status = str(rec.get("status", "?"))
+        upstream = rec.get("upstream") or "-"
+        tool = rec.get("tool") or "-"
+        dur = rec.get("duration_ms", "-")
+        parts = [f"{ts} {status:<6} {upstream}/{tool} {dur}ms"]
+        if rec.get("args_truncated"):
+            parts.append(f"args={rec.get('args')} sha={rec.get('args_sha256')}")
+        else:
+            parts.append("args=" + json.dumps(rec.get("args"), ensure_ascii=False,
+                                              separators=(",", ":")))
+        if rec.get("error_code") is not None:
+            parts.append(f"error={rec.get('error_code')}:{rec.get('error', '')}")
+        elif rec.get("result_summary"):
+            parts.append("result=" + str(rec.get("result_summary")).replace("\n", "\\n"))
+        if rec.get("result_truncated"):
+            parts.append(f"sha={rec.get('result_sha256')} ref={rec.get('ref')}")
+        return "  ".join(parts)
+    skip = {"ts", "epoch", "seq", "ref", "level", "event", "msg"}
+    extras = []
+    for key, value in rec.items():
+        if key in skip:
+            continue
+        if isinstance(value, str):
+            extras.append(f"{key}={value}")
+        else:
+            extras.append(f"{key}={json.dumps(value, ensure_ascii=False, separators=(',', ':'))}")
+    head = f"{ts} {event}"
+    if rec.get("msg"):
+        head += " " + str(rec.get("msg"))
+    if extras:
+        head += "  " + " ".join(extras)
+    return head[:4000]
+
+
+def logs_main(argv):
+    ap = argparse.ArgumentParser(
+        prog="server.py logs",
+        description="查询 aio-mcp 结构化日志（JSONL）；默认输出给人看，--json 给 agent 处理")
+    ap.add_argument("--dir", default="", help="日志目录；默认取 config 的 settings.log_dir")
+    ap.add_argument("--config", default=DEFAULT_CONFIG)
+    ap.add_argument("--upstream", default="", help="上游名，逗号分隔")
+    ap.add_argument("--tool", default="", help="工具名，逗号分隔")
+    ap.add_argument("--status", default="", help="ok,error,queued，逗号分隔")
+    ap.add_argument("--event", default="", help="事件名，逗号分隔；如 tool_call")
+    ap.add_argument("--since", default="", help="起始时间：30m / 2h / 1d / YYYY-MM-DD / ISO8601")
+    ap.add_argument("--until", default="", help="结束时间，格式同 --since")
+    ap.add_argument("--grep", default="", help="整行子串匹配")
+    ap.add_argument("--limit", type=int, default=100, help="最多输出最近 N 条；0 表示不限")
+    ap.add_argument("--json", action="store_true", help="输出原始 JSONL")
+    a = ap.parse_args(argv)
+
+    log_dir = expand(a.dir)
+    if not log_dir:
+        try:
+            with open(expand(a.config), encoding="utf-8") as f:
+                log_dir = expand((json.load(f).get("settings") or {}).get("log_dir")
+                                 or FALLBACK_LOG_DIR)
+        except Exception:
+            log_dir = FALLBACK_LOG_DIR
+
+    since = _parse_when(a.since) if a.since else None
+    until = _parse_when(a.until, end=True) if a.until else None
+    ups = {x.strip() for x in a.upstream.split(",") if x.strip()}
+    tools = {x.strip() for x in a.tool.split(",") if x.strip()}
+    states = {x.strip() for x in a.status.split(",") if x.strip()}
+    events = {x.strip() for x in a.event.split(",") if x.strip()}
+
+    records = []
+    for path in sorted(glob.glob(os.path.join(log_dir, "aio-mcp-*.log"))):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue          # 兼容升级前的纯文本行与 .legacy.log
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if events and rec.get("event") not in events:
+                        continue
+                    if ups and rec.get("upstream") not in ups:
+                        continue
+                    if tools and rec.get("tool") not in tools:
+                        continue
+                    if states and rec.get("status") not in states:
+                        continue
+                    epoch = rec.get("epoch") or 0
+                    if since is not None and epoch < since:
+                        continue
+                    if until is not None and epoch > until:
+                        continue
+                    if a.grep and a.grep not in line:
+                        continue
+                    records.append(rec)
+        except OSError:
+            continue
+
+    if a.limit and a.limit > 0:
+        records = records[-a.limit:]
+    if a.json:
+        for rec in records:
+            print(json.dumps(rec, ensure_ascii=False))
+    else:
+        for rec in records:
+            print(_format_event(rec))
+    if not records:
+        print(f"(no matching events in {log_dir})", file=sys.stderr)
+
+
 def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] == "logs":
+        logs_main(argv[1:])
+        return
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=DEFAULT_CONFIG)
     ap.add_argument("--process-manifest", default="")
     ap.add_argument("--socket", default=DEFAULT_SOCK)
     ap.add_argument("--log-dir", default="")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     server = AioServer(args.config, args.process_manifest, args.socket, args.log_dir or None)
 

@@ -2,26 +2,22 @@ import SwiftUI
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private func dbg(_ s: String) {
-        let line = "\(Date()) \(s)\n"
-        if let data = line.data(using: .utf8) {
-            let url = URL(fileURLWithPath: "/tmp/aio-gui-debug.log")
-            if let fh = try? FileHandle(forWritingTo: url) {
-                fh.seekToEndOfFile()
-                fh.write(data)
-                try? fh.close()
-            } else {
-                try? data.write(to: url)
-            }
+    private func configureWindow(_ w: NSWindow) {
+        if w.frame.height > 1000 || w.frame.width > 1600 {
+            w.setContentSize(NSSize(width: 1000, height: 760))
+            w.center()
         }
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.titlebarAppearsTransparent = true
+        w.styleMask.insert(.fullSizeContentView)
+        w.hasShadow = true
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        dbg("didFinishLaunching")
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-            self.dbg("windows=\(NSApp.windows.count)")
             if NSApp.windows.isEmpty {
                 let win = NSWindow(
                     contentRect: NSRect(x: 0, y: 0, width: 1000, height: 640),
@@ -30,10 +26,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 win.title = "AIO MCP"
                 win.contentView = NSHostingView(rootView: ContentView())
                 win.center()
+                self.configureWindow(win)
                 win.makeKeyAndOrderFront(nil)
-                self.dbg("created window visible=\(win.isVisible)")
             }
             for w in NSApp.windows {
+                self.configureWindow(w)
                 w.makeKeyAndOrderFront(nil)
             }
             NSApp.activate(ignoringOtherApps: true)
@@ -46,10 +43,12 @@ struct AIOMCPManagerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup("AIO MCP") {
+        WindowGroup("AIO MCP Manager") {
             ContentView()
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1000, height: 640)
+        .defaultSize(width: 1000, height: 760)
+        .windowResizability(.contentMinSize)
+        .restorationBehavior(.disabled)
     }
 }

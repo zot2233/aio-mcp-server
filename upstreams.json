@@ -17,9 +17,114 @@
     "log_keep_days": 14,
     "log_max_total_mb": 50
   },
+  "tool_switches": {
+    "default": "enabled",
+    "disabled": [],
+    "note": "新增工具默认开启；只有显式写入 disabled 的工具才关闭。清理上游只许禁用，不许从配置里删除。"
+  },
+  "kill_switch": {
+    "enabled": false,
+    "scope": "upstreams",
+    "note": "一键全关上游；默认 false 不触发。原生/进程管理工具保留，便于恢复。"
+  },
+  "error_policy": {
+    "consecutive_failure_threshold": 3,
+    "note": "单次调用失败记 warning 并计入该工具失败数；同一工具连续失败达阈值、上游掉线重连失败、鉴权失效、调度层异常记 error。"
+  },
+  "limits": {
+    "global": {
+      "max_concurrency": 8,
+      "basis": "依据 2026-12-02 01:40-10:09 结构化日志：实测最大并发批 6（everything_search 6 连发，p95 230ms）；README 压测 off 模式 8 并发无异常；8 = process_concurrency 4 + everything-search 4，覆盖实测峰值并留余量"
+    },
+    "tools": {
+      "kimi_cu_js": {
+        "max_concurrency": 1,
+        "basis": "UI 浏览器自动化；日志 n=11 p95=29.3s、最长 29.3s，方差极大，只能串行"
+      },
+      "kimi_cu_js_reset": {
+        "max_concurrency": 1,
+        "basis": "日志无该工具样本；与 kimi_cu_js 共用同一浏览器/账号会话，按定性约束串行"
+      },
+      "title_refresh_set_chat_title": {
+        "max_concurrency": 1,
+        "basis": "直接操作 IDE 标题栏 UI；日志 n=1 实测 2.62s，只能串行"
+      },
+      "osascript_run": {
+        "max_concurrency": 1,
+        "basis": "日志无该工具样本；AppleScript 会抢桌面焦点，进程池默认 4 并发，按定性约束收紧为串行"
+      },
+      "screencapture_run": {
+        "max_concurrency": 1,
+        "basis": "日志无该工具样本；屏幕捕获依赖稳定前台焦点，按定性约束串行"
+      },
+      "shortcuts_run": {
+        "max_concurrency": 1,
+        "basis": "日志无该工具样本；快捷指令可能弹窗/抢焦点，按定性约束串行"
+      },
+      "automator_run": {
+        "max_concurrency": 1,
+        "basis": "日志无该工具样本；Automator 工作流可能弹窗/抢焦点，按定性约束串行"
+      },
+      "qlmanage_run": {
+        "max_concurrency": 1,
+        "basis": "日志无该工具样本；Quick Look 会打开预览窗口并抢焦点，按定性约束串行"
+      },
+      "obsidian_run": {
+        "max_concurrency": 1,
+        "basis": "日志无该工具样本；会启动/聚焦 Obsidian 应用，按定性约束串行"
+      },
+      "motrix_reveal_download": {
+        "max_concurrency": 1,
+        "basis": "日志无该工具样本；在 Finder 中显示文件会抢桌面焦点，按定性约束串行"
+      }
+    },
+    "mutex_groups": {
+      "desktop-ui": {
+        "tools": [
+          "kimi_cu_js",
+          "kimi_cu_js_reset",
+          "title_refresh_set_chat_title",
+          "osascript_run",
+          "screencapture_run",
+          "shortcuts_run",
+          "automator_run",
+          "qlmanage_run",
+          "obsidian_run",
+          "motrix_reveal_download"
+        ],
+        "basis": "都会抢占桌面焦点或操作同一前台 GUI；同一时刻只允许一个不同工具在场，冲突直接拒绝并回报占用 ticket"
+      },
+      "github-account": {
+        "tools": [
+          "gh_run",
+          "github_add_comment_to_pending_review",
+          "github_add_issue_comment",
+          "github_add_reply_to_pull_request_comment",
+          "github_assign_copilot_to_issue",
+          "github_create_branch",
+          "github_create_or_update_file",
+          "github_create_pull_request",
+          "github_create_repository",
+          "github_delete_file",
+          "github_fork_repository",
+          "github_issue_write",
+          "github_merge_pull_request",
+          "github_pull_request_review_write",
+          "github_push_files",
+          "github_request_copilot_review",
+          "github_sub_issue_write",
+          "github_update_issue_comment",
+          "github_update_pull_request",
+          "github_update_pull_request_branch"
+        ],
+        "basis": "gh_run 与 github_* 写工具共用同一 GitHub 账号/token；同一账号的写操作不能同时在场，只约束写工具，读工具仍按上游 fifo 排队"
+      }
+    }
+  },
   "upstreams": [
     {
       "name": "desktop-commander",
+      "display_name": "桌面管家",
       "prefix": "desktop_commander_",
       "command": "~/.local/node/bin/node",
       "args": ["~/.local/node/lib/node_modules/@wonderwhy-er/desktop-commander/dist/index.js"],
@@ -29,6 +134,7 @@
     },
     {
       "name": "motrix",
+      "display_name": "Motrix 下载",
       "prefix": "motrix_",
       "command": "~/.local/aria2-mcp-venv/bin/python",
       "args": ["~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/tools/motrix-mcp/server.py"],
@@ -38,6 +144,7 @@
     },
     {
       "name": "sop-minimal-fix",
+      "display_name": "SOP 修复",
       "prefix": "sop_minimal_fix_",
       "command": "~/.local/node/bin/node",
       "args": ["~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/tools/sop-minimal-fix-mcp/server.js"],
@@ -47,15 +154,26 @@
     },
     {
       "name": "github",
+      "display_name": "GitHub",
       "prefix": "github_",
-      "command": "~/.local/bin/github-mcp-launch",
-      "args": [],
+      "command": "~/.local/bin/github-mcp-server",
+      "args": ["stdio"],
       "timeout_sec": 180,
       "enabled": true,
+      "oauth": {
+        "authorize_url": "https://github.com/login/oauth/authorize",
+        "token_url": "https://github.com/login/oauth/access_token",
+        "client_id": "Ov23liN5OqGwBCp1YkiB",
+        "client_secret_ref": "keychain://aio-mcp/github-client-secret",
+        "redirect_uri": "http://127.0.0.1:8765/callback",
+        "scopes": ["repo", "read:org", "read:user", "user:email", "workflow"],
+        "token_env": "GITHUB_PERSONAL_ACCESS_TOKEN"
+      },
       "queue": {"mode": "fifo", "max_concurrency": 1, "timeout_sec": 90, "priority": 40}
     },
     {
       "name": "everything-search",
+      "display_name": "全盘搜索",
       "prefix": "everything_search_",
       "command": "~/.local/bin/uvx",
       "args": ["--from", "mcp-server-everything-search", "mcp-server-everything-search"],
@@ -65,6 +183,7 @@
     },
     {
       "name": "title-refresh",
+      "display_name": "会话标题",
       "prefix": "title_refresh_",
       "command": "~/.local/node/bin/node",
       "args": ["~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/tools/title-refresh-mcp/server.js"],
@@ -74,6 +193,7 @@
     },
     {
       "name": "kimi-cu-browser",
+      "display_name": "Kimi 浏览器",
       "prefix": "kimi_cu_",
       "command": "/usr/bin/python3",
       "args": [

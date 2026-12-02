@@ -1,0 +1,88 @@
+{
+  "color-space-for-untagged-svg-colors": "display-p3",
+  "fill": {
+    "solid": "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+  },
+  "groups": [
+    {
+      "blur-material": null,
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "o.svg",
+          "name": "O",
+          "opacity": 1,
+          "position": {
+            "scale": 1,
+            "translation-in-points": [
+              137,
+              152
+            ]
+          }
+        }
+      ],
+      "lighting": "individual",
+      "name": "O",
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.05
+      }
+    },
+    {
+      "blur-material": null,
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "i.svg",
+          "name": "I",
+          "opacity": 1,
+          "position": {
+            "scale": 1,
+            "translation-in-points": [
+              0,
+              12
+            ]
+          }
+        }
+      ],
+      "lighting": "individual",
+      "name": "I",
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.08
+      }
+    },
+    {
+      "blur-material": null,
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "a.svg",
+          "name": "A",
+          "opacity": 1,
+          "position": {
+            "scale": 1,
+            "translation-in-points": [
+              0,
+              -64
+            ]
+          }
+        }
+      ],
+      "lighting": "individual",
+      "name": "A",
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.12
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}
