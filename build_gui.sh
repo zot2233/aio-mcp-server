@@ -14,6 +14,9 @@ cp gui/Resources/kimicu-triangle.png "$OUT/Contents/Resources/kimicu-triangle.pn
 cp gui/Resources/github-mark.png "$OUT/Contents/Resources/github-mark.png"
 cp gui/Resources/motrix-icon.png "$OUT/Contents/Resources/motrix-icon.png"
 cp gui/Resources/desktop-commander-icon.png "$OUT/Contents/Resources/desktop-commander-icon.png"
+cp gui/Resources/desktop-commander-color.png "$OUT/Contents/Resources/desktop-commander-color.png"
+cp gui/Resources/github-color.png "$OUT/Contents/Resources/github-color.png"
+cp gui/Resources/ide-qoder-intl.png "$OUT/Contents/Resources/ide-qoder-intl.png"
 # 下游 IDE 真实 logo（本机 .app 图标提取）；在线彩色 / 离线灰度。
 for ide in kimi qoder trae workbuddy; do
     cp "gui/Resources/ide-$ide.png" "$OUT/Contents/Resources/ide-$ide.png"
