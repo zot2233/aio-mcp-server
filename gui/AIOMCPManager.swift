@@ -1170,7 +1170,6 @@ struct ContentView: View {
             }
         }
         .padding(12)
-        .padding(.top, 36)
         .background(Color.clear)
         .navigationSplitViewColumnWidth(min: 264, ideal: 264, max: 264)
     }
@@ -1188,14 +1187,14 @@ struct ContentView: View {
                           connected: client.connected, lastError: client.lastError,
                           onRefresh: { done in refresh(completion: done) },
                           onSelectUpstream: { selected = $0 })
-                .padding(.horizontal, 12).padding(.bottom, 12).padding(.top, 56)
+                .padding(.horizontal, 12).padding(.bottom, 12)
                 .navigationDestination(isPresented: Binding(
                     get: { selected != HomeKey.id && selected != nil },
                     set: { if !$0 { selected = HomeKey.id } }
                 )) {
                     if selected == LogsKey.id {
                         LogPage()
-                            .padding(.horizontal, 12).padding(.bottom, 12).padding(.top, 56)
+                            .padding(.horizontal, 12).padding(.bottom, 12)
                             .navigationBarBackButtonHidden(true)
                     } else if let name = selected,
                               let up = status?.upstreams.first(where: { $0.name == name }) {
@@ -1204,11 +1203,13 @@ struct ContentView: View {
                                        http: status?.http, logs: logs,
                                        globalMax: status?.global_max_concurrency,
                                        onBack: { selected = HomeKey.id }, onChanged: { refresh() })
-                            .padding(.horizontal, 12).padding(.bottom, 12).padding(.top, 56)
+                            .padding(.horizontal, 12).padding(.bottom, 12)
                             .navigationBarBackButtonHidden(true)
                     }
                 }
         }
+        // 系统 NavigationStack 会再塞一个返回键；全局返回键已固定提供，这里统一隐藏系统键。
+        .navigationBarBackButtonHidden(true)
     }
 
     private func sidebarUpstreamRow(_ up: UpstreamInfo) -> some View {
@@ -2188,6 +2189,7 @@ struct UpstreamDetail: View {
                     controls
                     toolsCard
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, 24)
             }
             .scrollIndicators(.hidden)
@@ -2425,6 +2427,7 @@ struct UpstreamDetail: View {
             statTile("\(upCalls.count)", T("stat.recent"), "clock", .blue)
             statTile("\(upIssues.count)", T("stat.issues"), "exclamationmark.triangle.fill", .red)
         }
+        .frame(maxWidth: .infinity)
     }
 
     /// 与首页统计卡同一版式：数值居中左半、图标+标签居中右半，无描述行。
@@ -2627,7 +2630,8 @@ struct UpstreamDetail: View {
                             .lineLimit(2)
                     }
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Spacer(minLength: 0)
                 // 并发控件：标签在外、数字胶囊为下拉锚点（popover 对齐数字本身）；
                 // 下拉选中项蓝底白字。点击行其它区域 = 打开完整说明。
                 HStack(spacing: 4) {
@@ -3487,7 +3491,7 @@ private struct ToolDescriptionSheet: View {
             .glassEffect(.regular, in: .rect(cornerRadius: 12))
         }
         .padding(18)
-        .frame(width: 640, height: 480)
+        .frame(width: 860, height: 560)
         .background(.ultraThinMaterial)
         .onKeyPress(phases: .down) { press in
             if press.modifiers.isEmpty && press.key == .escape {
