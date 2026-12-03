@@ -940,6 +940,7 @@ class Upstream:
         except queue.Empty:
             with self.resp_lock:
                 self.responses.pop(rid, None)
+            self._cancel_rpc(rid, "timeout")
             raise UpstreamTimeout(f"{method} timeout after {timeout}s")
         except Exception:
             with self.resp_lock:
@@ -950,6 +951,18 @@ class Upstream:
         if "error" in msg:
             raise UpstreamError(f"{method} error: {json.dumps(msg['error'], ensure_ascii=False)}")
         return msg
+
+    def _cancel_rpc(self, rid, reason):
+        """向 stdio 上游发送 MCP 取消通知；进程已退出时静默跳过。"""
+        p = self.proc
+        if not p or p.poll() is not None:
+            return
+        try:
+            with self.rpc_lock:
+                self._write({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                             "params": {"requestId": rid, "reason": reason}})
+        except Exception:
+            pass
 
     def _kill_proc(self):
         p = self.proc
@@ -1883,6 +1896,7 @@ class AioServer:
                             retryable=False,
                             suggestion="如需结果请重新发起调用。",
                             client_name=client_name, client_version=client_version)
+                return
             elif job.error:
                 low = str(job.error).lower()
                 is_auth = any(k in low for k in ("auth", "unauthorized", "401", "token"))
@@ -1895,6 +1909,7 @@ class AioServer:
                             suggestion=("重新完成该上游鉴权后重试。" if is_auth else
                                         "查看日志该行原始 stderr；稍后重试。"),
                             client_name=client_name, client_version=client_version)
+                return
             else:
                 resp = dict(job.result or {})
                 inner = resp.get("result") if isinstance(resp.get("result"), dict) else resp
@@ -1911,16 +1926,12 @@ class AioServer:
                                 client_version=client_version)
                     return
             resp["id"] = mid
-            # 上游成功结果也回传本次调用元信息（send 是 send_logged 注入的闭包）。
-            pmeta = resp.get("_meta")
-            if not isinstance(pmeta, dict):
-                pmeta = {}
-            pmeta.setdefault("aio", {
-                "tool": name, "upstream": up.name, "status": "ok",
-                "ticket": job.ticket, "call_id": mid, "client": client_name,
-                "duration_ms": round((time.time() - (job.started_at or time.time())) * 1000, 1),
-            })
-            resp["_meta"] = pmeta
+            # JSON-RPC 响应信封只允许 jsonrpc/id/result/error。Qoder 等客户端
+            # 使用严格 schema，顶层 `_meta` 会被判为 unrecognized key 并丢弃整条响应，
+            # 调用方随后等到客户端 idle timeout（实测 1,800,000ms）。
+            resp["jsonrpc"] = "2.0"
+            resp = {k: resp[k] for k in ("jsonrpc", "id", "result", "error")
+                    if k in resp}
             send(resp)
             return
         if job.state == "running":
