@@ -134,10 +134,16 @@ class Bridge:
                     s.sendall(line)
                     return True
                 except OSError:
+                    # 当前 id 还要在新连接上重试：先撤销旧连接登记，
+                    # 防止旧读线程在重试前补发 connection lost。
                     if rid is not None and self.pending.get(rid) is s:
                         self.pending.pop(rid, None)
+                    self.fail_pending("send failed", s)
                     self.close(s)
-        # 发送失败：只给本次连接上的残留请求回错误信封，不影响其他连接。
+        # 所有重试失败：把当前 id 重新挂到最后一条连接，统一回错误信封。
+        if rid is not None and s is not None:
+            with self.lock:
+                self.pending[rid] = s
         if s is not None:
             self.fail_pending("send failed", s)
         return False
@@ -162,11 +168,11 @@ class Bridge:
             except OSError:
                 data = b""
             if not data:
-                # 若期间已重连，close(expected) 返回 False，绝不动新连接。
-                if self.close(s):
-                    buf = b""
-                    # 2026-12-04 交叉审查 R6：只清理这条旧连接的在途请求。
-                    self.fail_pending("server connection closed", s)
+                # 即使其他线程已重连、close(expected) 返回 False，也要按旧 socket
+                # 对象清理它的在途请求；否则旧请求可能永远等不到错误或终答。
+                self.close(s)
+                buf = b""
+                self.fail_pending("server connection closed", s)
                 time.sleep(0.3)
                 continue
             buf += data
