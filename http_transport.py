@@ -105,6 +105,10 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        # 每个 HTTP 请求独立上下文：initialize 上报的 clientInfo 不跨请求串号。
+        # 共享 Bearer 只证明持有令牌，不能把自报名称升级为认证身份。
+        conn_ctx = {"client_name": "unknown", "client_version": "",
+                    "transport": "http"}
         resp = None
         use_sse = False
         if isinstance(req, dict):
@@ -128,12 +132,13 @@ class _Handler(BaseHTTPRequestHandler):
                     self.wfile.write(f"event: message\ndata: {data}\n\n".encode())
                     self.wfile.flush()
 
-            resp = self.hub.dispatch_sync(req, on_notification=write_event)
+            resp = self.hub.dispatch_sync(req, on_notification=write_event,
+                                          conn_ctx=conn_ctx)
             if resp is not None:
                 write_event(resp)
             self.close_connection = True
             return
-        resp = self.hub.dispatch_sync(req)
+        resp = self.hub.dispatch_sync(req, conn_ctx=conn_ctx)
         if resp is None:
             self.send_response(202)
             self.send_header("Content-Length", "0")
@@ -152,7 +157,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         sid = uuid.uuid4().hex
         q = queue.Queue()
-        self.hub.sse_sessions[sid] = {"queue": q, "created": time.time()}
+        conn_ctx = {"client_name": "unknown", "client_version": "",
+                    "transport": "http"}
+        self.hub.sse_sessions[sid] = {"queue": q, "created": time.time(),
+                                      "conn_ctx": conn_ctx}
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -185,7 +193,8 @@ class _Handler(BaseHTTPRequestHandler):
                 if req is None:
                     break
 
-                resp = self.hub.dispatch_sync(req, on_notification=write_message)
+                resp = self.hub.dispatch_sync(req, on_notification=write_message,
+                                              conn_ctx=conn_ctx)
                 if resp is not None:
                     write_message(resp)
         except Exception:
@@ -264,6 +273,20 @@ class HttpUpstreamRpc:
 
     def set_token_provider(self, fn):
         self._token_fn = fn
+
+    def is_alive(self):
+        # 2026-12-04 审查 A4：SSE 读流线程 loop() 异常收尾只置 self.ready=False，
+        # 中枢的 watchdog_loop 此前只看 self.proc（http 上游恒为 None），断流后没人
+        # 复核 → 面板仍显示 ready，之后每次调用都超时。给 watchdog 一个存活判据：
+        # 未在停机、（非 sse 模式或读流线程仍在）、且 ready 三条件合一。
+        # last_error 由读流线程异常时写入，保留给重启原因字符串用。
+        if self.stopping:
+            return False
+        if self.mode == "sse":
+            t = self.stream_thread
+            if t is None or not t.is_alive():
+                return False
+        return bool(self.ready)
 
     def _auth_headers(self):
         h = dict(self.headers)

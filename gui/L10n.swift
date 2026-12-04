@@ -16,7 +16,7 @@ enum L10n {
     static let table: [AppLang: [String: String]] = [
         .zh: [
             "lang.zh": "中文", "lang.en": "English", "language": "语言",
-            "home": "首页", "upstreams": "上游", "logs": "日志", "refresh": "刷新",
+            "home": "首页", "upstreams": "上游", "refresh": "刷新",
             "current": "当前",
             "close": "关闭", "cancel": "取消", "connected": "已连接", "disconnected": "未连接",
             "tools_mode": "%d 工具 · %@", "copy": "复制", "copy_all": "复制全部",
@@ -38,8 +38,8 @@ enum L10n {
 
             "metric.queued": "排队中", "metric.waiting": "等待调度",
             "metric.running": "执行中", "metric.global_limit": "全局并发上限 %@",
-            "metric.success": "成功率", "metric.recent_calls": "近 %d 次调用",
-            "metric.issues": "异常", "metric.issues_caption": "近 30 分钟 warn / error / 拒绝",
+            "metric.recent_calls": "近 %d 次调用",
+            "metric.issues": "异常", "metric.issues_caption": "与列表同窗的失败调用",
             "header.pid": "PID %d", "header.upstreams_tools": "%d 上游 · %d 工具",
             "header.last_activity": "最后活动 %@", "header.live": "· 实时 2s",
 
@@ -93,6 +93,7 @@ enum L10n {
             "tools.inherit_value": "继承 %d", "tools.inherit_help": "未单独设置，当前实际上限 %d",
             "tools.clamped_help": "配置 %d，已被上游上限钳为 %d",
             "tools.switch_help": "关闭后不暴露给 IDE",
+            "tools.upstream_off": "上游未就绪", "tools.upstream_off_help": "所属上游当前未就绪，调用会直接返回 UPSTREAM_NOT_READY；先在侧栏把上游重新拉起。",
             "tools.clamped": "已被限制为 %d（上限 %d）",
             "tools.saved_preview": "已写回后端",
             "tools.switch_failed": "写回失败，工具开关未生效",
@@ -108,8 +109,6 @@ enum L10n {
             "oauth.valid": "令牌有效期：%d 小时 %d 分",
             "oauth.begin": "授权 / 重新授权", "oauth.revoke": "撤销",
 
-            "logs.title": "运行日志", "logs.count": "%d 行", "logs.search_placeholder": "搜索日志…",
-            "logs.select_help": "点击选中 · 搜索日志",
             "downstream.red_dot_help": "红点：近 5 分钟内有下游 IDE 活跃", "downstream.device": "本机：%@",
             "hub.socket_failed": "socket 连接失败",
             "hub.status_failed": "读取中枢状态失败，界面可能显示旧数据",
@@ -124,7 +123,7 @@ enum L10n {
         ],
         .en: [
             "lang.zh": "中文", "lang.en": "English", "language": "Language",
-            "home": "Home", "upstreams": "Upstreams", "logs": "Log", "refresh": "Refresh",
+            "home": "Home", "upstreams": "Upstreams", "refresh": "Refresh",
             "current": "Current",
             "close": "Close", "cancel": "Cancel", "connected": "Connected", "disconnected": "Disconnected",
             "tools_mode": "%d tools · %@", "copy": "Copy", "copy_all": "Copy all",
@@ -147,8 +146,8 @@ enum L10n {
 
             "metric.queued": "Queued", "metric.waiting": "Waiting for dispatch",
             "metric.running": "Running", "metric.global_limit": "Global limit %@",
-            "metric.success": "OK", "metric.recent_calls": "Last %d calls",
-            "metric.issues": "Issues", "metric.issues_caption": "warn / error · 30 min",
+            "metric.recent_calls": "Last %d calls",
+            "metric.issues": "Issues", "metric.issues_caption": "Failed calls · same window as list",
             "header.pid": "PID %d", "header.upstreams_tools": "%d upstreams · %d tools",
             "header.last_activity": "Last activity %@", "header.live": "· live 2s",
 
@@ -202,6 +201,7 @@ enum L10n {
             "tools.inherit_value": "Auto %d", "tools.inherit_help": "Inherited; effective limit %d",
             "tools.clamped_help": "Configured %d, clamped to upstream limit %d",
             "tools.switch_help": "Turn off to hide from the IDE",
+            "tools.upstream_off": "Upstream offline", "tools.upstream_off_help": "Its upstream is not ready; calls return UPSTREAM_NOT_READY. Restart the upstream first.",
             "tools.clamped": "Clamped to %d (limit %d)",
             "tools.saved_preview": "Saved to backend",
             "tools.switch_failed": "Write-back failed; tool switch not applied",
@@ -226,8 +226,6 @@ enum L10n {
             "oauth.valid": "Token valid: %d h %d min",
             "oauth.begin": "Authorize", "oauth.revoke": "Revoke",
 
-            "logs.title": "Runtime log", "logs.count": "%d lines", "logs.search_placeholder": "Search logs…",
-            "logs.select_help": "Click to select · search logs",
             "downstream.red_dot_help": "Red dot: a downstream IDE was active within the last 5 min",
             "downstream.device": "This Mac: %@",
             "hub.socket_failed": "socket connection failed",

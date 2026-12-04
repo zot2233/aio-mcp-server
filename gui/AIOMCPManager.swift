@@ -60,8 +60,13 @@ struct ToolItem: Decodable, Identifiable {
     let enabled: Bool?
     let effectiveLimit: Int?
     let configuredLimit: Int?
+    // 2026-12-04 审查 P3-2：所属上游是否 ready。此前 admin/tools 不带该字段，
+    // 「曾 ready 现掉线」的上游工具在详情页与正常工具长得一模一样，点了必返
+    // UPSTREAM_NOT_READY。服务端已补 upstream_ready（本次同批改动），这里接上。
+    let upstreamReady: Bool?
     var id: String { name }
     var isEnabled: Bool { enabled ?? true }
+    var isUpstreamReady: Bool { upstreamReady ?? true }
     /// 描述平铺：把 markdown 换行/列表符压成单行文字，不用多行排版。
     var flatDescription: String {
         let lines = description.split(whereSeparator: \.isNewline)
@@ -85,9 +90,13 @@ struct ToolItem: Decodable, Identifiable {
 // MARK: - JSONL 事件
 
 struct LogEvent: Identifiable {
-    let id: String
+    // 2026-12-04 审查 Q2：id / epoch / durationMs 改为 var。按 ticket 合并同一次调用的
+    // queue_enqueue / queue_start / queue_done / tool_call 时，合并行以「阶段最新的代表事件」
+    // 为基底（其余字段原样保留），只需覆写行身份、入队时间与耗时可见性这三项；
+    // 其他字段仍是 let，保持事件本身不可变的既有语义。
+    var id: String
     let ts: String
-    let epoch: Double
+    var epoch: Double
     let level: String
     let event: String
     let upstream: String?
@@ -97,7 +106,7 @@ struct LogEvent: Identifiable {
     let finished: Bool?
     let resultIsError: Bool?
     let ok: Bool?
-    let durationMs: Double?
+    var durationMs: Double?
     let errorCode: String?
     let error: String?
     let msg: String?
@@ -108,7 +117,11 @@ struct LogEvent: Identifiable {
     let clientName: String?
     let clientVersion: String?
 
-    init?(_ o: [String: Any]) {
+    /// ordinal：本次读取窗口内的行序号（1 基），只在行缺 ref 时参与兜底 id。
+    /// 2026-12-04 审查 P3-7：旧回退键「ts-event-seq」在 seq 字段缺失时对所有同类行都返回 0，
+    /// 同毫秒同类行会算出同一个 id；ForEach identity 重复会让选中高亮与 scrollTo 定位漂到
+    /// 别的行（调用列表按 id 匹配 selectedCallId）。现一律叠加窗口内行号，保证单次读取内唯一。
+    init?(_ o: [String: Any], ordinal: Int = 0) {
         guard let event = o["event"] as? String else { return nil }
         self.event = event
         self.ts = o["ts"] as? String ?? ""
@@ -131,10 +144,10 @@ struct LogEvent: Identifiable {
         self.queueLen = (o["queue_len"] as? NSNumber)?.intValue
         self.toolLimit = ((o["limits"] as? [String: Any])?["tool"] as? NSNumber)?.intValue
         self.ok = (o["ok"] as? NSNumber)?.boolValue
-        if let ref = o["ref"] as? String {
+        if let ref = o["ref"] as? String, !ref.isEmpty {
             self.id = ref
         } else {
-            self.id = "\(ts)-\(event)-\((o["seq"] as? NSNumber)?.intValue ?? 0)"
+            self.id = "seq:\((o["seq"] as? NSNumber)?.intValue ?? -1):ord:\(ordinal):\(event)"
         }
     }
 
@@ -181,7 +194,6 @@ enum LogTail {
     private static let callLock = NSLock()
     private static var callCachePath = ""
     private static var callCacheOffset: UInt64 = 0
-    private static var callCacheRemainder = ""
     private static var callCacheCalls: [ClientCall] = []
     private static var callCacheSkipLine = false
 
@@ -196,7 +208,6 @@ enum LogTail {
             // 首次或日志轮转：从尾部窗口重建缓存。
             callCachePath = path
             callCacheCalls = []
-            callCacheRemainder = ""
             callCacheSkipLine = size > UInt64(maxBytes)
             callCacheOffset = max(0, size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0)
         }
@@ -204,19 +215,18 @@ enum LogTail {
             return callCacheCalls
         }
         defer { try? fh.close() }
-        try? fh.seek(toOffset: callCacheOffset)
-        guard let data = try? fh.readToEnd() else { return callCacheCalls }
-        callCacheOffset = size
-        var text = callCacheRemainder + String(decoding: data, as: UTF8.self)
-        callCacheRemainder = ""
-        if let nl = text.lastIndex(of: "\n") {
-            callCacheRemainder = String(text[text.index(after: nl)...])
-            text = String(text[..<nl])
-        } else {
-            callCacheRemainder = text
-            return callCacheCalls
-        }
-        var lines = text.split(separator: "\n")
+        let baseOffset = callCacheOffset
+        try? fh.seek(toOffset: baseOffset)
+        guard let data = try? fh.readToEnd(), !data.isEmpty else { return callCacheCalls }
+        // 2026-12-04 审查 P3-5：偏移必须按「实际消费的字节」推进。旧实现先 stat 拿 size、
+        // 再 readToEnd（这期间写入线程还能追加若干行），最后把偏移写成 size —— 少推进了这段
+        // 字节，下一轮从 size 起重读，同几行被重复解析进 callCacheCalls（条数虚高，且 8000
+        // 条上限被重复条目提前挤掉真实历史）。现在只在 Data 上找最后一个换行并消费到该处；
+        // 整段没有完整行时偏移不动、下一轮整段重读，因此不再需要 remainder 字符串。
+        guard let nl = data.lastIndex(of: 0x0A) else { return callCacheCalls }
+        let consumed = data.subdata(in: data.startIndex..<(nl + 1))
+        callCacheOffset = baseOffset + UInt64(consumed.count)
+        var lines = String(decoding: consumed, as: UTF8.self).split(separator: "\n")
         if callCacheSkipLine, !lines.isEmpty {
             // 从文件中部起读时，第一行可能截半。
             lines.removeFirst()
@@ -273,59 +283,64 @@ enum LogTail {
         return (dir as NSString).appendingPathComponent(name)
     }
 
-    static func read(maxBytes: Int = 512 * 1024) -> [LogEvent] {
-        guard let path = latestPath(in: directory()),
-              let fh = FileHandle(forReadingAtPath: path) else { return [] }
-        defer { try? fh.close() }
-        let size = fh.seekToEndOfFile()
-        let start = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
-        try? fh.seek(toOffset: start)
-        guard let data = try? fh.readToEnd() else { return [] }
-        var text = String(decoding: data, as: UTF8.self)
-        if start > 0, let nl = text.firstIndex(of: "\n") {
-            text = String(text[text.index(after: nl)...])
+    // 增量缓存：与 readClientCalls 同一套路——只解析新增字节，3 秒定时刷新不再整份重扫。
+    // 窗口从 512KB 提到 16MB（实测日志增速 ~4.4MB/h，512KB 只盖 ~7 分钟，
+    // 首页「近 1 小时」三卡与列表必须读满 1 小时）；缓存只保留近 2 小时事件
+    // （页面最大窗 1 小时，留 1 小时余量给合并与长任务），并设总条数上限防内存无界。
+    private static let readLock = NSLock()
+    private static var readCachePath = ""
+    private static var readCacheOffset: UInt64 = 0
+    private static var readCacheEvents: [LogEvent] = []
+    private static var readCacheSkipLine = false
+    // 兜底 id 用的行序号必须单调递增：缓存裁剪后 count 会回落，直接用 count+1 会复用旧序号。
+    private static var readCacheOrdinal = 0
+
+    static func read(maxBytes: Int = 16 * 1024 * 1024) -> [LogEvent] {
+        guard let path = latestPath(in: directory()) else { return [] }
+        readLock.lock()
+        defer { readLock.unlock() }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let sizeNum = attrs[.size] as? NSNumber else { return readCacheEvents }
+        let size = sizeNum.uint64Value
+        if path != readCachePath || size < readCacheOffset {
+            // 首次或日志轮转：从尾部窗口重建缓存。
+            readCachePath = path
+            readCacheEvents = []
+            readCacheSkipLine = size > UInt64(maxBytes)
+            readCacheOffset = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
         }
-        var out: [LogEvent] = []
-        for line in text.split(separator: "\n") {
+        guard size > readCacheOffset, let fh = FileHandle(forReadingAtPath: path) else {
+            return readCacheEvents
+        }
+        defer { try? fh.close() }
+        let baseOffset = readCacheOffset
+        try? fh.seek(toOffset: baseOffset)
+        guard let data = try? fh.readToEnd(), !data.isEmpty else { return readCacheEvents }
+        // 偏移按实际消费的完整行推进（同 readClientCalls 的 P3-5 口径），避免重复解析。
+        guard let nl = data.lastIndex(of: 0x0A) else { return readCacheEvents }
+        let consumed = data.subdata(in: data.startIndex..<(nl + 1))
+        readCacheOffset = baseOffset + UInt64(consumed.count)
+        var lines = String(decoding: consumed, as: UTF8.self).split(separator: "\n")
+        if readCacheSkipLine, !lines.isEmpty {
+            lines.removeFirst()
+            readCacheSkipLine = false
+        }
+        for line in lines {
             guard let d = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                  let ev = LogEvent(obj) else { continue }
-            out.append(ev)
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
+            readCacheOrdinal += 1
+            guard let ev = LogEvent(obj, ordinal: readCacheOrdinal) else { continue }
+            readCacheEvents.append(ev)
         }
-        return out
-    }
-
-    /// 从一行 JSONL 里取 seq（日志写入时的全局递增序号，即该行的真实序号）。
-    /// 取不到返回 nil，由调用方退回窗口内序号。
-    static func seqOf(_ line: String) -> Int? {
-        guard let r = line.range(of: "\"seq\":"),
-              let d = line.index(r.lowerBound, offsetBy: 7, limitedBy: line.endIndex),
-              d < line.endIndex else { return nil }
-        var num = 0
-        var any = false
-        var i = d
-        while i < line.endIndex, let c = line[i].wholeNumberValue {
-            num = num * 10 + c
-            any = true
-            i = line.index(after: i)
+        let keepAfter = Date().timeIntervalSince1970 - 7200
+        if let firstKeep = readCacheEvents.firstIndex(where: { $0.epoch >= keepAfter }),
+           firstKeep > 0 {
+            readCacheEvents.removeFirst(firstKeep)
         }
-        return any ? num : nil
-    }
-
-    /// 原始 JSONL 行（LogSheet 用）。与 read() 同一磁盘来源，避免第二份日志读取路径。
-    static func readRawLines(maxLines: Int = 300, maxBytes: Int = 512 * 1024) -> [String] {
-        guard let path = latestPath(in: directory()),
-              let fh = FileHandle(forReadingAtPath: path) else { return [] }
-        defer { try? fh.close() }
-        let size = fh.seekToEndOfFile()
-        let start = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
-        try? fh.seek(toOffset: start)
-        guard let data = try? fh.readToEnd() else { return [] }
-        var text = String(decoding: data, as: UTF8.self)
-        if start > 0, let nl = text.firstIndex(of: "\n") {
-            text = String(text[text.index(after: nl)...])
+        if readCacheEvents.count > 60000 {
+            readCacheEvents.removeFirst(readCacheEvents.count - 60000)
         }
-        return Array(text.split(separator: "\n").map(String.init).suffix(maxLines))
+        return readCacheEvents
     }
 }
 
@@ -590,19 +605,8 @@ enum UpstreamState {
 
 // MARK: - IDE 与上游图标、名称工具（自报身份 → 图标/颜色/显示名）
 
-/// 下游 IDE 的 SF Symbol 图标：按自报身份映射，未知 IDE 用通用电脑图标。
-func ideSymbol(_ name: String) -> String {
-    let n = name.lowercased()
-    if n.contains("trae") { return "chevron.left.forwardslash.chevron.right" }
-    if n.contains("workbuddy") || n.contains("codebuddy") { return "sparkles" }
-    if n.contains("claude") { return "brain" }
-    if n.contains("cursor") { return "cursorarrow" }
-    if n.contains("vs code") || n.contains("vscode") { return "chevron.left.forwardslash.chevron.right" }
-    if n.contains("windsurf") { return "wind" }
-    if n.contains("qoder") { return "q" }
-    if n.contains("kimi") { return "message.circle" }
-    return "desktopcomputer"
-}
+// 2026-12-04 审查 P3-10：原 `ideSymbol(_:)`（自报身份 → SF Symbol 名）已全仓零引用——
+// 下游图标统一走 IDEIcon 的真实 PNG + `ideIconSymbol(_:)` 回退，删除该死函数。
 
 /// 已知 IDE 清单（灵动岛图标墙 + 下游列表）：显示名 + 用于 ideKey 匹配的关键字。
 /// qodercn 必须排在 qoder 前语义匹配（ideKey 内特判），国际版与 CN 用各自真实 App 图标。
@@ -732,19 +736,46 @@ func normUpstream(_ s: String) -> String {
 }
 
 /// 日志事件是否属于今天（本地日历日，按 ISO ts 前 10 位比较）。
+/// 2026-12-04 审查 P2-5：旧实现每判一条就新建一个 DateFormatter——上游详情页每次渲染都要对
+/// 整窗日志逐条调用，而 1 秒定时器每帧都触发渲染，等于每秒上千次 formatter 构造，是「滑动卡顿」
+/// 的实际来源之一。改为 30 秒缓存的日历日前缀（跨零点自动过期）；只在主线程调用，无需加锁。
+private enum TodayStamp {
+    private static let fmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+    private static var cached = ""
+    private static var cachedAt = 0.0
+
+    static func prefix() -> String {
+        let now = Date()
+        let t = now.timeIntervalSince1970
+        if cached.isEmpty || t - cachedAt > 30 {
+            cached = fmt.string(from: now)
+            cachedAt = t
+        }
+        return cached
+    }
+}
+
 private func isToday(_ e: LogEvent) -> Bool {
-    let fmt = DateFormatter()
-    fmt.dateFormat = "yyyy-MM-dd"
-    return e.ts.hasPrefix(fmt.string(from: Date()))
+    e.ts.hasPrefix(TodayStamp.prefix())
 }
 
 /// 读取 bundle / 开发目录中的 PNG 资源；IDE 与上游两处图标库共用。
-/// 顺序：bundle 根目录 → 旧 subdirectory 写法 → 开发绝对路径；解码失败返回 nil 由调用方回退。
+/// 顺序：bundle 根目录 → bundle 的 Resources 子目录 → 源文件同级的 Resources（开发态产物）。
+/// 2026-12-04 审查 P3-1：旧第三项写死 `/Users/pcrzot/...` 开发者绝对路径——分发的 .app
+/// 永远命中不到（全靠 build_gui.sh 显式拷贝进 bundle），还把本机目录泄露进产物。
+/// 现由 #filePath 推导源码目录，任何机器上开发态都能兜底；解码失败仍返回 nil 由调用方回退。
 private func loadBundledPNG(_ resource: String) -> NSImage? {
+    let devURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .appendingPathComponent("Resources/\(resource).png")
     let candidates = [
         Bundle.main.url(forResource: resource, withExtension: "png"),
         Bundle.main.url(forResource: resource, withExtension: "png", subdirectory: "Resources"),
-        URL(fileURLWithPath: "/Users/pcrzot/Projects/aio-mcp-server/gui/Resources/\(resource).png"),
+        devURL,
     ]
     for url in candidates.compactMap({ $0 }) {
         if let image = NSImage(contentsOf: url) { return image }
@@ -836,7 +867,11 @@ private struct UpstreamIcon: View {
 
     var body: some View {
         Group {
-            if let image = Self.officialImage(for: name) {
+            if normUpstream(name) == "session_hub" {
+                // 会话中枢（本地组件）：Apple App 图标形状 squircle tile，
+                // 与官方 PNG 行同一 28pt 画布，不再回退小尺寸矢量标。
+                SessionHubTile()
+            } else if let image = Self.officialImage(for: name) {
                 // 彩色官方标一律保留原色，不再 template 抹灰。
                 Image(nsImage: image)
                     .resizable()
@@ -851,6 +886,26 @@ private struct UpstreamIcon: View {
         }
         // 与应用标统一 28pt 图形、40pt 槽位；PNG 自身留白由同一画布吸收。
         .frame(width: 28, height: 28)
+    }
+}
+
+/// 会话中枢行图标（交接件十七方案 A：纯代码绘制，无 PNG 资产、无拷贝行部署坑）。
+/// 深底 squircle（圆角 ≈ 边长 × 0.2237，continuous 曲率，对齐 AIOMCP.icns 外轮廓）
+/// + 白 A + 品牌蓝 I，字形复用同文件 AIOMarkA / AIOMarkI Shape，与应用标同一视觉语言。
+private struct SessionHubTile: View {
+    var body: some View {
+        let side: CGFloat = 28
+        RoundedRectangle(cornerRadius: side * 0.2237, style: .continuous)
+            .fill(Color(red: 0.086, green: 0.098, blue: 0.125))
+            .overlay {
+                ZStack {
+                    AIOMarkI().fill(Brand.blue)
+                    AIOMarkA().fill(Color.white, style: FillStyle(eoFill: true))
+                }
+                .padding(side * 0.16)
+            }
+            .frame(width: side, height: side)
+            .accessibilityLabel("session-hub")
     }
 }
 
@@ -1013,6 +1068,23 @@ final class HubClient: ObservableObject {
         return responses
     }
 
+    /// 单次请求的等待预算。2026-12-04 审查 P3-6：原先所有调用共用 15 秒，
+    /// 但 admin/set_enabled 在服务端是同步 start_once（start_timeout_sec=30）、
+    /// admin/kill_switch 要串行起停全部上游、tools/call 补取结果对齐 wait_limit(60)，
+    /// 15 秒到点会让界面报「请求超时」而后端其实改成功——状态显示与真实配置分叉。
+    /// 慢档给足预算，其余仍按原 15 秒，不改任何调用语义。
+    static func timeout(for method: String) -> TimeInterval {
+        switch method {
+        case "admin/set_enabled", "admin/kill_switch", "admin/set_upstream_tools_enabled",
+             "admin/set_tools_enabled":
+            return 45
+        case "tools/call":
+            return 75
+        default:
+            return 15
+        }
+    }
+
     func call(_ method: String, _ params: [String: Any] = [:],
               completion: @escaping ([String: Any]) -> Void) {
         queue.async { [weak self] in
@@ -1075,7 +1147,7 @@ final class HubClient: ObservableObject {
                 }
             }
             if shouldReconnect { scheduleReconnect(generation: generation) }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 15) { [weak self] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.timeout(for: method)) { [weak self] in
                 guard let self else { return }
                 self.lock.lock()
                 let cb = self.pending.removeValue(forKey: id)
@@ -1181,7 +1253,30 @@ private struct DownstreamIDE: Identifiable {
 
 /// 按下游 IDE 聚合其调用过的上游。IDE 身份来自 MCP initialize 自报的 clientInfo.name
 /// （hub 已记为 client_name）；Trae 与 Trae CN 归一为同一 key 合并，未知客户端回退通用 key。
+/// 2026-12-04 审查 P2-6：同一份聚合在一次渲染里被引用 5 处（空态判断、ForEach、每枚图标的
+/// showing、displayedIDE 内部两处），每处都对最多 8000 条调用记录重建 Set 再排序；而 ideNow
+/// 每秒推进会让整棵视图重算，等于每秒白做五遍全量聚合。改为按「秒级时间戳 + 记录集合首末
+/// 指纹」的单槽缓存：同一秒内多次引用直接复用，跨秒或出现新记录才重算。
+/// 缓存只在主线程渲染路径读写，无需加锁。
+private static var downstreamCache: (key: String, value: [DownstreamIDE])?
+
 private var downstreamIDEs: [DownstreamIDE] {
+    let stamp = Int(ideNow.timeIntervalSince1970)
+    let key = "\(stamp)|\(clientCalls.count)|\(clientCalls.first?.epoch ?? 0)"
+        + "|\(clientCalls.last?.epoch ?? 0)"
+    if let cached = Self.downstreamCache, cached.key == key { return cached.value }
+    let value = Self.aggregateDownstreamIDEs(clientCalls: clientCalls, now: Double(stamp),
+                                             onlineWindow: ideOnlineWindow,
+                                             hideWindow: ideHideWindow)
+    Self.downstreamCache = (key, value)
+    return value
+}
+
+/// 纯聚合：不读视图状态，便于缓存键与结果一一对应。
+private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
+                                           now: Double,
+                                           onlineWindow: Double,
+                                           hideWindow: Double) -> [DownstreamIDE] {
     var ups: [String: Set<String>] = [:]
     var names: [String: String] = [:]
     var last: [String: Double] = [:]
@@ -1196,16 +1291,15 @@ private var downstreamIDEs: [DownstreamIDE] {
         }
         last[key] = max(last[key] ?? 0, e.epoch)
     }
-    let now = ideNow.timeIntervalSince1970
     return Set(ups.keys).union(last.keys).map { key in
         DownstreamIDE(key: key, name: names[key] ?? key,
                       upstreams: ups[key].map { Array($0).sorted() } ?? [],
                       lastCall: last[key] ?? 0)
     }
-    .filter { d in d.lastCall <= 0 || now - d.lastCall <= ideHideWindow }
+    .filter { d in d.lastCall <= 0 || now - d.lastCall <= hideWindow }
     .sorted { a, b in
-        let aOn = a.lastCall > 0 && now - a.lastCall <= ideOnlineWindow
-        let bOn = b.lastCall > 0 && now - b.lastCall <= ideOnlineWindow
+        let aOn = a.lastCall > 0 && now - a.lastCall <= onlineWindow
+        let bOn = b.lastCall > 0 && now - b.lastCall <= onlineWindow
         if aOn != bOn { return aOn }
         if a.lastCall != b.lastCall { return a.lastCall > b.lastCall }
         return a.name.localizedStandardCompare(b.name) == .orderedAscending
@@ -1258,11 +1352,6 @@ private var downstreamIDEs: [DownstreamIDE] {
                 }
                 .disabled(selected == HomeKey.id)
                 .accessibilityIdentifier("home-button")
-            }
-            .sharedBackgroundVisibility(.hidden)
-            ToolbarItem(placement: .automatic) {
-                toolbarCircleButton(symbol: "doc.text.magnifyingglass",
-                                    help: T("logs")) { navigate(to: LogsKey.id) }
             }
             .sharedBackgroundVisibility(.hidden)
         }
@@ -1386,9 +1475,14 @@ private var downstreamIDEs: [DownstreamIDE] {
     }
 
     /// 当前应展示信息的下游 IDE：手动选中优先；默认跟随正在亮的第一个（无在线则取最靠前）。
+    /// 2026-12-04 审查 P3-8：过去手选项一旦掉出 30 分钟隐藏窗就直接返回 nil——胶囊整块信息
+    /// 消失，必须再点一次图标才恢复，而其他在线 IDE 明明还在列表里。现在手选项失效时
+    /// 回落到默认口径（在线第一个 → 列表第一个），只在用户主动收起时才整块隐藏。
     private var displayedIDE: DownstreamIDE? {
         if ideInfoCollapsed { return nil }
-        if let key = expandedIDE { return downstreamIDEs.first { $0.key == key } }
+        if let key = expandedIDE, let picked = downstreamIDEs.first(where: { $0.key == key }) {
+            return picked
+        }
         return downstreamIDEs.first(where: { ideIsOnline($0) }) ?? downstreamIDEs.first
     }
 
@@ -1496,14 +1590,26 @@ private var downstreamIDEs: [DownstreamIDE] {
         .accessibilityLabel(Text(help))
     }
 
-    /// 统一导航入口：记录来源页，保证返回键按真实访问历史回退。
+    /// 2026-12-04 审查 P2-7：三个定时器过去无条件跑——2 秒拉 status/tools、3 秒读整窗日志、
+    /// 1 秒推进 ideNow 并读盘；app 退到后台时这些重算与磁盘读全部白做，还跟前台应用抢 CPU。
+    /// 现统一「非活动即跳过」，回到前台由 body 里的 didBecomeActiveNotification 立刻补一次
+    /// 全量刷新，观感不变。闭包按值捕获 self（struct 无法 weak 捕获），三个方法都只经
+    /// @State / @StateObject 写入（setter nonmutating），因此不存在「读到安装时快照」的问题；
+    /// 定时器在 stopTimers() 里 invalidate，闭包随之下沉，不会长期滞留。
     private func startTimers() {
         stopTimers()
-        statusTimer = Timer(timeInterval: 2, repeats: true) { _ in refresh() }
-        logTimer = Timer(timeInterval: 3, repeats: true) { _ in refreshLogs() }
+        statusTimer = Timer(timeInterval: 2, repeats: true) { _ in
+            guard NSApp.isActive else { return }
+            self.refresh()
+        }
+        logTimer = Timer(timeInterval: 3, repeats: true) { _ in
+            guard NSApp.isActive else { return }
+            self.refreshLogs()
+        }
         ideTimer = Timer(timeInterval: 1, repeats: true) { _ in
-            ideNow = Date()
-            refreshClientCalls()
+            guard NSApp.isActive else { return }
+            self.ideNow = Date()
+            self.refreshClientCalls()
         }
         // Timer(timeInterval:) 尚未加入 RunLoop；只注册一次 common，避免 scheduledTimer 后重复 add。
         for timer in [statusTimer, logTimer, ideTimer].compactMap({ $0 }) {
@@ -1552,12 +1658,8 @@ private var downstreamIDEs: [DownstreamIDE] {
                     get: { selected != HomeKey.id && selected != nil },
                     set: { if !$0 { selected = HomeKey.id } }
                 )) {
-                    if selected == LogsKey.id {
-                        LogPage()
-                            .padding(.horizontal, 12).padding(.bottom, 12)
-                            .navigationBarBackButtonHidden(true)
-                    } else if let name = selected,
-                              let up = status?.upstreams.first(where: { $0.name == name }) {
+                    if let name = selected,
+                       let up = status?.upstreams.first(where: { $0.name == name }) {
                         UpstreamDetail(client: client, up: up, oauth: status?.oauth[name],
                                        tools: groups[name] ?? [],
                                        http: status?.http, logs: logs,
@@ -1727,7 +1829,8 @@ private var downstreamIDEs: [DownstreamIDE] {
                     return ToolItem(name: n, description: d["description"] as? String ?? "",
                                     enabled: d["enabled"] as? Bool,
                                     effectiveLimit: (d["effective_limit"] as? NSNumber)?.intValue,
-                                    configuredLimit: (d["configured_limit"] as? NSNumber)?.intValue)
+                                    configuredLimit: (d["configured_limit"] as? NSNumber)?.intValue,
+                                    upstreamReady: (d["upstream_ready"] as? NSNumber)?.boolValue)
                 }
             }
             groups = out
@@ -1736,15 +1839,27 @@ private var downstreamIDEs: [DownstreamIDE] {
     }
 
     /// 低频轻量刷新：只读下游调用索引（增量），供 IDE 面板 1 秒级排序使用。
+    /// 2026-12-04 审查 P2-8：更新判据过去是「条数不同 或 末条 epoch 不同」。两个漏点：
+    /// ① 缓存被 8000 条上限截断后条数恒定，末条 epoch 一旦与旧值相同（服务端 epoch 精度 1ms，
+    /// 同批写入会撞）就整帧跳过赋值，面板亮暗/排序晚一拍；② 只比末条，中间行变化看不见。
+    /// 现改为「条数 + 首末 epoch + 末条 client/upstream」指纹比对：仍是 O(1)，
+    /// 但覆盖首尾移动与末条身份变化；成本远低于每秒无脑写 @State 触发整树重算。
     private func refreshClientCalls() {
         DispatchQueue.global(qos: .utility).async {
             let calls = LogTail.readClientCalls()
             DispatchQueue.main.async {
-                if calls.count != clientCalls.count || calls.last?.epoch != clientCalls.last?.epoch {
-                    clientCalls = calls
-                }
+                if !Self.sameClientCalls(calls, self.clientCalls) { self.clientCalls = calls }
             }
         }
+    }
+
+    private static func sameClientCalls(_ a: [LogTail.ClientCall],
+                                        _ b: [LogTail.ClientCall]) -> Bool {
+        guard a.count == b.count, a.first?.epoch == b.first?.epoch,
+              let la = a.last, let lb = b.last else {
+            return a.count == b.count && a.isEmpty
+        }
+        return la.epoch == lb.epoch && la.client == lb.client && la.upstream == lb.upstream
     }
 
     private func refreshLogs() {
@@ -1752,12 +1867,13 @@ private var downstreamIDEs: [DownstreamIDE] {
             let parsed = LogTail.read()
             let calls = LogTail.readClientCalls()
             DispatchQueue.main.async {
-                if parsed.count != logs.count || parsed.last?.id != logs.last?.id {
+                // 同上：日志侧再加首条 id 比对，覆盖「整段前移一行」这种条数不变的变化。
+                if parsed.count != logs.count
+                    || parsed.first?.id != logs.first?.id
+                    || parsed.last?.id != logs.last?.id {
                     logs = parsed
                 }
-                if calls.count != clientCalls.count || calls.last?.epoch != clientCalls.last?.epoch {
-                    clientCalls = calls
-                }
+                if !Self.sameClientCalls(calls, clientCalls) { clientCalls = calls }
             }
         }
     }
@@ -1828,10 +1944,6 @@ enum HomeKey {
     static let id = "__home__"
 }
 
-enum LogsKey {
-    static let id = "__logs__"
-}
-
 /// 本应用自身的 MCP 客户端标识：不写进下游 IDE 列表，也不参与下游统计。
 func isOwnClientName(_ name: String) -> Bool {
     let n = name.lowercased()
@@ -1857,11 +1969,12 @@ struct HomeDashboard: View {
 
     @State private var issueLabelIsCopy = false   // 点异常卡：「异常」动画变「复制」
     // 日志浏览器筛选：结果 all/ok/failed（与行状态 callState 同值域）、上游 all/内部名/native、
-    // 窗口秒数（0=全部，默认全部，不再默认时间窗）。
+    // 窗口秒数（默认近 1 小时，与首页三卡同窗；不再提供「全部」档——去行数上限后
+    // 「无限时间 + 无上限」会把大日志全量灌进列表）。
     @State private var resultFilter = "all"
     @State private var upstreamFilter = "all"
     @State private var clientFilter = "all"
-    @State private var logWindow: Int = 0
+    @State private var logWindow: Int = 3600
     // 鼠标点选行只保留选中底色。
     @State private var selectedCallId: String?
     @State private var taskNotice = ""
@@ -1927,16 +2040,18 @@ struct HomeDashboard: View {
         return currentNames.contains(normUpstream(upstream))
     }
 
-    private var recentCutoff: Double {
-        Date().timeIntervalSince1970 - Health.recentWindow
-    }
-
     /// 调用表面显示全部日志（不只 tool_call），可按失败/上游/时间窗筛选。
-    /// 结果筛选与行状态文案同源（callState）：failed=异常行（含 admin 真实 Error），ok=成功行；
-    /// 排队/执行为进行中状态，只出现在「全部」。
+    /// 2026-12-04 审查 Q2：同一次调用（同 ticket）此前被拆成 queue_enqueue / queue_start /
+    /// queue_done / tool_call 最多四行，列表读起来像四次调用。现按 ticket 合并成一行：
+    /// 状态取已出现的最新阶段（排队 N / 执行 / 成功 / 失败 / 超时挂起），时间用入队时间，
+    /// 耗时只在进入终态后显示。无 ticket 的行（旧日志、log / admin 事件）仍按单条显示；
+    /// 筛选与倒序都以合并后的行为准（行数上限已按交接件十七移除）。
+    /// 前提：服务端已把 ticket 补进终答 tool_call 行（本次同批改动 + 单测
+    /// test_tool_call_log_line_carries_queue_ticket 实测通过）；改动前落盘的旧行没有
+    /// ticket，会按单条显示，不会误并。
     private var calls: [LogEvent] {
-        let cutoff = logWindow > 0 ? Date().timeIntervalSince1970 - Double(logWindow) : 0
-        return Array(logs.filter { e in
+        let cutoff = callCutoff
+        let filtered = logs.filter { e in
             guard e.epoch >= cutoff, belongsHere(e) else { return false }
             if upstreamFilter != "all" {
                 if upstreamFilter == "__native__" {
@@ -1954,37 +2069,84 @@ struct HomeDashboard: View {
                     guard ideKey(raw) == clientFilter || raw == clientFilter else { return false }
                 }
             }
-            switch resultFilter {
-            case "failed": return callState(e) == .failed
-            case "ok": return callState(e) == .ok
-            default: return true
-            }
-        }.suffix(200).reversed())
-    }
-
-
-    private var issues: [LogEvent] {
-        // 完整窗口结果用于计数与复制；展示层不截断，避免数字停在 50。
-        Array(logs.filter {
-            $0.isIssue && $0.epoch > recentCutoff && belongsHere($0)
-        }.reversed())
-    }
-    // 排队/执行数取服务端实时 qlen/active，并包含 process 伪上游。
-    private var queued: Int {
-        (status?.upstreams.reduce(0) { $0 + $1.qlen } ?? 0) + (status?.process_qlen ?? 0)
-    }
-    private var running: Int {
-        (status?.upstreams.reduce(0) { $0 + $1.active } ?? 0) + (status?.process_active ?? 0)
-    }
-    private var rate: String {
-        // 成功率与「最近工具调用」列表同口径：列表内全部 tool_call（含 admin/__qa），
-        // 有记录即按 成功数/总数 显示；仅列表内确无任何调用时才显示占位符。
-        let measured = calls.filter {
-            $0.event == "tool_call" && $0.status != "queued" && $0.state != "pending"
+            return true
         }
-        guard !measured.isEmpty else { return "—" }
-        let ok = measured.filter { $0.ok == true }.count
-        return "\(Int((Double(ok) / Double(measured.count) * 100).rounded()))%"
+        let merged = mergeByTicket(filtered)
+        let shown: [LogEvent]
+        switch resultFilter {
+        case "failed": shown = merged.filter { callState($0) == .failed }
+        case "ok": shown = merged.filter { callState($0) == .ok }
+        default: shown = merged
+        }
+        // 行数不再截断（交接件十七：去 suffix/prefix(200)）；时间窗默认 1 小时且不可选「全部」，
+        // 列表用 LazyVStack 按需渲染，上限由时间窗与读取缓存（近 2 小时 / 6 万条）兜底。
+        return shown.sorted { a, b in
+            a.epoch != b.epoch ? a.epoch > b.epoch : a.id < b.id
+        }
+    }
+
+    /// 时间窗按「该行任一阶段落在窗内」判定：先放行成员事件，合并后再按入队时间展示，
+    /// 避免长任务因入队时刻超出窗口而整行消失（终态就在眼前却看不见）。
+    private var callCutoff: Double {
+        Date().timeIntervalSince1970 - Double(logWindow)
+    }
+
+    /// 阶段先后：info < queued < running < ok < timeout < failed。
+    /// 取 rank 最大的成员当代表（并列取更晚出现的），工具名/上游/耗时等字段随之保留。
+    private func phaseRank(_ s: CallState) -> Int {
+        switch s {
+        case .info: return 0
+        case .queued: return 1
+        case .running: return 2
+        case .ok: return 3
+        case .timeout: return 4
+        case .failed: return 5
+        }
+    }
+
+    /// 已进入终态：此时才允许显示 duration_ms。
+    private func isTerminalPhase(_ s: CallState) -> Bool {
+        s == .ok || s == .failed || s == .timeout
+    }
+
+    /// 按 ticket 合并。日志顺序即时间顺序：同一 ticket 再次 queue_enqueue 视为新一次调用
+    /// （ticket 是进程内自增，服务重启后会复用），此时结束上一组、另起一行，避免把
+    /// 两次不同调用并成一行。
+    private func mergeByTicket(_ base: [LogEvent]) -> [LogEvent] {
+        var slotOfTicket: [Int: Int] = [:]        // ticket -> out 下标（该组仍开放）
+        var out: [LogEvent] = []
+        for e in base {
+            guard let tk = e.ticket else { out.append(e); continue }
+            if e.event == "queue_enqueue", slotOfTicket[tk] != nil {
+                slotOfTicket.removeValue(forKey: tk)
+            }
+            guard let i = slotOfTicket[tk] else {
+                var started = e
+                started.id = "call:\(tk):\(e.epoch)"
+                started.durationMs = isTerminalPhase(callState(e)) ? e.durationMs : nil
+                out.append(started)
+                slotOfTicket[tk] = out.count - 1
+                continue
+            }
+            let old = out[i]
+            let oldRank = phaseRank(callState(old))
+            let newRank = phaseRank(callState(e))
+            var merged = newRank >= oldRank ? e : old
+            // 行身份保持稳定：合并前后同一行不会因代表事件切换而丢选中/滚动定位。
+            merged.id = old.id
+            merged.epoch = min(old.epoch, e.epoch)
+            if !isTerminalPhase(callState(merged)) { merged.durationMs = nil }
+            out[i] = merged
+        }
+        return out
+    }
+
+
+    /// 异常 = 与列表同一批合并行里 callState == .failed 的行（交接件十七口径：
+    /// 同窗、同上游/下游/结果筛选；level=warn 但 ok=true 的行不再计入）。
+    /// 计数与「复制」取同一集合，格式仍走 formattedIssue。
+    private var issues: [LogEvent] {
+        calls.filter { callState($0) == .failed }
     }
 
     var body: some View {
@@ -2100,14 +2262,20 @@ struct HomeDashboard: View {
     }
 
     private var metrics: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4),
-                  spacing: 10) {
-            metric(T("metric.queued"), "\(queued)", "hourglass", .orange)
-            metric(T("metric.running"), "\(running)", "bolt.fill", .green)
-            metric(T("metric.success"), rate, "checkmark.seal.fill", .blue)
-            // 异常条数：数值左、图标+标签右，与其它三卡同一网格；复制按钮固定 14pt 占位避免挤压标签。
+        // 三卡与「最近工具调用」列表同源（交接件十七判定 1）：同一批合并行、
+        // 同一时间窗（默认近 1 小时）与同一组筛选，排队/执行/异常分别数
+        // callState == .queued / .running / .failed 的行数。成功率卡已按裁定删除。
+        let rows = calls
+        let queuedCount = rows.filter { callState($0) == .queued }.count
+        let runningCount = rows.filter { callState($0) == .running }.count
+        let failedCount = rows.filter { callState($0) == .failed }.count
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3),
+                         spacing: 10) {
+            metric(T("metric.queued"), "\(queuedCount)", "hourglass", .orange)
+            metric(T("metric.running"), "\(runningCount)", "bolt.fill", .green)
+            // 异常条数：数值左、图标+标签右，与其它两卡同一网格；复制按钮固定 14pt 占位避免挤压标签。
             HStack(spacing: 0) {
-                Text("\(issues.count)")
+                Text("\(failedCount)")
                     .font(.system(size: 28, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(Color.red)
@@ -2221,10 +2389,11 @@ struct HomeDashboard: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .padding(.trailing, 4)
-                filterMenu(T("filter.time"), value: logWindow == 0 ? T("filter.all") : T("filter.minutes", logWindow / 60),
-                           active: logWindow != 0) {
-                    ForEach([0, 300, 1800, 3600], id: \.self) { sec in
-                        menuItem(sec == 0 ? T("filter.all") : T("filter.minutes", sec / 60),
+                filterMenu(T("filter.time"), value: T("filter.minutes", logWindow / 60),
+                           active: logWindow != 3600) {
+                    // 「全部」档已删：去行数上限后无限时间窗会把大日志全量灌进列表。
+                    ForEach([300, 1800, 3600], id: \.self) { sec in
+                        menuItem(T("filter.minutes", sec / 60),
                                  selected: logWindow == sec) { logWindow = sec }
                     }
                 }
@@ -3069,6 +3238,16 @@ struct UpstreamDetail: View {
             // 第一行：工具名 + Limit + 开关。工具名通常很短，右侧留白正好放控件；
             // 描述移到第二行并占满整行宽度，不再被控件挤到截断。
             HStack(alignment: .center, spacing: 12) {
+                // 2026-12-04 审查 P3-2：所属上游掉线时给该行加一枚灰色「上游未就绪」小标，
+                // 与「已关闭工具」区分开——工具仍在目录里，但调用必返 UPSTREAM_NOT_READY。
+                if !t.isUpstreamReady {
+                    Text(T("tools.upstream_off"))
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                        .help(T("tools.upstream_off_help"))
+                }
                 Text(t.displayName).font(.system(size: 13, weight: .bold, design: .monospaced))
                     .lineLimit(1).truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -3325,159 +3504,6 @@ struct UpstreamDetail: View {
     private func copy(_ value: String, tag: String, silent: Bool = false) {
         copyText(value)
         copied = silent ? T("copy.token_done") : T("copy.tag", tag)
-    }
-}
-
-// MARK: - Logs（全宽页面，与主窗口同安全区；搜索/行号/跟随/单条复制）
-
-struct LogPage: View {
-    @Environment(\.controlActiveState) private var controlActiveState
-    @State private var lines: [String] = []
-    @State private var query = ""
-    @State private var selIndex: Int? = nil
-    // 每行对应的日志真实序号（取自日志自带的 seq 字段），与 lines 一一对应。
-    @State private var lineNumbers: [Int] = []
-    @State private var loadGeneration = 0
-    @State private var logTimer: Timer?
-    @State private var atLogBottom = true
-    @FocusState private var searchFocus: Bool
-
-    /// 过滤后保留真实行号（取自日志 seq 字段），行号列显示该序号。
-    private var filtered: [(idx: Int, no: Int, line: String)] {
-        lines.enumerated()
-            .filter { query.isEmpty || $0.element.localizedCaseInsensitiveContains(query) }
-            .map { pair in
-                let idx = pair.offset
-                return (idx: idx,
-                        no: idx < lineNumbers.count ? lineNumbers[idx] : (idx + 1),
-                        line: pair.element)
-            }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(T("logs.title")).font(.system(size: 15, weight: .semibold))
-                Spacer()
-                Text(T("logs.count", filtered.count))
-                    .font(.caption2).foregroundStyle(.secondary)
-                Button { load() } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Color.white)
-                        .frame(width: 16, height: 16)
-                        .frame(width: 28, height: 28)
-                        .background(controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55), in: .circle)
-                }
-                .buttonStyle(.plain)
-                .help(T("refresh"))
-            }
-            // 点击整个搜索胶囊都聚焦输入框。
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12)).foregroundStyle(.secondary)
-                TextField(T("logs.search_placeholder"), text: $query)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .focused($searchFocus)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture { searchFocus = true }
-                if !query.isEmpty {
-                    Button { query = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12)).foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .frame(maxWidth: 420, alignment: .leading)
-            .background(Color.primary.opacity(0.07), in: .capsule)
-            .contentShape(Capsule())
-            .onTapGesture { searchFocus = true }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        // 选中态按日志真实序号（seq）标识，而不是窗口内下标：
-                        // 下标在 2 秒刷新后会随窗口滑动而指向另一条内容，高亮会漂移。
-                        ForEach(filtered, id: \.no) { item in
-                            HStack(spacing: 8) {
-                                Text("\(item.no)")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.tertiary)
-                                    .frame(width: 40, alignment: .trailing)
-                                Text(item.line)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .lineLimit(1).truncationMode(.tail)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                            }
-                            .padding(.vertical, 2).padding(.horizontal, 6)
-                            .background(selIndex == item.no ? Color.accentColor.opacity(0.16) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                            .contentShape(Rectangle())
-                            .onTapGesture(count: 2) { copyText(item.line) }
-                            .onTapGesture { selIndex = item.no }
-                            .id(item.no)
-                        }
-                        Color.clear.frame(height: 1).id("log-bottom")
-                    }
-                    .padding(.bottom, 8)
-                }
-                .scrollIndicators(.hidden)
-                .softTile(14)
-                .onAppear { proxy.scrollTo("log-bottom", anchor: .bottom) }
-                .onScrollGeometryChange(for: Bool.self) { geometry in
-                    let visibleBottom = geometry.contentOffset.y + geometry.containerSize.height
-                    return visibleBottom >= geometry.contentSize.height - 32
-                } action: { _, atBottom in
-                    atLogBottom = atBottom
-                }
-                .onChange(of: lineNumbers.last) { _, _ in
-                    // 尾部窗口固定 300 行，达到上限后 count 不再变化；必须看最新 seq。
-                    // 用户上滚查看旧日志时暂停强制跟随，回到底部后恢复。
-                    if atLogBottom { proxy.scrollTo("log-bottom", anchor: .bottom) }
-                }
-                .onChange(of: query) { _, _ in
-                    atLogBottom = true
-                    proxy.scrollTo("log-bottom", anchor: .bottom)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear {
-            load()
-            logTimer?.invalidate()
-            logTimer = Timer(timeInterval: 2, repeats: true) { _ in load() }
-            if let logTimer { RunLoop.main.add(logTimer, forMode: .common) }
-        }
-        .onDisappear {
-            logTimer?.invalidate()
-            logTimer = nil
-        }
-    }
-
-    private func load() {
-        loadGeneration += 1
-        let requestGeneration = loadGeneration
-        DispatchQueue.global(qos: .utility).async {
-            let raw = LogTail.readRawLines(maxLines: 300)
-            // 行号列显示日志文件的真实行号，而不是「尾部 300 行窗口内」的序号：
-            // 原实现恒显示 1...300，日志增长后同一行号指向不同内容，
-            // 且 selIndex 用窗口内下标作标识，2 秒刷新后高亮会跳到另一条上。
-            // 真实行号直接取日志自带的 seq 字段（每行都有，ref 同源），
-            // 不扫描整份文件数行数 —— 日志可达数十 MB，全量扫描是性能回归。
-            let numbered = raw.enumerated().map { off, line in
-                (no: LogTail.seqOf(line) ?? (off + 1), line: line)
-            }
-            DispatchQueue.main.async {
-                guard requestGeneration == loadGeneration else { return }
-                lines = numbered.map { $0.line }
-                lineNumbers = numbered.map { $0.no }
-            }
-        }
     }
 }
 

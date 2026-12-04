@@ -142,6 +142,15 @@ The hub generates a PKCE verifier and state, opens the authorization URL, receiv
 
 The local GitHub upstream in this repository uses the `gh` CLI and does not need OAuth. A hosted GitHub MCP upstream can use the generic OAuth flow above once a GitHub OAuth app `client_id` is registered.
 
+## Trust boundary and lifecycle decisions
+
+- The Unix management socket is mode `0600` and the server checks `getpeereid`. Only processes running as the same macOS user can connect. This is a local same-user trust boundary, not per-user roles. Any same-user process that can open the socket can still call `admin/*`; a separate admin token or consent prompt is not implemented.
+- Audit logs record `actor=uid:<peer uid>` for Unix-socket admin writes and `actor=bearer-token` for HTTP admin writes. Request parameters such as `actor` and the MCP `clientInfo.name` field are labels, not authentication.
+- HTTP uses one shared Bearer token. It does not identify individual callers. HTTP client labels are not forwarded upstream as verified identity. Unix-socket client labels can be forwarded only when `forward_client_identity` is enabled for that upstream. The current configuration enables it only for `session-hub`.
+- Per-caller tool authorization and per-ticket ownership are not implemented. Any client allowed to call the hub can use a ticket if it knows the ticket number. Do not expose the HTTP listener beyond loopback without adding a real multi-caller authorization model.
+- `start_once()` never clears `stopping`. Only `resume()` clears it. Start attempts for one upstream are serialized and carry a lifecycle generation. `stop()` or `resume()` during startup invalidates the old attempt and kills the process it started.
+- A late upstream error received around a timeout finishes the job as `error`. A late successful response finishes it as `done`. If no late response has arrived, the job remains `timeout_pending` and can be fetched later with `aio_task_result`.
+
 ## GUI
 
 ```sh

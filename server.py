@@ -33,6 +33,12 @@ import http_transport
 HOME = os.path.expanduser("~")
 BASE = os.path.dirname(os.path.abspath(__file__))
 VERSION = "0.1.0"
+# 2026-12-04 审查 A2：initialize 曾原样回显客户端上报的 protocolVersion——中枢实际只
+# 实现了到 2025-06-18 的 result._meta 语义，且不支持 roots/elicitation（listChanged=false）。
+# 客户端声称任意未来版本时中枢默认"全支持"，行为会漂。协商规则：白名单内 → 回该值；
+# 不在白名单（含空/非法类型）→ 回白名单最高版。刻意不返回 JSON-RPC error 拒连：
+# 本机多客户端共用一个中枢，拒断的代价大于回一个保守版本。
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 DEFAULT_CONFIG = os.path.join(BASE, "upstreams.json")
 DEFAULT_SOCK = os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock")
 FALLBACK_LOG_DIR = os.path.join(HOME, ".config/aisandbox/aio-mcp/logs")
@@ -376,14 +382,27 @@ class Job:
         self.cancellable = True
         self.cancelled = False
         self.event = threading.Event()
+        # 2026-12-04 审查 A3：记录下游 JSON-RPC 请求 id，供 notifications/cancelled
+        # 按 request id 反查仍在排队的 job（_upstream_call/_process_call 提交后写入）。
+        self.request_id = None
+        # 2026-12-04 审查 A1：入队瞬间的队列快照（Scheduler.submit 在 cv 持锁期间捕获）。
+        # 旧日志在 submit 返回后才读 len(waiting)/job.position/job.eta，而调度线程可能
+        # 已把 job 取走，落盘出 queue_len=0 却 position=1 的自相矛盾行。只改日志口径。
+        self.queue_len_at_submit = 1
+        self.position_at_submit = 1
+        self.eta_at_submit = 8.0
+        self.eta_p95_at_submit = 8.0
+        self.estimated_at_submit = True
         self.spec = None
         self.upstream = None
         self.pool = None
         self.group = None
         self.up_limit = 1
         self.tool_limit = 1
-        # 2026-12-04：真实调用方（initialize 的 clientInfo.name），转发给上游时透传。
+        # 调用方标签（initialize 的 clientInfo.name）。只有 client_verified=True
+        # 才允许作为可信身份透传：Unix socket 同 UID 连接为 True，HTTP 为 False。
         self.client_name = None
+        self.client_verified = False
         # 2026-12-04 交叉审查 R1：硬超时后任务转"挂起待取"而非直接判死；
         # 迟到结果由读线程暂存，aio_task_result 补取成功后回填 result/state。
         self.timed_out_rid = None
@@ -538,6 +557,22 @@ class ProcessPool:
         return vals[idx], False
 
 
+def tool_upstream_ready(owner, upstreams_by_name, process_pool):
+    """2026-12-04 审查 A5：admin/tools 展示用——把工具归属映射到所属池的就绪态。
+
+    tools_list 只在 not ready 时给 item 挂 _meta.upstream_ready（对外协议面，不能动），
+    管理面把它丢掉了，GUI 无法区分"工具存在但上游掉线"。抽成模块级纯函数便于单测：
+    native 恒就绪；process 看进程伪池；upstream 按名字查表；未知归属按就绪处理，
+    管理面缺数据不该把整页拖崩。
+    """
+    if owner == "native":
+        return True
+    if owner == "process":
+        return bool(getattr(process_pool, "ready", True))
+    u = upstreams_by_name.get(owner)
+    return bool(u.ready) if u is not None else True
+
+
 class Scheduler:
     """集中准入调度：全局、上游、工具三层计数同时满足才开跑。
 
@@ -590,6 +625,14 @@ class Scheduler:
             self.waiting.append(job)
             self.waiting.sort(key=lambda x: (x.priority, x.enqueued))
             self._recompute_locked()
+            # 2026-12-04 审查 A1：快照必须在同一次 cv 持锁期间取——_recompute_locked
+            # 刚重排过 position/eta，且调度线程此刻进不来；cv 释放后 job 可能已被取走，
+            # 事后再读 len(self.waiting) 会拿到 0。只动日志口径，不动调度顺序与并发判定。
+            job.queue_len_at_submit = sum(1 for x in self.waiting if x.pool is job.pool)
+            job.position_at_submit = job.position
+            job.eta_at_submit = job.eta
+            job.eta_p95_at_submit = job.eta_p95
+            job.estimated_at_submit = job.estimated
             self.cv.notify_all()
         job.notify_update()
         return job
@@ -700,6 +743,32 @@ class Scheduler:
             w.notify_update()
         return result
 
+    def cancel_by_request_id(self, rid):
+        # 2026-12-04 审查 A3：下游 notifications/cancelled 按 JSON-RPC request id 撤单。
+        # 只取消仍在排队的 job；running 的不动（上游已在执行，强杀会让上游连接脏），
+        # 返回 False。命中则复用 cancel(ticket) 的既有取消路径：waiting 摘除、
+        # group_owner 清理、event.set、cv 锁外通知排队者。成功返回被取消的 Job。
+        waiters = []
+        hit = None
+        with self.cv:
+            for j in list(self.waiting):
+                if j.request_id == rid and not j.cancelled:
+                    j.cancelled = True
+                    j.state = "cancelled"
+                    j.finished_at = time.time()
+                    self.waiting.remove(j)
+                    if j.group and self.group_owner.get(j.group) is j:
+                        self.group_owner.pop(j.group, None)
+                    self._recompute_locked()
+                    self.cv.notify_all()
+                    j.event.set()
+                    waiters = list(self.waiting)
+                    hit = j
+                    break
+        for w in waiters:
+            w.notify_update()
+        return hit if hit is not None else False
+
     def snapshot(self):
         with self.cv:
             return {
@@ -791,6 +860,12 @@ class Upstream:
         self.ever_ready = False
         self.stopping = False
         self.restarting = False
+        # 2026-12-04 N-2：start_once 串行执行；lifecycle_gen 在 stop/resume 时
+        # +1。启动中途发生停机或重新启用，旧尝试即使最后才返回也不得发布 ready，
+        # 必须杀掉自己刚拉起的进程，避免孤儿进程与双实例。
+        self.start_lock = threading.Lock()
+        self.life_lock = threading.RLock()
+        self.lifecycle_gen = 0
         # 2026-12-04 终审：重启代次。resume() 会作废在跑的重启循环，
         # 否则旧循环醒来会杀掉刚拉起的进程或并发拉起第二个子进程。
         self.restart_gen = 0
@@ -847,27 +922,45 @@ class Upstream:
         return env
 
     def start_once(self):
-        try:
-            # 注意：start_once() 不再自行清 stopping。停机状态只能由 resume()
-            # 复位；若在这里无条件清，stop() 刚置的 stopping=True 会被立刻抹掉，
-            # 上游在"已停机"状态下仍被 watchdog/retry 拉起，停机语义失效。
-            if self.remote_rpc is not None:
-                self.tools = self.remote_rpc.start()
-            else:
-                self._start_proc()
-            self.ready = True
-            self.ever_ready = True
-            if callable(self.on_ready):
-                self.on_ready()
-            raw = "" if self.name == self.raw_name else f" raw_name={self.raw_name}"
-            self.logger.log(f"upstream {self.name} ready tools={len(self.tools)} "
-                            f"exposed={len(self.routes)}{raw}")
-            return True
-        except Exception as e:
-            self.ready = False
-            self._kill_proc()
-            self.logger.log(f"upstream {self.name} start fail: {type(e).__name__}: {e}")
-            return False
+        # 同一上游的启动尝试必须串行。否则 resume 的新尝试可能与旧尝试并发
+        # Popen，后到的 _kill_proc 只杀 self.proc 指向的一个，另一个变孤儿。
+        with self.start_lock:
+            with self.life_lock:
+                if self.stopping:
+                    return False
+                gen = self.lifecycle_gen
+            try:
+                # stopping 只能由 resume() 清除；start_once() 永不自行复位。
+                if self.remote_rpc is not None:
+                    tools = self.remote_rpc.start()
+                else:
+                    tools = None
+                    self._start_proc()
+                with self.life_lock:
+                    current = self.lifecycle_gen == gen
+                    stopped = self.stopping
+                    if not current or stopped:
+                        self.ready = False
+                        self._kill_proc()
+                        self.logger.log(
+                            f"upstream {self.name} stale start discarded "
+                            f"gen={gen} current={self.lifecycle_gen} stopping={stopped}")
+                        return False
+                    if tools is not None:
+                        self.tools = tools
+                    self.ready = True
+                    self.ever_ready = True
+                if callable(self.on_ready):
+                    self.on_ready()
+                raw = "" if self.name == self.raw_name else f" raw_name={self.raw_name}"
+                self.logger.log(f"upstream {self.name} ready tools={len(self.tools)} "
+                                f"exposed={len(self.routes)}{raw}")
+                return True
+            except Exception as e:
+                self.ready = False
+                self._kill_proc()
+                self.logger.log(f"upstream {self.name} start fail: {type(e).__name__}: {e}")
+                return False
 
     def _start_proc(self):
         self._kill_proc()
@@ -1111,6 +1204,16 @@ class Upstream:
             if p is not None and p.poll() is not None:
                 self.ready = False
                 self.restart_async(f"watchdog rc={p.returncode}")
+                continue
+            # 2026-12-04 审查 A4：sse/streamable-http 上游没有子进程（proc 为 None），
+            # 旧 watchdog 对这类上游形同虚设——SSE 读流线程异常收尾后中枢仍报 ready，
+            # 每次调用都超时。现由 remote_rpc.is_alive() 复核，断流即转 not ready 并走
+            # 既有 restart_async 拉起。stdio 分支行为原样保留（上面的 continue）。
+            r = self.remote_rpc
+            if r is not None and self.ready and not r.is_alive():
+                err = getattr(r, "last_error", None) or "stream dead"
+                self.ready = False
+                self.restart_async(f"watchdog remote {err}")
 
     # ---------- 调度 ----------
     def quantile_for(self, native, q):
@@ -1124,7 +1227,8 @@ class Upstream:
         idx = min(len(vals) - 1, max(0, int(round(q * (len(vals) - 1)))))
         return vals[idx], False
 
-    def submit(self, exposed, native, params, notify, client_name=None):
+    def submit(self, exposed, native, params, notify, client_name=None,
+               client_verified=False):
         if not self.enabled:
             raise UpstreamDown(f"upstream {self.name} disabled")
         if not self.ready and not self.ever_ready:
@@ -1132,6 +1236,7 @@ class Upstream:
         tk = new_ticket()
         job = Job(tk, "upstream", exposed, native, params, notify)
         job.client_name = client_name
+        job.client_verified = bool(client_verified)
         job.mode = self.queue_mode
         job.priority = self.queue_priority
         job.upstream = self
@@ -1149,15 +1254,24 @@ class Upstream:
             raise
         if self.queue_mode == "off":
             job.cancellable = False
+            # 2026-12-04 审查 A1：direct 行本就不带队列字段（无竞态可修），
+            # 保持原样；off 模式同样要防"读实时值"复发，故如补字段只许用快照。
             self.logger.emit("queue_direct", upstream=self.name, tool=exposed,
                              native=native, ticket=tk, mode="off",
                              limits={"global": self.limits.global_max,
                                      "upstream": up_limit, "tool": tool_limit})
         else:
+            # 2026-12-04 审查 A1：改用 Scheduler.submit 持锁期间捕获的入队快照。
+            # 旧实现在 submit 返回后才读 len(self.waiting)/job.position/job.eta，
+            # cv 释放后调度线程可能已把 job 取走 → queue_len=0 但 position=1 的矛盾行。
+            # 调度顺序、并发判定、通知节流一律未动。
             self.logger.emit("queue_enqueue", upstream=self.name, tool=exposed,
-                             native=native, ticket=tk, mode=self.queue_mode, position=job.position,
-                             eta_sec=round(job.eta, 1), eta_p95_sec=round(job.eta_p95, 1),
-                             queue_len=len(self.waiting),
+                             native=native, ticket=tk, mode=self.queue_mode,
+                             position=job.position_at_submit,
+                             eta_sec=round(job.eta_at_submit, 1),
+                             eta_p95_sec=round(job.eta_p95_at_submit, 1),
+                             estimated=job.estimated_at_submit,
+                             queue_len=job.queue_len_at_submit,
                              limits={"global": self.limits.global_max,
                                      "upstream": up_limit, "tool": tool_limit})
         return job
@@ -1173,12 +1287,11 @@ class Upstream:
             if not self.ready:
                 raise UpstreamDown(f"upstream {self.name} restarting")
             call_params = {"name": job.native, "arguments": job.params}
-            if (self.forward_client_identity and job.client_name
-                    and job.client_name != "unknown"):
-                # 2026-12-04：把真实调用方身份透传给上游（仅对该上游显式开启时注入）。
-                # 2026-12-04 终审：身份未知时**不能**注入 "unknown"——那等于向上游
-                # 伪造一个调用方身份（HTTP 传输面没有握手态，client_name 恒为
-                # "unknown"）。身份不可信时不注入，让上游回落到自己的静态 env 身份。
+            if (self.forward_client_identity and job.client_verified
+                    and job.client_name and job.client_name != "unknown"):
+                # 只透传 Unix socket 同 UID 连接经 initialize 上报的标签。
+                # HTTP 共享 Bearer 下的 clientInfo 可任意自报，不注入、不伪造；
+                # 身份未知时同样不注入，让上游回落自身静态配置。
                 call_params["_meta"] = {"aio": {"client": job.client_name}}
             resp = self._rpc("tools/call", call_params,
                              timeout=self.timeout + self.timeout_margin)
@@ -1199,10 +1312,18 @@ class Upstream:
                     if self.late_gen.get(rid) in (None, self.proc_gen):
                         late = self.late_results.pop(rid, None)
                         self.late_gen.pop(rid, None)
-            if late is not None and "error" not in late:
-                # 迟到结果在收尾前已到：直接按成功收尾。
-                resp = late
-                err = None
+            if late is not None:
+                # 迟到响应在收尾前已到：result 按成功收尾，error 必须按失败收尾。
+                # 旧代码只接受无 error 的响应，导致明确的上游错误仍被挂成
+                # timeout_pending，后续补取虽能纠正，但状态行已误导调用方。
+                if "error" in late:
+                    err = (f"UpstreamError: "
+                           f"{json.dumps(late['error'], ensure_ascii=False)}")
+                    exc = None
+                else:
+                    resp = late
+                    err = None
+                    exc = None
             else:
                 job.timed_out_rid = rid
                 job.timed_out_upstream = self
@@ -1210,14 +1331,15 @@ class Upstream:
             self.durations[job.native].append(ran)
         job.result = resp
         job.error = err
-        if timed_out and err is not None:
+        if timed_out and err is not None and job.timed_out_rid is not None:
             job.state = "timeout_pending"
         else:
             job.state = "done" if err is None else "error"
         self.logger.emit("queue_done", upstream=self.name, tool=job.tool,
                          native=job.native, ticket=job.ticket,
                          status=("ok" if err is None else
-                                 ("timeout_pending" if timed_out else "error")),
+                                 ("timeout_pending"
+                                  if job.state == "timeout_pending" else "error")),
                          duration_ms=round(ran * 1000, 1),
                          queue_len=len(self.waiting),
                          **({"error_code": _classify_error(err),
@@ -1233,24 +1355,28 @@ class Upstream:
 
     def stop(self):
         # 2026-12-04：停机时必须同时清 ready；否则 kill switch 关闭后
-        # 仍被当作"已就绪"而跳过重启。
-        self.stopping = True
-        self.ready = False
+        # 仍被当作"已就绪"而跳过重启。lifecycle_gen 作废正在进行的启动尝试。
+        with self.life_lock:
+            self.stopping = True
+            self.ready = False
+            self.lifecycle_gen += 1
         if self.remote_rpc is not None:
             self.remote_rpc.stop()
         else:
             self._kill_proc()
 
     def resume(self):
-        """重新启用前的复位：清 stopping/ready，让 watchdog 与重试循环重新生效。"""
-        # 2026-12-04：stop() 置的 stopping 若不复位，_restart_loop 会直接空转，
-        # 上游重新启用后启动失败也不会重试。
+        """重新启用前的唯一复位口：清 stopping/ready，并作废旧启动与重试代次。"""
+        # start_once() 不清 stopping。只有 resume() 能解除停机，避免 stop 刚置位
+        # 就被并发的启动/重试抹掉。
         with self.restart_lock:
-            self.stopping = False
+            with self.life_lock:
+                self.stopping = False
+                self.ready = False
+                self.lifecycle_gen += 1
             self.restarting = False
             # 代次 +1：作废在跑的重启循环，避免它醒来后 _kill_proc() 掉刚拉起的进程。
             self.restart_gen += 1
-        self.ready = False
 
 
 class AioServer:
@@ -1867,7 +1993,10 @@ class AioServer:
         ctx = {"upstream": "native" if name in self.NATIVE_TOOLS else None,
                "kind": "native" if name in self.NATIVE_TOOLS else None,
                "native": name, "client_name": client_name,
-               "client_version": client_version}
+               "client_version": client_version,
+               # 2026-12-04 审查 Q2：由 _upstream_call / _process_call 回填，
+               # 供 log_call 写进 tool_call 行，作为排队事件的 join 键。
+               "ticket": None}
         done = {"logged": False}
 
         def alias_notice():
@@ -1941,6 +2070,11 @@ class AioServer:
             fields.update(summary)
             if result_ticket is not None:
                 fields["ticket"] = result_ticket
+            elif ctx.get("ticket") is not None:
+                # 2026-12-04 审查 Q2：终答（成功/失败）的响应体不带 ticket，
+                # 排队事件的 ticket 由 _upstream_call/_process_call 回填进 ctx；
+                # 两条来源任取其一写入，保证同一调用的所有行共享 join 键。
+                fields["ticket"] = ctx["ticket"]
             if err_code is not None:
                 fields["error_code"] = err_code
             if err:
@@ -2070,14 +2204,18 @@ class AioServer:
                            native=route.get("id") or name)
                 self._process_call(req, mid, name, route, args, notify, send_logged,
                                    client_name=client_name,
-                                   client_version=client_version)
+                                   client_version=client_version,
+                                   job_sink=ctx)
                 return
             if kind == "upstream":
                 up, native = route
                 ctx.update(upstream=up.name, kind="upstream", native=native)
                 self._upstream_call(req, mid, name, route, args, notify, send_logged,
                                     client_name=client_name,
-                                    client_version=client_version)
+                                    client_version=client_version,
+                                    client_verified=bool(
+                                        (conn_ctx or {}).get("peer_uid") is not None),
+                                    job_sink=ctx)
                 return
             self._error(send_logged, mid, f"未知工具：{name}",
                         code="UNKNOWN_TOOL", tool=name, upstream=owner_label,
@@ -2097,10 +2235,20 @@ class AioServer:
                         client_name=client_name, client_version=client_version)
 
     def _upstream_call(self, req, mid, name, route, args, notify, send,
-                       client_name=None, client_version=None):
+                       client_name=None, client_version=None,
+                       client_verified=False, job_sink=None):
         up, native = route
         try:
-            job = up.submit(name, native, args, notify, client_name=client_name)
+            job = up.submit(
+                name, native, args, notify, client_name=client_name,
+                client_verified=client_verified)
+            # 2026-12-04 审查 Q2：把 ticket 回填给 handle_call 的 ctx，让终答那条 tool_call
+            # 日志行也带上 ticket（响应体本身不带）。真实日志实测：24337 条 tool_call 有 0 条
+            # 带 ticket、全部带 call_id，而 call_id 是「每连接自增」会跨连接重号，ticket 又会随
+            # 进程重启复用，两者单独都不足以当 join 键。补上 ticket 后 GUI 才能按同一调用合并
+            # 成一行。只加日志字段，不改调度、不改响应内容。
+            if job_sink is not None:
+                job_sink["ticket"] = job.ticket
         except MutexBusy as e:
             self.logger.emit("call_reject", upstream=up.name, tool=name,
                              ticket=e.owner.ticket, reason="mutex_busy",
@@ -2128,6 +2276,10 @@ class AioServer:
                         client_name=client_name, client_version=client_version)
             return
         wait = up.queue_timeout
+        # 2026-12-04 审查 A3：绑定下游 JSON-RPC 请求 id，notifications/cancelled
+        # 据此反查仍在排队的 job。放在 submit 成功之后——MutexBusy/UpstreamDown
+        # 抛错时 job 未入队，无单可撤。
+        job.request_id = mid
         if job.event.wait(wait):
             if job.cancelled:
                 self._error(send, mid, f"{name} 已取消（ticket={job.ticket}）",
@@ -2258,8 +2410,12 @@ class AioServer:
         })
 
     def _process_call(self, req, mid, name, spec, args, notify, send,
-                      client_name=None, client_version=None):
+                      client_name=None, client_version=None, job_sink=None):
         tk = new_ticket()
+        # 2026-12-04 审查 Q2：同 _upstream_call——ticket 生成即回填 ctx，
+        # 使 process_wait / process_done / 终答 tool_call 三类行共享同一 join 键。
+        if job_sink is not None:
+            job_sink["ticket"] = tk
         job = Job(tk, "process", name, spec.get("id") or name, args, notify)
         job.spec = spec
         job.pool = self.process_pool
@@ -2292,6 +2448,9 @@ class AioServer:
                         suggestion="等待占用方结束，或先查 aio_task_status 后重试。",
                         client_name=client_name, client_version=client_version)
             return
+        # 2026-12-04 审查 A3：同 _upstream_call——submit 成功后绑定下游请求 id，
+        # notifications/cancelled 才能按 requestId 撤掉还在排队的 process 任务。
+        job.request_id = mid
         ev = job.event.wait(self.wait_limit)
         self.logger.emit("process_wait", tool=name, original=job.native, ticket=tk,
                          finished=bool(ev), state=job.state,
@@ -2569,14 +2728,33 @@ class AioServer:
                 conn_ctx["client_name"] = str(info.get("name") or "").strip() or "unknown"
                 conn_ctx["client_version"] = str(info.get("version") or "")
             pv = params.get("protocolVersion")
-            if not isinstance(pv, str) or not pv:
-                pv = "2024-11-05"
+            # 2026-12-04 审查 A2：不再无脑回显——见 SUPPORTED_PROTOCOL_VERSIONS 注释。
+            # 用 max() 取兜底版而非下标，元组顺序调整不影响语义。
+            if pv not in SUPPORTED_PROTOCOL_VERSIONS:
+                pv = max(SUPPORTED_PROTOCOL_VERSIONS)
             emit({"jsonrpc": "2.0", "id": mid, "result": {
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "aio-mcp-server", "version": VERSION},
             }})
-        elif method in ("notifications/initialized", "notifications/cancelled"):
+        elif method == "notifications/initialized":
+            return
+        elif method == "notifications/cancelled":
+            # 2026-12-04 审查 A3：下游→中枢方向的取消此前与 initialized 混在一支被静默
+            # 丢弃，排队中的 job 照跑、照占并发。协议语义：按 requestId 撤掉尚未开跑的
+            # 请求。running 的不动——上游已在执行，强杀会让上游连接脏，只回收排队位。
+            if not isinstance(params, dict):
+                return
+            rid = params.get("requestId")
+            # 协议里 requestId 是 str/int；bool 是 int 子类，显式排除；非法类型一律忽略。
+            if isinstance(rid, bool) or not isinstance(rid, (str, int)):
+                return
+            reason = params.get("reason")
+            job = self.scheduler.cancel_by_request_id(rid)
+            if job is not False:
+                self.logger.log(f"cancel downstream rid={rid} ticket={job.ticket} "
+                                f"tool={job.tool} upstream={job.pool.name} "
+                                f"reason={reason or '-'}")
             return
         elif method == "ping":
             emit({"jsonrpc": "2.0", "id": mid, "result": {}})
@@ -2596,7 +2774,7 @@ class AioServer:
             if method not in ("admin/status", "admin/tools"):
                 self.logger.log(f"admin {method}")
             try:
-                result = self._admin(method, params)
+                result = self._admin(method, params, conn_ctx)
                 emit({"jsonrpc": "2.0", "id": mid, "result": result})
             except Exception as e:
                 emit({"jsonrpc": "2.0", "id": mid,
@@ -2607,14 +2785,14 @@ class AioServer:
                   "error": {"code": -32601,
                             "message": f"unsupported {method}"}})
 
-    def dispatch_sync(self, req, on_notification=None):
+    def dispatch_sync(self, req, on_notification=None, conn_ctx=None):
         """HTTP 传输用：只等与请求 id 匹配的终答；进度通知交给调用方实时下发。"""
         if not isinstance(req, dict):
             return {"jsonrpc": "2.0", "id": None,
                     "error": {"code": -32600, "message": "invalid request"}}
         mid = req.get("id")
         if "id" not in req:
-            self.process_message(req, lambda obj: None)
+            self.process_message(req, lambda obj: None, conn_ctx)
             return None
         out = queue.Queue(maxsize=1)
         done = threading.Event()
@@ -2636,7 +2814,7 @@ class AioServer:
                         self.logger.log(f"notification send failed: "
                                         f"{type(e).__name__}: {e}")
 
-        self.process_message(req, send)
+        self.process_message(req, send, conn_ctx)
         try:
             return out.get(timeout=self.wait_limit + 10)
         except queue.Empty:
@@ -2851,7 +3029,23 @@ class AioServer:
                 "clamped": configured > up_limit if configured > 0 else False,
                 "measured_p95_ms": p95_ms, "basis": spec.get("basis") or ""}
 
-    def _set_tool_limit(self, params):
+    @staticmethod
+    def _admin_actor(conn_ctx):
+        """审计主体只取传输层已认证事实，不取 params.actor 或 clientInfo。
+
+        Unix socket 在 accept 时由内核 getpeereid 得到 UID；HTTP Bearer 只证明
+        持有共享令牌，不证明具体操作者，故统一记为 token。客户端自报名称仅作
+        展示标签，不能伪造审计主体。
+        """
+        ctx = conn_ctx or {}
+        uid = ctx.get("peer_uid")
+        if isinstance(uid, int) and not isinstance(uid, bool):
+            return f"uid:{uid}"
+        if ctx.get("transport") == "http":
+            return "bearer-token"
+        return "local-unknown"
+
+    def _set_tool_limit(self, params, actor=None):
         raw = params.get("tool") or params.get("name")
         name, _ = self.resolve_tool_alias(str(raw or ""))
         owner = self.tool_owner(name)
@@ -2867,7 +3061,7 @@ class AioServer:
         old, up_limit = info["configured"], info["upstream_limit"]
         effective = up_limit if requested == 0 else min(requested, up_limit)
         clamped = requested > up_limit
-        actor = str(params.get("actor") or "admin")
+        actor = actor or AioServer._admin_actor(None)
         tools = self.cfg.setdefault("limits", {}).setdefault("tools", {})
         entry = tools.get(name) or {}
         if not isinstance(entry, dict):
@@ -2893,7 +3087,8 @@ class AioServer:
         return out
 
     # ---------- GUI 管理接口 ----------
-    def _admin(self, method, params):
+    def _admin(self, method, params, conn_ctx=None):
+        actor = AioServer._admin_actor(conn_ctx)
         if method == "admin/status":
             ups = []
             for u in self.upstreams:
@@ -2931,6 +3126,9 @@ class AioServer:
         if method == "admin/tools":
             groups = {}
             seen = set()
+            # 2026-12-04 审查 A5：管理面补 owner 与上游就绪标记（只增字段不改语义），
+            # GUI 据此区分"工具存在但上游掉线"。IDE 可见性过滤仍在 tools_list 原逻辑。
+            ups_by_name = {u.name: u for u in self.upstreams}
             # 管理面始终返回全部工具（含已关闭项），IDE 的 tools/list 仍按开关过滤。
             candidates = [(t["name"], t.get("description", ""))
                           for t in self.tools_list(ignore_switches=True)]
@@ -2956,6 +3154,9 @@ class AioServer:
                     "enabled": name not in self.disabled_tools,
                     "effective_limit": limit_info["effective"],
                     "configured_limit": limit_info["configured"],
+                    "owner": owner,
+                    "upstream_ready": tool_upstream_ready(
+                        owner, ups_by_name, self.process_pool),
                 })
             return {"groups": groups, "disabled": sorted(self.disabled_tools)}
         if method == "admin/set_queue":
@@ -3087,7 +3288,7 @@ class AioServer:
         if method == "admin/tool_limit":
             return self._tool_limit_info(params.get("tool") or params.get("name"))
         if method == "admin/set_tool_limit":
-            return self._set_tool_limit(params)
+            return self._set_tool_limit(params, actor=actor)
         if method == "admin/client_stats":
             return self._client_stats(
                 params.get("client") or params.get("client_name"),
@@ -3105,7 +3306,7 @@ class AioServer:
             old = p.get("consecutive_failure_threshold", 3)
             p["consecutive_failure_threshold"] = thr
             self.save_config()
-            self.logger.log(f"admin set_error_policy actor={params.get('actor') or 'admin'} "
+            self.logger.log(f"admin set_error_policy actor={actor} "
                             f"old={old} new={thr}")
             return {"consecutive_failure_threshold": thr,
                     "old": old, "message": f"阈值已从 {old} 改为 {thr}"}
@@ -3152,7 +3353,7 @@ class AioServer:
                 ks_cfg.pop("snapshot", None)
             self.auth_intent.clear()
             self.save_config()
-            self.logger.log(f"admin kill_switch actor={params.get('actor') or 'admin'} "
+            self.logger.log(f"admin kill_switch actor={actor} "
                             f"old={old} new={target}")
             return {"enabled": self.kill_switch, "scope": "upstreams",
                     "enabled_upstreams": sum(1 for u in self.upstreams if u.enabled),
@@ -3285,7 +3486,8 @@ class AioServer:
             return
         f = conn.makefile("rw", buffering=1, encoding="utf-8")
         send_lock = threading.Lock()
-        conn_ctx = {"client_name": "unknown", "client_version": ""}
+        conn_ctx = {"client_name": "unknown", "client_version": "",
+                    "peer_uid": peer_uid, "transport": "unix"}
 
         def send(obj):
             data = json.dumps(obj, ensure_ascii=False) + "\n"
