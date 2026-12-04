@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """回归：授权后重载上游 + usable 基于真实调用结果（状态不撒谎）。"""
 import sys
+import threading
+import types
 import unittest
 from pathlib import Path
 
@@ -24,7 +26,9 @@ class _Up:
         self.resume_calls = 0
         self.start_calls = 0
         self.stopped = 0
+        self.retry_calls = 0
         self.start_ok = True
+        self.queue_timeout = 1
 
     def resume(self):
         self.resume_calls += 1
@@ -35,6 +39,9 @@ class _Up:
 
     def stop(self):
         self.stopped += 1
+
+    def retry_async(self):
+        self.retry_calls += 1
 
 
 class _Log:
@@ -92,13 +99,52 @@ class AuthTruthTest(unittest.TestCase):
         up = _Up()
         up.enabled = False
         hub = _Hub(up)
-        requested = srv.AioServer._finish_oauth_reload(hub, "github")
-        self.assertFalse(requested)
+        result = srv.AioServer._finish_oauth_reload(hub, "github")
+        self.assertFalse(result["enable_requested"])
+        self.assertTrue(result["ok"])
         self.assertFalse(up.enabled)
         self.assertNotIn("enabled", up.spec)
         self.assertEqual(up.resume_calls, 0)
         self.assertEqual(up.start_calls, 0)
         self.assertEqual(hub.saved, 0)
+
+    def test_is_error_bad_credentials_marks_oauth_failure(self):
+        up = _Up()
+        job = types.SimpleNamespace(
+            error=None, result={"result": {"isError": True, "content": [
+                {"type": "text", "text": "GET /user: 401 Bad credentials"}]}},
+            cancelled=False, request_id=1, event=threading.Event(),
+            state="done", ticket=1)
+        job.event.set()
+        up.submit = lambda *a, **k: job
+
+        class _CallHub(_Hub):
+            def __init__(self):
+                super().__init__(up)
+                self.errors = []
+
+            def _error(self, send, mid, message, **fields):
+                self.errors.append(fields)
+
+            def _note_confirmed_auth_failure(self, upstream, error):
+                return srv.AioServer._note_confirmed_auth_failure(self, upstream, error)
+
+        hub = _CallHub()
+        srv.AioServer._upstream_call(
+            hub, {"jsonrpc": "2.0", "id": 1}, 1, "github_get_me", (up, "get_me"),
+            {}, False, lambda *_: None)
+        self.assertIn("github", hub.auth_failures)
+        self.assertEqual(hub.errors[0]["code"], "AUTH_INVALID")
+        self.assertFalse(hub.errors[0]["retryable"])
+
+    def test_reload_failure_keeps_evidence_and_schedules_retry(self):
+        up = _Up()
+        up.start_ok = False
+        hub = _Hub(up)
+        result = srv.AioServer._finish_oauth_reload(hub, "github")
+        self.assertFalse(result["ok"])
+        self.assertEqual(up.retry_calls, 1)
+        self.assertIn("github", hub.auth_failures)
 
     def test_enable_after_auth_reloads_upstream(self):
         # 授权回调后必须重启用上游（resume + start_once），让 stdio 进程重建 env 取新 token。

@@ -164,11 +164,14 @@ def _is_confirmed_auth_failure(text):
     """
     low = str(text or "").lower()
     patterns = (
-        r"\b401\b", r"\bunauthorized\b", r"authentication (?:failed|invalid|required)",
-        r"\bauth (?:failed|invalid|required)\b", r"invalid[_ -]?(?:access[_ -]?)?token",
-        r"token (?:is )?(?:expired|invalid|revoked)", r"invalid[_ -]?refresh[_ -]?token",
-        r"invalid[_ -]?api[_ -]?key", r"incorrect api key", r"bad credentials",
-        r"authentication_error",
+        r"\b401\b", r"\bunauthorized\b", r"\bbad credentials\b",
+        r"authentication (?:failed|invalid|required)",
+        r"\bauth (?:failed|invalid|required)\b",
+        r"invalid[_ -](?:access|refresh|oauth|bearer)[_ -]?token\b",
+        r"invalid_token(?![_a-z])", r"token[_ -](?:expired|revoked)(?![_a-z])",
+        r"token (?:is |has been |was )?(?:expired|invalid|revoked)\b",
+        r"invalid[_ -]?api[_ -]?key\b", r"incorrect api key",
+        r"authentication_error", r"invalid_grant\b",
     )
     return any(re.search(pattern, low) for pattern in patterns)
 
@@ -2331,8 +2334,7 @@ class AioServer:
                 })
                 return
             elif job.error:
-                low = str(job.error).lower()
-                is_auth = any(k in low for k in ("auth", "unauthorized", "401", "token"))
+                is_auth = _is_confirmed_auth_failure(job.error)
                 self._note_confirmed_auth_failure(up, job.error)
                 self._error(send, mid, f"{name} 执行失败：{job.error}",
                             code="AUTH_INVALID" if is_auth else "UPSTREAM_ERROR",
@@ -2356,13 +2358,17 @@ class AioServer:
                 inner = resp.get("result") if isinstance(resp.get("result"), dict) else resp
                 if inner.get("isError"):
                     text = _result_text(inner)
+                    is_auth = _is_confirmed_auth_failure(text)
+                    self._note_confirmed_auth_failure(up, text)
                     self._error(send, mid, text,
-                                code="UPSTREAM_ERROR", tool=name, upstream=up.name,
+                                code="AUTH_INVALID" if is_auth else "UPSTREAM_ERROR",
+                                tool=name, upstream=up.name,
                                 raw=text,
                                 cause={"type": "UpstreamError",
                                        "detail": text[:500]},
-                                retryable=True,
-                                suggestion="查看日志该行上游返回原文；修正参数或稍后重试。",
+                                retryable=not is_auth,
+                                suggestion=("重新完成该上游鉴权后重试。" if is_auth else
+                                            "查看日志该行上游返回原文；修正参数或稍后重试。"),
                                 client_name=client_name,
                                 client_version=client_version)
                     return
@@ -2921,19 +2927,31 @@ class AioServer:
     def _finish_oauth_reload(self, provider):
         """OAuth 完成后按授权意图决定是否启用，并重建已运行进程的环境。
 
-        返回 True 表示本次是“启用流程”发起的授权；单纯重新授权返回 False，
-        且不得改变用户原来的 enabled 选择。
+        返回 dict：enable_requested 区分是否为启用流程，ok 表示目标进程是否
+        已就绪。单纯重新授权不得改变用户原来的 enabled 选择；启动失败要保留
+        错误证据并安排重试，不能清掉失败后误报“新令牌已加载”。
         """
         if provider in self.auth_intent:
-            self._enable_after_auth(provider)
-            return True
+            ok = self._enable_after_auth(provider)
+            if not ok:
+                up = next((u for u in self.upstreams if u.raw_name == provider), None)
+                if up is not None:
+                    up.retry_async()
+            return {"enable_requested": True, "ok": ok}
         up = next((u for u in self.upstreams if u.raw_name == provider), None)
         if up is not None and up.enabled:
             # start_once() 内部会先杀旧进程，再用最新钥匙串重建 env。
             up.resume()
-            up.start_once()
+            ok = up.start_once()
+            if ok:
+                self.auth_failures.pop(provider, None)
+            else:
+                self.auth_failures[provider] = {
+                    "reason": "授权后上游重载失败，正在自动重试", "at": time.time()}
+                up.retry_async()
+            return {"enable_requested": False, "ok": ok}
         self.auth_failures.pop(provider, None)
-        return False
+        return {"enable_requested": False, "ok": True}
 
     def _error_policy(self):
         p = self.cfg.get("error_policy") or {}
@@ -3503,10 +3521,13 @@ class AioServer:
                     # 重新授权必须保留用户原来的 enabled 选择。两种情况都要重载
                     # 已运行进程：start_once() → _start_proc() 会先杀旧进程，
                     # 再以最新钥匙串重建 env。
-                    enable_requested = hub._finish_oauth_reload(provider)
-                    msg = ("授权成功，开关已自动打开，可以关闭此页面。"
-                           if enable_requested else
-                           "授权成功，新令牌已加载，可以关闭此页面。")
+                    reload_result = hub._finish_oauth_reload(provider)
+                    if not reload_result["ok"]:
+                        msg = "授权成功，但上游重载失败，已安排自动重试；请稍后查看状态。"
+                    elif reload_result["enable_requested"]:
+                        msg = "授权成功，开关已自动打开，可以关闭此页面。"
+                    else:
+                        msg = "授权成功，新令牌已加载，可以关闭此页面。"
                 except Exception as e:
                     hub.auth_intent.pop(provider, None)
                     hub.auth_failures[provider] = {
