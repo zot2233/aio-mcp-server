@@ -10,6 +10,7 @@ upstream only. They never touch the production socket or service.
 import json
 import os
 import pathlib
+import queue
 import select
 import subprocess
 import sys
@@ -282,6 +283,59 @@ class WireTest(unittest.TestCase):
         Upstream._cancel_rpc(up, 42, "timeout")
         self.assertEqual(sent[0]["method"], "notifications/cancelled")
         self.assertEqual(sent[0]["params"], {"requestId": 42, "reason": "timeout"})
+
+
+class ConcurrencyRegressionTest(unittest.TestCase):
+    def test_rpc_response_arriving_at_timeout_is_not_lost(self):
+        from unittest import mock
+        import server
+
+        class FakeProc:
+            def poll(self):
+                return None
+
+        late_msg = {"jsonrpc": "2.0", "id": 101, "result": {"ok": True}}
+
+        class RaceQueue:
+            def get(self, timeout=None):
+                raise queue.Empty
+
+            def get_nowait(self):
+                return late_msg
+
+        up = object.__new__(server.Upstream)
+        up.remote_rpc = None
+        up.timeout = 0.01
+        up.next_id = 100
+        up.rpc_lock = threading.RLock()
+        up.resp_lock = threading.Lock()
+        up.responses = {}
+        up.late_results = {}
+        up.late_gen = {}
+        up.proc = FakeProc()
+        up._write = lambda obj: None
+
+        with mock.patch.object(server.queue, "Queue", return_value=RaceQueue()):
+            msg = up._rpc("initialize", {})
+        self.assertEqual(msg, late_msg)
+
+    def test_shim_failure_only_clears_old_connection_pending(self):
+        import shim
+
+        bridge = object.__new__(shim.Bridge)
+        bridge.lock = threading.RLock()
+        old_sock, new_sock = object(), object()
+        bridge.pending = {1: old_sock, 2: new_sock}
+        bridge.stdout_lock = threading.Lock()
+        written = []
+        bridge.write_stdout = lambda data: written.append(json.loads(data))
+
+        bridge.fail_pending("server connection closed", old_sock)
+
+        self.assertEqual(bridge.pending, {2: new_sock})
+        self.assertEqual(len(written), 1)
+        self.assertEqual(written[0]["id"], 1)
+        self.assertEqual(written[0]["error"]["code"], -32000)
 
 
 if __name__ == "__main__":

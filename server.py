@@ -995,16 +995,24 @@ class Upstream:
         except queue.Empty:
             with self.resp_lock:
                 self.responses.pop(rid, None)
-            # 2026-12-04 交叉审查 R1：异常带上 rid，execute 超时分支据此
-            # 补取迟到结果；进程可能只是慢，不能据此判死。
-            e = UpstreamTimeout(f"{method} timeout after {timeout}s")
-            e.rid = rid
-            # tools/call 超时后仍保留进程与迟到结果，供 aio_task_result 补取；
-            # 此时发 cancelled 会让上游中止任务，与“超时待取”语义冲突。
-            # initialize/tools-list 等请求没有补取通道，按 MCP 标准发取消通知。
-            if method != "tools/call":
-                self._cancel_rpc(rid, "timeout")
-            raise e
+                # 超时与读线程投递可能同时发生：q.get 已超时，但响应在
+                # pop 前刚放进 q。必须在同一把锁内再取一次；否则读线程
+                # 看到 responses 已删便不会写 late_results，这条响应会永久丢失。
+                try:
+                    msg = q.get_nowait()
+                except queue.Empty:
+                    msg = None
+            if msg is None:
+                # 2026-12-04 交叉审查 R1：异常带上 rid，execute 超时分支据此
+                # 补取迟到结果；进程可能只是慢，不能据此判死。
+                e = UpstreamTimeout(f"{method} timeout after {timeout}s")
+                e.rid = rid
+                # tools/call 超时后仍保留进程与迟到结果，供 aio_task_result 补取；
+                # 此时发 cancelled 会让上游中止任务，与“超时待取”语义冲突。
+                # initialize/tools-list 等请求没有补取通道，按 MCP 标准发取消通知。
+                if method != "tools/call":
+                    self._cancel_rpc(rid, "timeout")
+                raise e
         except Exception:
             with self.resp_lock:
                 self.responses.pop(rid, None)

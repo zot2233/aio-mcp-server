@@ -41,26 +41,34 @@ class Bridge:
         self.lock = threading.RLock()
         self.generation = 0
         self.stop = False
-        # 2026-12-04 交叉审查 R6：在途请求表（id → True）。send_line 登记、
-        # read_loop 收到终答注销；断连时给残留 id 补发错误信封。
+        # 2026-12-04 交叉审查 R6：在途请求表（id → 发送时的 socket）。
+        # 按连接隔离：旧连接断连只能清理旧请求，不能误杀重连后的新请求。
         self.pending = {}
+        # 错误信封与正常响应可能来自不同线程，stdout 必须串行写。
+        self.stdout_lock = threading.Lock()
         self.connect(15)
         self.reader = threading.Thread(target=self.read_loop, daemon=True)
         self.reader.start()
 
-    def fail_pending(self, reason):
-        """断连时给在途请求回错误信封；只发一次，发完即清。"""
+    def write_stdout(self, data):
+        with self.stdout_lock:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+
+    def fail_pending(self, reason, sock, exclude=None):
+        """只给指定连接上的在途请求回错误信封；不触碰新连接的请求。"""
         with self.lock:
-            ids = list(self.pending)
-            self.pending.clear()
+            ids = [rid for rid, conn in self.pending.items()
+                   if conn is sock and rid != exclude]
+            for rid in ids:
+                self.pending.pop(rid, None)
         for rid in ids:
             try:
                 err = {"jsonrpc": "2.0", "id": rid,
                        "error": {"code": -32000,
                                  "message": f"connection lost: {reason}"}}
-                sys.stdout.buffer.write(
+                self.write_stdout(
                     (json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
-                sys.stdout.buffer.flush()
             except Exception:
                 return
 
@@ -113,22 +121,25 @@ class Bridge:
         except Exception:
             pass
         with self.lock:
+            s = None
             for _ in range(2):
                 if self.sock is None:
                     if not self.connect(10):
                         break
                 s = self.sock
                 try:
-                    s.sendall(line)
                     if rid is not None:
-                        self.pending[rid] = True
+                        # 必须在 sendall 前登记：极快响应可能让读线程先收到。
+                        self.pending[rid] = s
+                    s.sendall(line)
                     return True
                 except OSError:
+                    if rid is not None and self.pending.get(rid) is s:
+                        self.pending.pop(rid, None)
                     self.close(s)
-        # 发送失败：在途请求（含本条）立即回错误信封，不让客户端干等超时。
-        if rid is not None:
-            self.pending[rid] = True
-        self.fail_pending("send failed")
+        # 发送失败：只给本次连接上的残留请求回错误信封，不影响其他连接。
+        if s is not None:
+            self.fail_pending("send failed", s)
         return False
 
     def read_loop(self):
@@ -154,8 +165,8 @@ class Bridge:
                 # 若期间已重连，close(expected) 返回 False，绝不动新连接。
                 if self.close(s):
                     buf = b""
-                    # 2026-12-04 交叉审查 R6：断连即给在途请求补发错误信封。
-                    self.fail_pending("server connection closed")
+                    # 2026-12-04 交叉审查 R6：只清理这条旧连接的在途请求。
+                    self.fail_pending("server connection closed", s)
                 time.sleep(0.3)
                 continue
             buf += data
@@ -168,12 +179,14 @@ class Bridge:
                     if isinstance(obj, dict) and "id" in obj and (
                             "result" in obj or "error" in obj):
                         with self.lock:
-                            self.pending.pop(obj["id"], None)
+                            # 同一 id 可能在新连接上重试；旧连接的迟到响应
+                            # 不得注销新连接的在途请求。
+                            if self.pending.get(obj["id"]) is s:
+                                self.pending.pop(obj["id"], None)
                 except Exception:
                     pass
                 try:
-                    sys.stdout.buffer.write(line + b"\n")
-                    sys.stdout.buffer.flush()
+                    self.write_stdout(line + b"\n")
                 except Exception:
                     return
 
