@@ -68,6 +68,7 @@
 | `aio.detail.<name>.tool.<tool>.name` | `AXStaticText` | 工具原始名 |
 | `aio.detail.<name>.tool.<tool>.limit` | `AXButton` | `并发 <值>` |
 | `aio.detail.<name>.tool.<tool>.limit.option.<n>` | `AXButton` | 继承/并发值 + 选中态 |
+| `aio.detail.<name>.tool.<tool>.description` | `AXButton` | 完整描述；value = 已展开/已收起 |
 | `aio.detail.<name>.tool.<tool>.toggle` | `AXCheckBox/AXToggle` | `启用 <工具名>` |
 | `aio.detail.<name>.tool.<tool>.upstream_off` | `AXStaticText` | `上游未就绪`（仅掉线时出现） |
 

@@ -24,6 +24,7 @@ for ide in kimi qoder trae workbuddy; do
 done
 swiftc -sdk "$SDK" -target arm64-apple-macos27.0 -O -disable-sandbox \
     gui/AIOMCPManagerApp.swift gui/AIOMCPManager.swift gui/L10n.swift \
+    gui/ClientCatalog.swift gui/WindowLayout.swift \
     -o "$OUT/Contents/MacOS/AIOMCPManager"
 codesign --force --deep --sign - "$OUT" >/dev/null 2>&1 || true
 echo "built $OUT"

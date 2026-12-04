@@ -608,13 +608,8 @@ enum UpstreamState {
 // 2026-12-04 审查 P3-10：原 `ideSymbol(_:)`（自报身份 → SF Symbol 名）已全仓零引用——
 // 下游图标统一走 IDEIcon 的真实 PNG + `ideIconSymbol(_:)` 回退，删除该死函数。
 
-/// 已知 IDE 清单（灵动岛图标墙 + 下游列表）：显示名 + 用于 ideKey 匹配的关键字。
-/// qodercn 必须排在 qoder 前语义匹配（ideKey 内特判），国际版与 CN 用各自真实 App 图标。
-/// KimiCU 是自动化工具而非 IDE，明确排除，不收进下游 IDE 列表/灵动岛。
-let knownIDEs: [(label: String, key: String)] = [
-    ("Qoder CN", "qodercn"), ("Qoder", "qoder"), ("Trae", "trae"),
-    ("WorkBuddy", "workbuddy"),
-]
+// 下游客户端目录、显示名与自动化身份过滤统一在 `ClientCatalog.swift`。
+// 它是纯 Foundation 逻辑，可由 Swift 测试直接执行，不依赖 SwiftUI。
 
 /// IDE 图标库：有本机真实 logo PNG 用 PNG；其余用官方 SF Symbol 语义图标。
 func ideIconSymbol(_ key: String) -> String {
@@ -668,68 +663,25 @@ func ideTint(_ key: String) -> Color {
 
 /// 显示名统一去掉「Manager」后缀，保证侧栏/标题足够短（AIO MCP Manager → AIO MCP）。
 func shortAppName(_ s: String) -> String {
-    let trimmed = s.trimmingCharacters(in: .whitespaces)
-    let suffix = " manager"
-    guard trimmed.lowercased().hasSuffix(suffix) else { return trimmed }
-    let short = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
-    return short.isEmpty ? trimmed : short
+    ClientCatalog.shortAppName(s)
 }
 
 /// 应用自身显示名（侧栏标题 / 窗口标题同源）。
 let appDisplayName = shortAppName("AIO MCP Manager")
 
-/// 按客户端自报名匹配已知 IDE key。
-/// Qoder 系特判：名字含 cn（qoderclicn / qoder-cn 等）归 CN，其余归国际版。
-/// Trae 与 Trae CN 是同一 IDE，统一归 trae；WorkBuddy 覆盖 codebuddy 别名。
-/// 未收录的真实客户端返回稳定 key（x- 前缀），保证任何在用 IDE 都能显示名称与图标。
+/// 按客户端自报名匹配显示目录；未收录的真实客户端返回稳定的 x- key。
 func ideKey(_ clientName: String) -> String? {
-    let n = clientName.lowercased()
-    if n.contains("kimi") { return "kimi" }
-    if n.contains("qoder") { return n.contains("cn") ? "qodercn" : "qoder" }
-    if n.contains("trae") { return "trae" }
-    if n == "unknown" { return "unknown" }
-    if n.contains("workbuddy") || n.contains("work buddy") || n.contains("work-buddy")
-        || n.contains("codebuddy") || n.contains("code buddy") { return "workbuddy" }
-    if let hit = knownIDEs.first(where: { n.contains($0.key) }) { return hit.key }
-    let trimmed = clientName.trimmingCharacters(in: .whitespaces)
-    guard trimmed.count >= 2 else { return nil }
-    return "x-" + n.replacingOccurrences(of: " ", with: "-")
+    ClientCatalog.key(for: clientName)
 }
 
-/// 是否算真实下游客户端：排除未声明身份、自动化工具、本应用自身与测试脚本。
+/// 是否展示为下游客户端。品牌本身不是测试或自动化证据，不能按 Kimi/MiniMax 等名称误杀。
 func isDownstreamClient(_ client: String) -> Bool {
-    let c = client.trimmingCharacters(in: .whitespaces)
-    guard !c.isEmpty, c != "?" else { return false }
-    let low = c.lowercased()
-    if low == "unknown" { return true }
-    if isOwnClientName(c) { return false }
-    // 不再按 IDE/自动化品牌排除：MiniMax（mavis/local-runtime）、Kimi 等真实 MCP
-    // 客户端都应出现在「下游客户端」。只排除本应用、测试探针和压测脚本。
-    if low.contains("test") || low.contains("probe")
-        || low.contains("script") || low.contains("smoke")
-        || low.contains("verify") || low.contains("recheck")
-        || low.hasPrefix("qa") || low.contains("qa-")
-        || low.contains("snap") || low.contains("shot")
-        || low.hasPrefix("b2-") || low.contains("benchmark")
-        || low.contains("stress") || low == "cap" || low == "raise" { return false }
-    return true
+    ClientCatalog.isVisibleDownstream(client)
 }
 
-/// 下游显示名统一用 App 名，不用内部自报标识（qoderclicn → Qoder CN 等）。
+/// 下游显示名：常见 AI 编程客户端用产品名，其余保留调用方自报名称。
 func ideDisplayName(_ client: String) -> String {
-    let n = client.lowercased()
-    if n.contains("qoder") { return n.contains("cn") ? "Qoder CN" : "Qoder" }
-    if n.contains("trae") { return "Trae" }
-    if n == "unknown" { return T("client.unknown") }
-    if n.contains("workbuddy") || n.contains("work buddy") || n.contains("work-buddy")
-        || n.contains("codebuddy") || n.contains("code buddy") { return "WorkBuddy" }
-    if n.contains("kimi") { return "Kimi" }
-    if n.contains("mavis") || n.contains("minimax") { return "MiniMax" }
-    if n.contains("claude") { return "Claude Code" }
-    if n.contains("cursor") { return "Cursor" }
-    if n.contains("windsurf") { return "Windsurf" }
-    if n.contains("vscode") || n.contains("vs code") { return "VS Code" }
-    return shortAppName(client)
+    ClientCatalog.displayName(for: client, unknownLabel: T("client.unknown"))
 }
 
 func normUpstream(_ s: String) -> String {
@@ -1181,14 +1133,22 @@ struct ContentView: View {
     private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
             get: { columnVisibility },
-            set: { newValue in
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    columnVisibility = newValue
-                }
-            }
+            set: { setSidebarVisibility($0) }
         )
+    }
+
+    /// 系统按钮与自绘 AppKit 按钮共用唯一更新入口，避免一条路径禁用动画、
+    /// 另一条路径又走默认动画。
+    private func setSidebarVisibility(_ value: NavigationSplitViewVisibility) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            columnVisibility = value
+        }
+    }
+
+    private func toggleSidebar() {
+        setSidebarVisibility(columnVisibility == .detailOnly ? .all : .detailOnly)
     }
 
     /// 本机设备图标：优先 system_profiler 的 machine_name（新 Mac 标识符不含 MacBook 字样，
@@ -1283,7 +1243,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             ups[key, default: []].insert(up)
         }
         if names[key] == nil {
-            names[key] = knownIDEs.first { $0.key == key }?.label ?? ideDisplayName(e.client)
+            names[key] = ideDisplayName(e.client)
         }
         last[key] = max(last[key] ?? 0, e.epoch)
     }
@@ -1334,7 +1294,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         .onDisappear { stopTimers() }
         .onReceive(NotificationCenter.default.publisher(for: .aioToggleSidebar)) { _ in
-            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+            toggleSidebar()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             ideNow = Date()
@@ -1935,33 +1895,92 @@ private final class WindowBindingProxy: NSView {
     }
 }
 
-/// 退出全屏/分屏后把窗口回落到最小尺寸；启动时不强制改用户已保存的尺寸。
+/// 退出全屏，或从半屏/平铺被拖回普通窗口后，回落到最小内容尺寸。
+/// 启动、普通移动和普通手动缩放不重置。
 private struct WindowSizeNormalizer: NSViewRepresentable {
     final class Coordinator: NSObject {
         weak var window: NSWindow?
         weak var proxy: WindowBindingProxy?
         private var observing: NSWindow?
+        private var wasTiled = false
+        private var pendingReset = false
+        private var resetRequiresUntiled = true
 
-        /// 绑定到具体窗口（幂等）：注册退出全屏观察者，并在贴满屏幕时回落。
+        /// 绑定到具体窗口（幂等）。
         func bind(_ window: NSWindow) {
             guard observing !== window else { return }
-            if let observing {
-                NotificationCenter.default.removeObserver(
-                    self, name: NSWindow.didExitFullScreenNotification, object: observing)
+            let center = NotificationCenter.default
+            if let old = observing {
+                for name in [NSWindow.didExitFullScreenNotification,
+                             NSWindow.didMoveNotification,
+                             NSWindow.didEndLiveResizeNotification] {
+                    center.removeObserver(self, name: name, object: old)
+                }
             }
             self.window = window
             observing = window
-            // 不在启动时按“高度接近屏幕”重置窗口。大屏上用户手动拉高的普通窗口
-            // 也会满足这个条件；只有真正收到 didExitFullScreen 才回落到最小尺寸。
-            NotificationCenter.default.addObserver(
-                self,
-                selector: #selector(Coordinator.exitFullScreen(_:)),
-                name: NSWindow.didExitFullScreenNotification,
-                object: window)
+            wasTiled = isTiled(window)
+            center.addObserver(self, selector: #selector(windowDidMove(_:)),
+                               name: NSWindow.didMoveNotification, object: window)
+            center.addObserver(self, selector: #selector(windowDidEndLiveResize(_:)),
+                               name: NSWindow.didEndLiveResizeNotification, object: window)
+            center.addObserver(self, selector: #selector(windowDidExitFullScreen(_:)),
+                               name: NSWindow.didExitFullScreenNotification, object: window)
         }
 
-        @objc func exitFullScreen(_ note: Notification) {
-            window?.setContentSize(NSSize(width: 1100, height: 760))
+        private func isTiled(_ window: NSWindow) -> Bool {
+            guard let screen = window.screen ?? NSScreen.main else { return false }
+            return WindowLayout.isTiled(frame: window.frame, visibleFrame: screen.visibleFrame)
+        }
+
+        @objc private func windowDidExitFullScreen(_ note: Notification) {
+            scheduleReset(requireUntiled: false)
+        }
+
+        @objc private func windowDidMove(_ note: Notification) {
+            guard let window else { return }
+            if window.styleMask.contains(.fullScreen) { return }
+            let tiledNow = isTiled(window)
+            if wasTiled && !tiledNow {
+                scheduleReset(requireUntiled: true)
+            }
+            wasTiled = tiledNow
+        }
+
+        @objc private func windowDidEndLiveResize(_ note: Notification) {
+            guard let window else { return }
+            let tiledNow = isTiled(window)
+            if wasTiled && !tiledNow { scheduleReset(requireUntiled: true) }
+            wasTiled = tiledNow
+        }
+
+        private func scheduleReset(requireUntiled: Bool) {
+            pendingReset = true
+            resetRequiresUntiled = requireUntiled
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.runPendingReset()
+            }
+        }
+
+        private func runPendingReset() {
+            guard let window, pendingReset else { return }
+            // 用户仍拖着窗口时等鼠标释放，避免拖动途中突然改尺寸。
+            if NSEvent.pressedMouseButtons & 1 != 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    self?.runPendingReset()
+                }
+                return
+            }
+            guard !window.styleMask.contains(.fullScreen) else {
+                pendingReset = false
+                return
+            }
+            if resetRequiresUntiled && isTiled(window) {
+                pendingReset = false
+                return
+            }
+            pendingReset = false
+            window.setContentSize(WindowLayout.minimumContentSize)
         }
     }
 
@@ -2021,15 +2040,17 @@ private struct SystemSidebarToggleStyler: NSViewRepresentable {
             btn.wantsLayer = true
             btn.layer?.cornerRadius = 14
             btn.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
-            btn.frame = NSRect(x: 0, y: 0, width: 28, height: 28)
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                btn.widthAnchor.constraint(equalToConstant: 28),
+                btn.heightAnchor.constraint(equalToConstant: 28),
+            ])
             btn.target = self
             btn.action = #selector(toggleSidebarAction)
             btn.setAccessibilityIdentifier("aio.toolbar.sidebar")
             btn.setAccessibilityLabel(T("sidebar.toggle"))
             btn.toolTip = T("sidebar.toggle")
             item.view = btn
-            item.minSize = NSSize(width: 28, height: 28)
-            item.maxSize = NSSize(width: 28, height: 28)
             installed = true
         }
         @objc func toggleSidebarAction() {
@@ -2057,10 +2078,9 @@ enum HomeKey {
     static let id = "__home__"
 }
 
-/// 本应用自身的 MCP 客户端标识：不写进下游 IDE 列表，也不参与下游统计。
+/// 本应用自身的 MCP 客户端标识：不写进下游列表，也不参与下游统计。
 func isOwnClientName(_ name: String) -> Bool {
-    let n = name.lowercased()
-    return n.contains("aio-mcp") || n.contains("aiomcp") || n.contains("aio mcp")
+    ClientCatalog.isOwnClient(name)
 }
 
 // MARK: - Home dashboard
@@ -2135,7 +2155,7 @@ struct HomeDashboard: View {
         let base = clientLabel(call.clientName)
         guard let v = call.clientVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
               !v.isEmpty else { return base }
-        return "\(base) \(v)"
+        return "\(base) · \(v)"
     }
 
     private var selectedClientLabel: String {
@@ -2758,6 +2778,7 @@ struct HomeDashboard: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.middle)
                 .frame(width: columns.client, alignment: .leading)
+                .accessibilityLabel(Text(clientLabel(c)))
             if callState(c) == .timeout, let ticket = c.ticket {
                 Button { fetchTaskResult(ticket) } label: {
                     Text(T("call.fetch_result"))
@@ -2884,9 +2905,10 @@ struct UpstreamDetail: View {
     @State private var pageIdentity = PageIdentity()
     @State private var limitNote: [String: String] = [:]
     @State private var toolNote: [String: String] = [:]
-    // 工具行点击只选中；描述固定显示原文前两行。
+    // 工具行选中与描述展开分开记录：点行只选中，点描述/箭头才展开全文。
     @State private var pickerTool: String?
     @State private var selectedToolName: String?
+    @State private var expandedToolDescriptions: Set<String> = []
     // 窗口是否在前台：失焦时选中行不留蓝底。
     @State private var windowActive = NSApplication.shared.isActive
     // 标题改名：draftName 为编辑缓冲，显示统一走 displayName；up.name 始终只用于路由。
@@ -2986,6 +3008,7 @@ struct UpstreamDetail: View {
             toolNote.removeAll()
             pickerTool = nil
             selectedToolName = nil
+            expandedToolDescriptions.removeAll()
         }
         .onChange(of: up.displayLabel) { _, new in
             if new == displayNameOverride { displayNameOverride = nil }
@@ -3564,19 +3587,41 @@ struct UpstreamDetail: View {
                 .padding(.trailing, 8)
                 .help(T("tools.switch_help"))
             }
-            // 第二行只显示工具原始描述，不提供重复展开页。
-            HStack(alignment: .top, spacing: 8) {
-                if !t.flatDescription.isEmpty {
-                    Text(t.flatDescription)
-                        .font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                } else {
-                    Spacer(minLength: 0)
+            // 描述固定在第二行；箭头放在描述行右侧，点描述或箭头直接展开/收起全文。
+            if !t.flatDescription.isEmpty {
+                Button {
+                    if expandedToolDescriptions.contains(t.name) {
+                        expandedToolDescriptions.remove(t.name)
+                    } else {
+                        expandedToolDescriptions.insert(t.name)
+                    }
+                } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(t.flatDescription)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(expandedToolDescriptions.contains(t.name) ? nil : 2)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: expandedToolDescriptions.contains(t.name)
+                              ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16, height: 16)
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .padding(.leading, 12)
+                .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name).description")
+                .accessibilityLabel(Text(t.flatDescription))
+                .accessibilityValue(Text(expandedToolDescriptions.contains(t.name)
+                                         ? T("tools.description_expanded")
+                                         : T("tools.description_collapsed")))
+                .accessibilityHint(Text(expandedToolDescriptions.contains(t.name)
+                                        ? T("tools.description_collapse_help")
+                                        : T("tools.description_expand_help")))
             }
-            .padding(.leading, 12)
             if let note = limitNote[t.name] {
                 Text(note)
                     .font(.caption2)
