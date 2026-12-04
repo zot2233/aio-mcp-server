@@ -999,6 +999,11 @@ class Upstream:
             # 补取迟到结果；进程可能只是慢，不能据此判死。
             e = UpstreamTimeout(f"{method} timeout after {timeout}s")
             e.rid = rid
+            # tools/call 超时后仍保留进程与迟到结果，供 aio_task_result 补取；
+            # 此时发 cancelled 会让上游中止任务，与“超时待取”语义冲突。
+            # initialize/tools-list 等请求没有补取通道，按 MCP 标准发取消通知。
+            if method != "tools/call":
+                self._cancel_rpc(rid, "timeout")
             raise e
         except Exception:
             with self.resp_lock:
@@ -1009,6 +1014,18 @@ class Upstream:
         if "error" in msg:
             raise UpstreamError(f"{method} error: {json.dumps(msg['error'], ensure_ascii=False)}")
         return msg
+
+    def _cancel_rpc(self, rid, reason):
+        """向 stdio 上游发送 MCP 取消通知；进程已退出时静默跳过。"""
+        p = self.proc
+        if not p or p.poll() is not None:
+            return
+        try:
+            with self.rpc_lock:
+                self._write({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                             "params": {"requestId": rid, "reason": reason}})
+        except Exception:
+            pass
 
     def _kill_proc(self):
         p = self.proc
@@ -2194,6 +2211,12 @@ class AioServer:
                         merged.setdefault(key, value)
                     result["_meta"] = merged
             # 本次调用元信息由 send_logged 统一写入 result._meta.aio。
+            # JSON-RPC 响应信封只允许 jsonrpc/id/result/error。Qoder 等客户端
+            # 使用严格 schema，顶层 `_meta` 会被判为 unrecognized key 并丢弃整条响应，
+            # 调用方随后等到客户端 idle timeout（实测 1,800,000ms）。
+            resp["jsonrpc"] = "2.0"
+            resp = {k: resp[k] for k in ("jsonrpc", "id", "result", "error")
+                    if k in resp}
             send(resp)
             return
         if job.state == "running":
