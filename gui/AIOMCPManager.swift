@@ -2023,6 +2023,9 @@ private struct SystemSidebarToggleStyler: NSViewRepresentable {
             timer = t
             installIfNeeded()
         }
+        deinit {
+            timer?.invalidate()
+        }
         func installIfNeeded() {
             guard !installed, let tb = window?.toolbar,
                   let item = tb.items.first(where: {
@@ -2052,6 +2055,8 @@ private struct SystemSidebarToggleStyler: NSViewRepresentable {
             btn.toolTip = T("sidebar.toggle")
             item.view = btn
             installed = true
+            timer?.invalidate()
+            timer = nil
         }
         @objc func toggleSidebarAction() {
             NotificationCenter.default.post(name: .aioToggleSidebar, object: nil)

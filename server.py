@@ -156,6 +156,23 @@ def _result_text(result):
     return "\n".join(parts)
 
 
+def _is_confirmed_auth_failure(text):
+    """只有明确的鉴权失效才用于改变 OAuth usable 状态。
+
+    旧的宽泛子串分类仍可用于错误码文案，但不能把 author、max_tokens 等普通
+    参数错误提升为“OAuth 失效”，否则会阻止后续调用并形成状态自锁。
+    """
+    low = str(text or "").lower()
+    patterns = (
+        r"\b401\b", r"\bunauthorized\b", r"authentication (?:failed|invalid|required)",
+        r"\bauth (?:failed|invalid|required)\b", r"invalid[_ -]?(?:access[_ -]?)?token",
+        r"token (?:is )?(?:expired|invalid|revoked)", r"invalid[_ -]?refresh[_ -]?token",
+        r"invalid[_ -]?api[_ -]?key", r"incorrect api key", r"bad credentials",
+        r"authentication_error",
+    )
+    return any(re.search(pattern, low) for pattern in patterns)
+
+
 def _classify_error(text):
     raw = str(text or "")
     low = raw.lower()
@@ -2316,12 +2333,7 @@ class AioServer:
             elif job.error:
                 low = str(job.error).lower()
                 is_auth = any(k in low for k in ("auth", "unauthorized", "401", "token"))
-                if is_auth:
-                    # 2026-12-05：真实调用返回鉴权失败 → 记真实探测失败，
-                    # 令 admin/status 的 usable 立刻转 false，状态不再只信记录。
-                    self.auth_failures[up.raw_name] = {
-                        "reason": f"真实调用鉴权失败：{str(job.error)[:200]}",
-                        "at": time.time()}
+                self._note_confirmed_auth_failure(up, job.error)
                 self._error(send, mid, f"{name} 执行失败：{job.error}",
                             code="AUTH_INVALID" if is_auth else "UPSTREAM_ERROR",
                             tool=name, upstream=up.name, raw=str(job.error),
@@ -2833,6 +2845,15 @@ class AioServer:
     # ---------- 鉴权与工具上限 ----------
     AUTH_INTENT_TIMEOUT = 600
 
+    def _note_confirmed_auth_failure(self, up, error):
+        """记录可阻断 OAuth 调用的强证据；普通工具/参数错误不改变授权状态。"""
+        if not up.spec.get("oauth") or not _is_confirmed_auth_failure(error):
+            return False
+        self.auth_failures[up.raw_name] = {
+            "reason": f"真实调用鉴权失败：{str(error)[:200]}",
+            "at": time.time()}
+        return True
+
     def _auth_snapshot(self, up):
         cfg = up.spec.get("oauth") or {}
         snap = {"required": bool(cfg), "state": "not_required", "usable": True,
@@ -2896,6 +2917,23 @@ class AioServer:
             self.logger.log(f"auth enable up={up.name} ok=False")
         self.save_config()
         return ok
+
+    def _finish_oauth_reload(self, provider):
+        """OAuth 完成后按授权意图决定是否启用，并重建已运行进程的环境。
+
+        返回 True 表示本次是“启用流程”发起的授权；单纯重新授权返回 False，
+        且不得改变用户原来的 enabled 选择。
+        """
+        if provider in self.auth_intent:
+            self._enable_after_auth(provider)
+            return True
+        up = next((u for u in self.upstreams if u.raw_name == provider), None)
+        if up is not None and up.enabled:
+            # start_once() 内部会先杀旧进程，再用最新钥匙串重建 env。
+            up.resume()
+            up.start_once()
+        self.auth_failures.pop(provider, None)
+        return False
 
     def _error_policy(self):
         p = self.cfg.get("error_policy") or {}
@@ -3461,15 +3499,14 @@ class AioServer:
                     if _up.urlsplit(self.path).path != path:
                         raise ValueError("bad path")
                     hub.oauth.finish(provider, code, state)
-                    # 2026-12-05：授权成功后必须让上游重新加载新 token。
-                    # stdio 上游（如 github）的 token 仅在进程启动时经 env(token_env)
-                    # 注入；旧进程会一直拿着旧 token → 真实调用一直 401。
-                    # 此前只有当 provider 在 auth_intent（首次启用触发的授权）时才重启用，
-                    # 对"已启用、运行中上游重新授权"不生效。现无条件重启用：
-                    # _enable_after_auth → resume()+start_once() → _start_proc()
-                    # 会先 _kill_proc() 再以最新钥匙串重建 env，旧进程随之被替换。
-                    hub._enable_after_auth(provider)
-                    msg = "授权成功，开关已自动打开，可以关闭此页面。"
+                    # 只有“启用流程发起的授权”才自动打开上游；单独更新令牌的
+                    # 重新授权必须保留用户原来的 enabled 选择。两种情况都要重载
+                    # 已运行进程：start_once() → _start_proc() 会先杀旧进程，
+                    # 再以最新钥匙串重建 env。
+                    enable_requested = hub._finish_oauth_reload(provider)
+                    msg = ("授权成功，开关已自动打开，可以关闭此页面。"
+                           if enable_requested else
+                           "授权成功，新令牌已加载，可以关闭此页面。")
                 except Exception as e:
                     hub.auth_intent.pop(provider, None)
                     hub.auth_failures[provider] = {

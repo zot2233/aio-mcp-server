@@ -70,6 +70,36 @@ class AuthTruthTest(unittest.TestCase):
         self.assertFalse(snap["usable"])
         self.assertTrue(snap["last_error"])
 
+    def test_plain_author_or_token_parameter_error_does_not_poison_auth_state(self):
+        hub = _Hub()
+        up = _Up()
+        for error in ("UpstreamError: invalid author filter",
+                      "UpstreamError: max_tokens must be positive"):
+            self.assertFalse(srv.AioServer._note_confirmed_auth_failure(hub, up, error))
+        self.assertEqual(hub.auth_failures, {})
+        snap = srv.AioServer._auth_snapshot(hub, up)
+        self.assertTrue(snap["usable"])
+
+    def test_explicit_401_still_records_auth_failure(self):
+        hub = _Hub()
+        up = _Up()
+        self.assertTrue(srv.AioServer._note_confirmed_auth_failure(
+            hub, up, "UpstreamError: HTTP 401 Unauthorized"))
+        self.assertIn("github", hub.auth_failures)
+        self.assertFalse(srv.AioServer._auth_snapshot(hub, up)["usable"])
+
+    def test_reauth_without_enable_intent_keeps_upstream_disabled(self):
+        up = _Up()
+        up.enabled = False
+        hub = _Hub(up)
+        requested = srv.AioServer._finish_oauth_reload(hub, "github")
+        self.assertFalse(requested)
+        self.assertFalse(up.enabled)
+        self.assertNotIn("enabled", up.spec)
+        self.assertEqual(up.resume_calls, 0)
+        self.assertEqual(up.start_calls, 0)
+        self.assertEqual(hub.saved, 0)
+
     def test_enable_after_auth_reloads_upstream(self):
         # 授权回调后必须重启用上游（resume + start_once），让 stdio 进程重建 env 取新 token。
         up = _Up()

@@ -24,6 +24,8 @@ enum ClientCatalogTestMain {
             ("mavis-local-runtime", "minimax"),
             ("zcode", "zcode"),
             ("qoderclicn", "qodercn"),
+            ("qoder_cn", "qodercn"),
+            ("qodercli-cn", "qodercn"),
             ("qoder", "qoder"),
             ("DeepSeek Harness", "deepseek"),
             ("Harness AI", "harness"),

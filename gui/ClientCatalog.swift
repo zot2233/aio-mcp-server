@@ -12,9 +12,8 @@ struct ClientCatalogEntry {
 }
 
 enum ClientCatalog {
-    /// qodercn 必须先于 qoder；codebuddy 与 workbuddy 是不同产品，保留独立显示名。
+    /// Qoder CN 在 match 中优先判定；codebuddy 与 workbuddy 保留独立显示名。
     static let entries: [ClientCatalogEntry] = [
-        .init(key: "qodercn", label: "Qoder CN", needles: ["qodercn", "qoderclicn", "qoder-cn", "qoder cn", "qoder_cli_cn"]),
         .init(key: "qoder", label: "Qoder", needles: ["qoder"]),
         .init(key: "trae", label: "Trae", needles: ["trae"]),
         .init(key: "workbuddy", label: "WorkBuddy", needles: ["workbuddy", "work buddy", "work-buddy"]),
@@ -43,6 +42,10 @@ enum ClientCatalog {
 
     static func match(_ clientName: String) -> ClientCatalogEntry? {
         let n = clientName.lowercased()
+        // 旧口径“qoder + cn”覆盖所有分隔符和 CLI 组合，避免穷举名称变体漏判。
+        if n.contains("qoder"), n.contains("cn") {
+            return ClientCatalogEntry(key: "qodercn", label: "Qoder CN", needles: [])
+        }
         return entries.first { entry in
             entry.needles.contains { n.contains($0) }
         }
