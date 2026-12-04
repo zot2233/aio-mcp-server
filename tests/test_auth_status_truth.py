@@ -63,6 +63,9 @@ class _Hub:
     def save_config(self):
         self.saved += 1
 
+    def _enable_after_auth(self, provider):
+        return srv.AioServer._enable_after_auth(self, provider)
+
 
 class AuthTruthTest(unittest.TestCase):
     def test_usable_true_when_authorized_no_failure(self):
@@ -81,7 +84,8 @@ class AuthTruthTest(unittest.TestCase):
         hub = _Hub()
         up = _Up()
         for error in ("UpstreamError: invalid author filter",
-                      "UpstreamError: max_tokens must be positive"):
+                      "UpstreamError: max_tokens must be positive",
+                      "UpstreamError: invalid token count: max_tokens=401"):
             self.assertFalse(srv.AioServer._note_confirmed_auth_failure(hub, up, error))
         self.assertEqual(hub.auth_failures, {})
         snap = srv.AioServer._auth_snapshot(hub, up)
@@ -137,14 +141,28 @@ class AuthTruthTest(unittest.TestCase):
         self.assertEqual(hub.errors[0]["code"], "AUTH_INVALID")
         self.assertFalse(hub.errors[0]["retryable"])
 
-    def test_reload_failure_keeps_evidence_and_schedules_retry(self):
+    def test_reload_failure_schedules_retry_without_oauth_failure(self):
         up = _Up()
         up.start_ok = False
         hub = _Hub(up)
         result = srv.AioServer._finish_oauth_reload(hub, "github")
         self.assertFalse(result["ok"])
+        self.assertTrue(result["retry_scheduled"])
         self.assertEqual(up.retry_calls, 1)
-        self.assertIn("github", hub.auth_failures)
+        self.assertNotIn("github", hub.auth_failures)
+
+    def test_enable_intent_start_failure_does_not_claim_retry(self):
+        up = _Up()
+        up.start_ok = False
+        hub = _Hub(up)
+        hub.auth_intent["github"] = {"since": 0}
+        result = srv.AioServer._finish_oauth_reload(hub, "github")
+        self.assertTrue(result["enable_requested"])
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["retry_scheduled"])
+        self.assertEqual(up.retry_calls, 0)
+        self.assertFalse(up.enabled)
+        self.assertNotIn("github", hub.auth_failures)
 
     def test_enable_after_auth_reloads_upstream(self):
         # 授权回调后必须重启用上游（resume + start_once），让 stdio 进程重建 env 取新 token。

@@ -164,7 +164,9 @@ def _is_confirmed_auth_failure(text):
     """
     low = str(text or "").lower()
     patterns = (
-        r"\b401\b", r"\bunauthorized\b", r"\bbad credentials\b",
+        r"\bunauthorized\b", r"\bbad credentials\b",
+        r"\b(?:http(?: status)?|status(?: code)?|response code)\s*[:=]?\s*401\b",
+        r"\b401\s+(?:unauthorized|bad credentials)\b",
         r"authentication (?:failed|invalid|required)",
         r"\bauth (?:failed|invalid|required)\b",
         r"invalid[_ -](?:access|refresh|oauth|bearer)[_ -]?token\b",
@@ -2918,8 +2920,8 @@ class AioServer:
             up.enabled = False
             up.spec["enabled"] = False
             up.stop()
-            self.auth_failures[provider] = {
-                "reason": "授权后上游启动失败", "at": time.time()}
+            # OAuth 已完成；启动失败属于进程/配置问题，不写成令牌失效。
+            self.auth_failures.pop(provider, None)
             self.logger.log(f"auth enable up={up.name} ok=False")
         self.save_config()
         return ok
@@ -2928,30 +2930,32 @@ class AioServer:
         """OAuth 完成后按授权意图决定是否启用，并重建已运行进程的环境。
 
         返回 dict：enable_requested 区分是否为启用流程，ok 表示目标进程是否
-        已就绪。单纯重新授权不得改变用户原来的 enabled 选择；启动失败要保留
-        错误证据并安排重试，不能清掉失败后误报“新令牌已加载”。
+        已就绪，retry_scheduled 表示是否确有后台重试。单纯重新授权不改变
+        enabled；进程启动失败不写成 OAuth 失效，避免恢复后仍被鉴权门锁住。
         """
         if provider in self.auth_intent:
+            # 新令牌已经由 oauth.finish 保存；先清除旧的鉴权失败证据。
+            self.auth_failures.pop(provider, None)
             ok = self._enable_after_auth(provider)
-            if not ok:
-                up = next((u for u in self.upstreams if u.raw_name == provider), None)
-                if up is not None:
-                    up.retry_async()
-            return {"enable_requested": True, "ok": ok}
+            # 启动失败时 _enable_after_auth 已按既有语义回滚为停用并 stop，
+            # 不能再调用会被 stopping 拒绝的 retry_async，也不能假称会自动重试。
+            return {"enable_requested": True, "ok": ok, "retry_scheduled": False}
         up = next((u for u in self.upstreams if u.raw_name == provider), None)
         if up is not None and up.enabled:
+            self.auth_failures.pop(provider, None)
             # start_once() 内部会先杀旧进程，再用最新钥匙串重建 env。
             up.resume()
             ok = up.start_once()
-            if ok:
-                self.auth_failures.pop(provider, None)
-            else:
-                self.auth_failures[provider] = {
-                    "reason": "授权后上游重载失败，正在自动重试", "at": time.time()}
+            retry_scheduled = False
+            if not ok:
+                # 进程启动失败不是 OAuth 失效；ready=false 已独立反映不可用。
+                # retry_async 与 resume 后的 stopping=false 状态相容。
                 up.retry_async()
-            return {"enable_requested": False, "ok": ok}
+                retry_scheduled = True
+            return {"enable_requested": False, "ok": ok,
+                    "retry_scheduled": retry_scheduled}
         self.auth_failures.pop(provider, None)
-        return {"enable_requested": False, "ok": True}
+        return {"enable_requested": False, "ok": True, "retry_scheduled": False}
 
     def _error_policy(self):
         p = self.cfg.get("error_policy") or {}
@@ -3307,12 +3311,12 @@ class AioServer:
                     up.enabled = False
                     up.spec["enabled"] = False
                     up.stop()
-                    self.auth_failures[up.raw_name] = {
-                        "reason": "鉴权失败或上游启动失败", "at": time.time()}
+                    # 能走到这里说明 OAuth 状态可用；启动失败不能伪造为鉴权失效。
+                    self.auth_failures.pop(up.raw_name, None)
                     self.save_config()
                     return {"upstream": up.name, "enabled": False, "ready": False,
-                            "auth_required": True, "auth": self._auth_snapshot(up),
-                            "message": "鉴权失败或上游启动失败，开关已回到关闭。"}
+                            "auth_required": False, "auth": self._auth_snapshot(up),
+                            "message": "上游启动失败，开关已回到关闭；请查看运行日志。"}
                 if not ok:
                     up.retry_async()
                 self.logger.log(f"admin enable up={up.name} ok={ok}")
@@ -3523,9 +3527,14 @@ class AioServer:
                     # 再以最新钥匙串重建 env。
                     reload_result = hub._finish_oauth_reload(provider)
                     if not reload_result["ok"]:
-                        msg = "授权成功，但上游重载失败，已安排自动重试；请稍后查看状态。"
+                        msg = ("授权成功，但上游重载失败，已安排自动重试；请稍后查看状态。"
+                               if reload_result["retry_scheduled"] else
+                               "授权成功，但上游启动失败，开关已回落到关闭；请查看状态后重新启用。")
                     elif reload_result["enable_requested"]:
                         msg = "授权成功，开关已自动打开，可以关闭此页面。"
+                    elif not next((u for u in hub.upstreams
+                                   if u.raw_name == provider and u.enabled), None):
+                        msg = "授权已更新，上游保持停用，可以关闭此页面。"
                     else:
                         msg = "授权成功，新令牌已加载，可以关闭此页面。"
                 except Exception as e:
