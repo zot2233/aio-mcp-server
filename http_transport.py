@@ -57,7 +57,13 @@ class _Handler(BaseHTTPRequestHandler):
         return self.server.hub
 
     def _read_json(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        # 2026-12-04 交叉审查 R2：int() 原在 try 外，畸形 Content-Length
+        # （如 "abc"）抛未捕获 ValueError 断掉该连接。现纳入容错，
+        # 非法一律按解析失败回 -32700，连接保持可用。
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            return None
         if n <= 0:
             return None
         try:
@@ -99,6 +105,34 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        resp = None
+        use_sse = False
+        if isinstance(req, dict):
+            p = req.get("params")
+            meta = p.get("_meta") if isinstance(p, dict) else None
+            accept = self.headers.get("Accept", "")
+            use_sse = (isinstance(meta, dict) and "progressToken" in meta
+                       and "text/event-stream" in accept)
+        if use_sse:
+            # 进度通知先于结果产生；用 close-delimited SSE 流把通知和终答都送出。
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            write_lock = threading.Lock()
+
+            def write_event(obj):
+                data = json.dumps(obj, ensure_ascii=False)
+                with write_lock:
+                    self.wfile.write(f"event: message\ndata: {data}\n\n".encode())
+                    self.wfile.flush()
+
+            resp = self.hub.dispatch_sync(req, on_notification=write_event)
+            if resp is not None:
+                write_event(resp)
+            self.close_connection = True
+            return
         resp = self.hub.dispatch_sync(req)
         if resp is None:
             self.send_response(202)
@@ -124,24 +158,36 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
+        # 2026-12-04：SSE 流的写必须串行化。
+        # 进度通知由调度线程回调（Job.notify_update → on_notification），与本 SSE 线程
+        # 并发写同一个 wfile；不加锁会交错出坏帧（data 被截断/粘包）。
+        # 新版 close-delimited SSE 分支已有 write_lock，旧 SSE 分支此前漏了。
+        sse_lock = threading.Lock()
+
+        def write_raw(chunk):
+            with sse_lock:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+
+        def write_message(obj):
+            data = json.dumps(obj, ensure_ascii=False)
+            write_raw(f"event: message\ndata: {data}\n\n".encode())
+
         try:
-            self.wfile.write(
+            write_raw(
                 f"event: endpoint\ndata: /messages?sessionId={sid}\n\n".encode())
-            self.wfile.flush()
             while not self.hub.http_stopping:
                 try:
                     req = q.get(timeout=15)
                 except queue.Empty:
-                    self.wfile.write(b": ping\n\n")
-                    self.wfile.flush()
+                    write_raw(b": ping\n\n")
                     continue
                 if req is None:
                     break
-                resp = self.hub.dispatch_sync(req)
+
+                resp = self.hub.dispatch_sync(req, on_notification=write_message)
                 if resp is not None:
-                    data = json.dumps(resp, ensure_ascii=False)
-                    self.wfile.write(f"event: message\ndata: {data}\n\n".encode())
-                    self.wfile.flush()
+                    write_message(resp)
         except Exception:
             pass
         finally:

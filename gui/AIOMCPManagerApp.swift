@@ -22,23 +22,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            if NSApp.windows.isEmpty {
-                let win = NSWindow(
-                    contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
-                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                    backing: .buffered, defer: false)
-                win.title = "AIO MCP Manager"
-                win.contentView = NSHostingView(rootView: ContentView())
-                win.center()
-                self.configureWindow(win)
-                win.makeKeyAndOrderFront(nil)
-            }
+            if NSApp.windows.isEmpty { self.createFallbackWindow() }
             for w in NSApp.windows {
                 self.configureWindow(w)
                 w.makeKeyAndOrderFront(nil)
             }
             NSApp.activate(ignoringOtherApps: true)
         }
+    }
+
+    /// 关闭最后一个窗口后，点击 Dock 或再次打开应用应恢复主窗口。
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag && sender.windows.isEmpty { createFallbackWindow() }
+        return true
+    }
+
+    private func createFallbackWindow() {
+        // 正常 SwiftUI WindowGroup 已建窗时不重复创建；关窗后每次重开都可再建。
+        guard NSApp.windows.isEmpty else { return }
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false)
+        win.title = appDisplayName
+        win.contentView = NSHostingView(rootView: ContentView())
+        win.center()
+        configureWindow(win)
+        win.makeKeyAndOrderFront(nil)
     }
 }
 
@@ -47,7 +57,7 @@ struct AIOMCPManagerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup("AIO MCP Manager") {
+        WindowGroup(appDisplayName) {
             ContentView()
         }
         .windowStyle(.hiddenTitleBar)

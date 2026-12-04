@@ -18,7 +18,6 @@ struct UpstreamInfo: Identifiable, Decodable {
     let priority: Int
     let qlen: Int
     let active: Int
-    let transport: String
     var id: String { name }
     /// 仅用于界面展示；路由、选中、日志匹配、admin 调用一律使用 name。
     var displayLabel: String { display_name ?? name }
@@ -32,22 +31,37 @@ struct OAuthState: Decodable {
     let has_refresh_token: Bool
 }
 
+struct ServerHealthReason: Decodable {
+    let code: String?
+    let count: Int?
+}
+
+struct ServerHealthSnapshot: Decodable {
+    let status: String?
+    let reasons: [ServerHealthReason]?
+}
+
 struct HubStatus: Decodable {
     let pid: Int
-    let socket: String
     let http: String?
     let upstreams: [UpstreamInfo]
     let oauth: [String: OAuthState]
     let tools_total: Int
     let server_version: String?
     let global_max_concurrency: Int?
-    let macos: String?
+    let process_qlen: Int?
+    let process_active: Int?
+    let health: ServerHealthSnapshot?
 }
 
 struct ToolItem: Decodable, Identifiable {
     let name: String
     let description: String
+    let enabled: Bool?
+    let effectiveLimit: Int?
+    let configuredLimit: Int?
     var id: String { name }
+    var isEnabled: Bool { enabled ?? true }
     /// 描述平铺：把 markdown 换行/列表符压成单行文字，不用多行排版。
     var flatDescription: String {
         let lines = description.split(whereSeparator: \.isNewline)
@@ -79,6 +93,9 @@ struct LogEvent: Identifiable {
     let upstream: String?
     let tool: String?
     let status: String?
+    let state: String?
+    let finished: Bool?
+    let resultIsError: Bool?
     let ok: Bool?
     let durationMs: Double?
     let errorCode: String?
@@ -102,6 +119,9 @@ struct LogEvent: Identifiable {
         self.clientName = o["client_name"] as? String
         self.clientVersion = o["client_version"] as? String
         self.status = o["status"] as? String
+        self.state = o["state"] as? String
+        self.finished = (o["finished"] as? NSNumber)?.boolValue
+        self.resultIsError = (o["isError"] as? NSNumber)?.boolValue
         self.durationMs = (o["duration_ms"] as? NSNumber)?.doubleValue
         self.errorCode = o["error_code"] as? String ?? o["code"] as? String
         self.error = o["error"] as? String ?? o["raw"] as? String
@@ -128,7 +148,13 @@ struct LogEvent: Identifiable {
         if errorCode == "MUTEX_BUSY" || reason == "mutex_busy" { return false }
         if level == "warn" || level == "error" { return true }
         if event == "call_reject" || event == "queue_error" { return true }
-        if event == "tool_call" { return ok == false || status == "error" }
+        if event == "tool_call" {
+            if status == "queued" || state == "pending" { return false }
+            return ok == false || status == "error"
+        }
+        if event == "process_wait" {
+            return state == "error" || state == "cancelled" || resultIsError == true
+        }
         return false
     }
 
@@ -143,6 +169,77 @@ struct LogEvent: Identifiable {
 
 /// 只读现有 JSONL 日志，不生成第二份数据源。
 enum LogTail {
+    /// 下游 IDE 调用索引：只保留 tool_call 的客户端/上游，不受日志尾部窗口大小影响。
+    struct ClientCall {
+        let client: String
+        let version: String
+        let upstream: String
+        let epoch: Double
+    }
+
+    // 增量缓存：下游 IDE 面板每秒刷新，只为新增日志做解析，不再整份重扫（大日志下仍轻量）。
+    private static let callLock = NSLock()
+    private static var callCachePath = ""
+    private static var callCacheOffset: UInt64 = 0
+    private static var callCacheRemainder = ""
+    private static var callCacheCalls: [ClientCall] = []
+    private static var callCacheSkipLine = false
+
+    static func readClientCalls(maxBytes: Int = 32 * 1024 * 1024) -> [ClientCall] {
+        guard let path = latestPath(in: directory()) else { return [] }
+        callLock.lock()
+        defer { callLock.unlock() }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let sizeNum = attrs[.size] as? NSNumber else { return callCacheCalls }
+        let size = sizeNum.uint64Value
+        if path != callCachePath || size < callCacheOffset {
+            // 首次或日志轮转：从尾部窗口重建缓存。
+            callCachePath = path
+            callCacheCalls = []
+            callCacheRemainder = ""
+            callCacheSkipLine = size > UInt64(maxBytes)
+            callCacheOffset = max(0, size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0)
+        }
+        guard size > callCacheOffset, let fh = FileHandle(forReadingAtPath: path) else {
+            return callCacheCalls
+        }
+        defer { try? fh.close() }
+        try? fh.seek(toOffset: callCacheOffset)
+        guard let data = try? fh.readToEnd() else { return callCacheCalls }
+        callCacheOffset = size
+        var text = callCacheRemainder + String(decoding: data, as: UTF8.self)
+        callCacheRemainder = ""
+        if let nl = text.lastIndex(of: "\n") {
+            callCacheRemainder = String(text[text.index(after: nl)...])
+            text = String(text[..<nl])
+        } else {
+            callCacheRemainder = text
+            return callCacheCalls
+        }
+        var lines = text.split(separator: "\n")
+        if callCacheSkipLine, !lines.isEmpty {
+            // 从文件中部起读时，第一行可能截半。
+            lines.removeFirst()
+            callCacheSkipLine = false
+        }
+        for line in lines {
+            guard line.contains("\"tool_call\""), line.contains("\"client_name\"") else { continue }
+            guard let d = line.data(using: .utf8),
+                  let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  (o["event"] as? String) == "tool_call",
+                  let client = o["client_name"] as? String, !client.isEmpty
+            else { continue }
+            callCacheCalls.append(ClientCall(client: client,
+                                             version: o["client_version"] as? String ?? "",
+                                             upstream: o["upstream"] as? String ?? "",
+                                             epoch: (o["epoch"] as? NSNumber)?.doubleValue ?? 0))
+        }
+        if callCacheCalls.count > 8000 {
+            callCacheCalls.removeFirst(callCacheCalls.count - 8000)
+        }
+        return callCacheCalls
+    }
+
     private static let fallbackDir = ("~/.config/aisandbox/aio-mcp/logs" as NSString).expandingTildeInPath
 
     static func directory() -> String {
@@ -198,6 +295,23 @@ enum LogTail {
         return out
     }
 
+    /// 从一行 JSONL 里取 seq（日志写入时的全局递增序号，即该行的真实序号）。
+    /// 取不到返回 nil，由调用方退回窗口内序号。
+    static func seqOf(_ line: String) -> Int? {
+        guard let r = line.range(of: "\"seq\":"),
+              let d = line.index(r.lowerBound, offsetBy: 7, limitedBy: line.endIndex),
+              d < line.endIndex else { return nil }
+        var num = 0
+        var any = false
+        var i = d
+        while i < line.endIndex, let c = line[i].wholeNumberValue {
+            num = num * 10 + c
+            any = true
+            i = line.index(after: i)
+        }
+        return any ? num : nil
+    }
+
     /// 原始 JSONL 行（LogSheet 用）。与 read() 同一磁盘来源，避免第二份日志读取路径。
     static func readRawLines(maxLines: Int = 300, maxBytes: Int = 512 * 1024) -> [String] {
         guard let path = latestPath(in: directory()),
@@ -220,6 +334,8 @@ private let clockFormatter: DateFormatter = {
     f.dateFormat = "HH:mm:ss"
     return f
 }()
+
+// MARK: - 时间与耗时格式化
 
 func clockText(_ epoch: Double) -> String {
     guard epoch > 0 else { return "--:--:--" }
@@ -245,25 +361,15 @@ enum Radii {
     static let window: CGFloat = 26
     static let gutter: CGFloat = 8
     static let card: CGFloat = window - gutter          // 18
-    static let cardInset: CGFloat = 12
-    static let tile: CGFloat = max(6, card - cardInset) // 6
-    static let row: CGFloat = 6
 }
 
 /// 侧栏横向网格（x 相对侧栏列左边缘，单位 pt）。
 /// 标题行与上游行共用同一文字左边缘；图标中心落在「侧栏左边缘 → 文字左边缘」的中点。
 private enum SidebarGrid {
-    static let outerInset: CGFloat = 12                 // sidebar VStack .padding(12)
     static let rowInset: CGFloat = 8                    // 行内容相对内容区左边缘
     static let dotSlot: CGFloat = 16                    // 绿点槽（居中放 8pt 点）
     static let iconSlot: CGFloat = 40                   // 图标槽（放大一倍：32pt 图标）
     static let textGap: CGFloat = 8                     // 图标槽→文字固定间距
-    /// 标题文字左边缘 = rowInset + dotSlot + iconSlot + textGap（与上游行严格一致）。
-    static let textLeft: CGFloat = rowInset + dotSlot + iconSlot + textGap
-    static let capsuleLeft: CGFloat = outerInset + rowInset
-    /// 兼容旧引用。
-    static let iconSlotInset: CGFloat = rowInset
-    static let iconSlotLeft: CGFloat = rowInset + dotSlot
 }
 
 /// 内层元素：不再叠 glass/material，改用主题感知的浅填充 + 细描边，避免阴影层层叠加。
@@ -280,12 +386,12 @@ private struct SoftTileModifier: ViewModifier {
 /// 外层卡片：只有一个 glassEffect，裁到圆角内，再统一加一档阴影。
 private struct GlassCardModifier: ViewModifier {
     var radius: CGFloat
-    var raised: Bool
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        // 纯 liquid glass：不用蓝色 tint（只用蓝色字体），不叠加自定义 shadow。
+        // 卡片一律用轻量填充：整窗大面积 backdrop blur 在分屏和大窗口下会持续掉帧。
         content
-            .glassEffect(.regular, in: shape)
+            .background(shape.fill(Color.primary.opacity(0.055)))
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.075), lineWidth: 0.5))
             .clipShape(shape)
     }
 }
@@ -294,8 +400,42 @@ private extension View {
     func softTile(_ radius: CGFloat) -> some View {
         modifier(SoftTileModifier(radius: radius))
     }
-    func glassCard(_ radius: CGFloat, raised: Bool = false) -> some View {
-        modifier(GlassCardModifier(radius: radius, raised: raised))
+    func glassCard(_ radius: CGFloat) -> some View {
+        modifier(GlassCardModifier(radius: radius))
+    }
+}
+
+/// 统计数值卡内容（首页四卡与上游详情四卡共用）：数值居中左半、图标+标签居中右半。
+/// 背景由调用方提供：首页叠 glassCard、详情保留轻填充，两处维持原视觉。
+private struct StatTileContent: View {
+    let value: String
+    let label: String
+    let icon: String
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(value)
+                .font(.system(size: 28, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(maxWidth: .infinity, alignment: .center)
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(label)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .frame(maxWidth: .infinity, minHeight: 74)
+        .padding(.horizontal, 8)
     }
 }
 
@@ -334,7 +474,13 @@ enum Health {
     static func isError(_ e: LogEvent) -> Bool {
         if e.level == "error" { return true }
         if e.event == "call_reject" || e.event == "queue_error" { return true }
-        if e.event == "tool_call" { return e.ok == false || e.status == "error" }
+        if e.event == "tool_call" {
+            if e.status == "queued" || e.state == "pending" { return false }
+            return e.ok == false || e.status == "error"
+        }
+        if e.event == "process_wait" {
+            return e.state == "error" || e.state == "cancelled" || e.resultIsError == true
+        }
         if e.event == "process_done" { return e.ok == false }
         return false
     }
@@ -360,8 +506,31 @@ enum Health {
         let downLogs = recent.filter(isDown)
         let warnLogs = recent.filter(isWarn)
         let notReady = status.upstreams.filter { $0.enabled && !$0.ready }
-        let queued = status.upstreams.reduce(0) { $0 + $1.qlen }
-        let running = status.upstreams.reduce(0) { $0 + $1.active }
+        let queued = status.upstreams.reduce(0) { $0 + $1.qlen } + (status.process_qlen ?? 0)
+        let running = status.upstreams.reduce(0) { $0 + $1.active } + (status.process_active ?? 0)
+        // 连续失败以服务端 tool_health 为权威：按工具分别计数、成功清零、
+        // 排除 MUTEX_BUSY，且一次调用的 tool_error + tool_call 不会重复计数。
+        let serverConsecutive = status.health?.reasons?
+            .filter { $0.code == "CONSECUTIVE_FAILURES" }
+            .map { $0.count ?? 0 }.max() ?? 0
+        var consecutiveFailures = serverConsecutive
+        if status.health == nil {
+            // 旧服务端兼容：只统计 tool_call，避免同一调用的两条日志重复计数。
+            var perTool: [String: Int] = [:]
+            for event in recent.sorted(by: { $0.epoch < $1.epoch }) where event.event == "tool_call" {
+                if event.status == "queued" || event.state == "pending" { continue }
+                let code = event.errorCode ?? ""
+                if ["MUTEX_BUSY", "TOOL_DISABLED", "UPSTREAM_DISABLED", "UNKNOWN_TOOL"]
+                    .contains(code) || event.reason == "mutex_busy" { continue }
+                let tool = event.tool ?? "unknown"
+                if event.ok == true && event.status != "error" {
+                    perTool[tool] = 0
+                } else if event.ok == false || event.status == "error" {
+                    perTool[tool, default: 0] += 1
+                }
+            }
+            consecutiveFailures = perTool.values.max() ?? 0
+        }
 
         var red: [String] = []
         if !downLogs.isEmpty {
@@ -374,9 +543,9 @@ enum Health {
         if status.oauth.values.contains(where: { $0.state == "needs_reauth" }) {
             red.append(T("health.reason.auth"))
         }
-        let consecutive = errorLogs.count >= 3
+        let consecutive = consecutiveFailures >= 3
         if consecutive {
-            red.append(T("health.reason.consecutive", errorLogs.count))
+            red.append(T("health.reason.consecutive", consecutiveFailures))
         }
 
         var yellow: [String] = []
@@ -419,6 +588,8 @@ enum UpstreamState {
     }
 }
 
+// MARK: - IDE 与上游图标、名称工具（自报身份 → 图标/颜色/显示名）
+
 /// 下游 IDE 的 SF Symbol 图标：按自报身份映射，未知 IDE 用通用电脑图标。
 func ideSymbol(_ name: String) -> String {
     let n = name.lowercased()
@@ -445,6 +616,7 @@ let knownIDEs: [(label: String, key: String)] = [
 func ideIconSymbol(_ key: String) -> String {
     switch key {
     case "trae", "traecn": return "chevron.left.forwardslash.chevron.right"
+    case "unknown": return "questionmark.app.dashed"
     case "workbuddy", "codebuddy": return "sparkles"
     case "qoder": return "q"
     case "kimi": return "message.circle"
@@ -490,27 +662,69 @@ func ideTint(_ key: String) -> Color {
     }
 }
 
-/// 按客户端自报名匹配已知 IDE key；未知返回 nil。
+/// 显示名统一去掉「Manager」后缀，保证侧栏/标题足够短（AIO MCP Manager → AIO MCP）。
+func shortAppName(_ s: String) -> String {
+    let trimmed = s.trimmingCharacters(in: .whitespaces)
+    let suffix = " manager"
+    guard trimmed.lowercased().hasSuffix(suffix) else { return trimmed }
+    let short = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+    return short.isEmpty ? trimmed : short
+}
+
+/// 应用自身显示名（侧栏标题 / 窗口标题同源）。
+let appDisplayName = shortAppName("AIO MCP Manager")
+
+/// 按客户端自报名匹配已知 IDE key。
 /// Qoder 系特判：名字含 cn（qoderclicn / qoder-cn 等）归 CN，其余归国际版。
+/// Trae 与 Trae CN 是同一 IDE，统一归 trae；WorkBuddy 覆盖 codebuddy 别名。
+/// 未收录的真实客户端返回稳定 key（x- 前缀），保证任何在用 IDE 都能显示名称与图标。
 func ideKey(_ clientName: String) -> String? {
     let n = clientName.lowercased()
-    if n.contains("kimi") { return nil }
+    if n.contains("kimi") { return "kimi" }
     if n.contains("qoder") { return n.contains("cn") ? "qodercn" : "qoder" }
-    return knownIDEs.first { $0.key != "qodercn" && $0.key != "qoder" && n.contains($0.key) }?.key
+    if n.contains("trae") { return "trae" }
+    if n == "unknown" { return "unknown" }
+    if n.contains("workbuddy") || n.contains("work buddy") || n.contains("work-buddy")
+        || n.contains("codebuddy") || n.contains("code buddy") { return "workbuddy" }
+    if let hit = knownIDEs.first(where: { n.contains($0.key) }) { return hit.key }
+    let trimmed = clientName.trimmingCharacters(in: .whitespaces)
+    guard trimmed.count >= 2 else { return nil }
+    return "x-" + n.replacingOccurrences(of: " ", with: "-")
+}
+
+/// 是否算真实下游客户端：排除未声明身份、自动化工具、本应用自身与测试脚本。
+func isDownstreamClient(_ client: String) -> Bool {
+    let c = client.trimmingCharacters(in: .whitespaces)
+    guard !c.isEmpty, c != "?" else { return false }
+    let low = c.lowercased()
+    if low == "unknown" { return true }
+    if low.contains("kimi") { return false }
+    if isOwnClientName(c) { return false }
+    if low.contains("mavis") || low.contains("local-runtime") { return false }
+    if low.contains("test") || low.contains("probe")
+        || low.contains("script") || low.contains("smoke")
+        || low.contains("verify") || low.contains("recheck")
+        || low.hasPrefix("qa") || low.contains("qa-")
+        || low.contains("snap") || low.contains("shot")
+        || low.hasPrefix("b2-") || low.contains("benchmark")
+        || low.contains("stress") || low == "cap" || low == "raise" { return false }
+    return true
 }
 
 /// 下游显示名统一用 App 名，不用内部自报标识（qoderclicn → Qoder CN 等）。
 func ideDisplayName(_ client: String) -> String {
     let n = client.lowercased()
     if n.contains("qoder") { return n.contains("cn") ? "Qoder CN" : "Qoder" }
-    if n.contains("trae") { return n.contains("cn") ? "Trae CN" : "Trae" }
-    if n.contains("workbuddy") || n.contains("codebuddy") { return "WorkBuddy" }
+    if n.contains("trae") { return "Trae" }
+    if n == "unknown" { return T("client.unknown") }
+    if n.contains("workbuddy") || n.contains("work buddy") || n.contains("work-buddy")
+        || n.contains("codebuddy") || n.contains("code buddy") { return "WorkBuddy" }
     if n.contains("kimi") { return "KimiCU" }
     if n.contains("claude") { return "Claude Code" }
     if n.contains("cursor") { return "Cursor" }
     if n.contains("windsurf") { return "Windsurf" }
     if n.contains("vscode") || n.contains("vs code") { return "VS Code" }
-    return client
+    return shortAppName(client)
 }
 
 func normUpstream(_ s: String) -> String {
@@ -524,6 +738,20 @@ private func isToday(_ e: LogEvent) -> Bool {
     return e.ts.hasPrefix(fmt.string(from: Date()))
 }
 
+/// 读取 bundle / 开发目录中的 PNG 资源；IDE 与上游两处图标库共用。
+/// 顺序：bundle 根目录 → 旧 subdirectory 写法 → 开发绝对路径；解码失败返回 nil 由调用方回退。
+private func loadBundledPNG(_ resource: String) -> NSImage? {
+    let candidates = [
+        Bundle.main.url(forResource: resource, withExtension: "png"),
+        Bundle.main.url(forResource: resource, withExtension: "png", subdirectory: "Resources"),
+        URL(fileURLWithPath: "/Users/pcrzot/Projects/aio-mcp-server/gui/Resources/\(resource).png"),
+    ]
+    for url in candidates.compactMap({ $0 }) {
+        if let image = NSImage(contentsOf: url) { return image }
+    }
+    return nil
+}
+
 /// 下游 IDE 图标：本机真实 logo PNG（在线原色 / 离线灰度），无 PNG 的 IDE 回退 SF Symbol。
 /// 悬停显示「名称 · online/offline」。size 可变：灵动岛首枚放大、列表行缩小。
 private struct IDEIcon: View {
@@ -533,21 +761,10 @@ private struct IDEIcon: View {
     var size: CGFloat = 22
 
     private static let imgs: [String: NSImage?] = [
-        "trae": loadPNG("ide-trae"), "workbuddy": loadPNG("ide-workbuddy"),
-        "kimi": loadPNG("ide-kimi"), "qodercn": loadPNG("ide-qoder"),
-        "qoder": loadPNG("ide-qoder-intl"),
+        "trae": loadBundledPNG("ide-trae"), "workbuddy": loadBundledPNG("ide-workbuddy"),
+        "kimi": loadBundledPNG("ide-kimi"), "qodercn": loadBundledPNG("ide-qoder"),
+        "qoder": loadBundledPNG("ide-qoder-intl"),
     ]
-    private static func loadPNG(_ resource: String) -> NSImage? {
-        let candidates = [
-            Bundle.main.url(forResource: resource, withExtension: "png"),
-            Bundle.main.url(forResource: resource, withExtension: "png", subdirectory: "Resources"),
-            URL(fileURLWithPath: "/Users/pcrzot/Projects/aio-mcp-server/gui/Resources/\(resource).png"),
-        ]
-        for url in candidates.compactMap({ $0 }) {
-            if let image = NSImage(contentsOf: url) { return image }
-        }
-        return nil
-    }
 
     var body: some View {
         Group {
@@ -576,47 +793,34 @@ private func upstreamSymbol(_ name: String) -> String? {
     case "sop_minimal_fix": return "hammer"
     case "github": return "chevron.left.forwardslash.chevron.right"
     case "everything_search": return "magnifyingglass"
-    case "title_refresh": return "checklist"
+    case "title_refresh", "appintent", "app_intent": return "sparkles.square.filled.on.square"
     case "kimi_cu_browser": return "globe"
     default: return nil
     }
 }
 
-/// 无官方 PNG 的上游用彩色 SF Symbol（语义色），保证侧栏 7 个上游全部彩色。
+/// 无官方 PNG 的上游用彩色 SF Symbol（语义色），保证侧栏上游全部彩色。
 private func upstreamSymbolTint(_ name: String) -> Color {
     switch normUpstream(name) {
     case "sop_minimal_fix": return .orange
     case "everything_search": return .blue
-    case "title_refresh": return .indigo
+    case "title_refresh", "appintent", "app_intent": return .blue
     default: return .secondary
     }
 }
 
-/// 侧栏上游图标：7 个上游全部彩色——有官方彩色 PNG 用原色 PNG
+/// 侧栏上游图标：全部彩色——有官方彩色 PNG 用原色 PNG
 /// （KimiCU 蓝显示器 / GitHub 紫底白猫 / Motrix 紫渐变 / 桌面管家青底芯片），
 /// 其余上游走彩色 SF Symbol；无匹配回退 AIOMMark。
 private struct UpstreamIcon: View {
     let name: String
 
     /// PNG 只加载一次，避免列表刷新时反复读盘；解码失败返回 nil 由调用方回退。
-    /// 顺序：bundle（Contents/Resources 根目录，兼容旧 subdirectory 写法）→ 开发绝对路径。
-    private static func loadPNG(_ resource: String) -> NSImage? {
-        let candidates = [
-            Bundle.main.url(forResource: resource, withExtension: "png"),
-            Bundle.main.url(forResource: resource, withExtension: "png",
-                            subdirectory: "Resources"),
-            URL(fileURLWithPath: "/Users/pcrzot/Projects/aio-mcp-server/gui/Resources/\(resource).png"),
-        ]
-        for url in candidates.compactMap({ $0 }) {
-            if let image = NSImage(contentsOf: url) { return image }
-        }
-        return nil
-    }
-
-    private static let kimiIcon: NSImage? = loadPNG("ide-kimi")
-    private static let githubIcon: NSImage? = loadPNG("github-color")
-    private static let motrixIcon: NSImage? = loadPNG("motrix-icon")
-    private static let desktopCommanderIcon: NSImage? = loadPNG("desktop-commander-color")
+    private static let kimiIcon: NSImage? = loadBundledPNG("ide-kimi")
+    private static let githubIcon: NSImage? = loadBundledPNG("github-color")
+    private static let motrixIcon: NSImage? = loadBundledPNG("motrix-icon")
+    private static let desktopCommanderIcon: NSImage? = loadBundledPNG("desktop-commander-color")
+    private static let appIntentIcon: NSImage? = loadBundledPNG("appintent")
 
     /// 官方彩色 PNG 资源；缺失则回退彩色 SF Symbol。
     private static func officialImage(for name: String) -> NSImage? {
@@ -625,6 +829,7 @@ private struct UpstreamIcon: View {
         case "github": return githubIcon
         case "motrix": return motrixIcon
         case "desktop_commander": return desktopCommanderIcon
+        case "title_refresh", "appintent", "app_intent": return appIntentIcon
         default: return nil
         }
     }
@@ -644,8 +849,8 @@ private struct UpstreamIcon: View {
                 AIOMMark(size: 16)
             }
         }
-        // 统一 24pt 画布：与侧栏顶部应用标同尺寸，各行视觉比例一致。
-        .frame(width: 24, height: 24)
+        // 与应用标统一 28pt 图形、40pt 槽位；PNG 自身留白由同一画布吸收。
+        .frame(width: 28, height: 28)
     }
 }
 
@@ -665,6 +870,8 @@ final class HubClient: ObservableObject {
     private let queue = DispatchQueue(label: "aio.mcp.gui.client")
     private let lock = NSLock()
     private var fd: Int32 = -1
+    private var connectionGeneration = 0
+    private var reconnectScheduled = false
     private var buffer = Data()
     private var pending: [Int: ([String: Any]) -> Void] = [:]
     private var nextId = 1
@@ -678,12 +885,30 @@ final class HubClient: ObservableObject {
     func connect() {
         queue.async { [weak self] in
             guard let self else { return }
-            if self.fd >= 0 { close(self.fd) }
+            // fd/generation/buffer 由同一把锁保护；connect 队列与 detached 接收线程都会访问。
+            self.lock.lock()
+            self.reconnectScheduled = false
+            self.connectionGeneration += 1
+            let generation = self.connectionGeneration
+            let oldFD = self.fd
+            self.fd = -1
+            self.buffer.removeAll()
+            let oldPending = self.pending
+            self.pending.removeAll()
+            self.lock.unlock()
+            if oldFD >= 0 { shutdown(oldFD, SHUT_RDWR); close(oldFD) }
+            for (_, cb) in oldPending {
+                DispatchQueue.main.async { cb(["error": ["message": T("hub.not_connected")]]) }
+            }
             let s = socket(AF_UNIX, SOCK_STREAM, 0)
             if s < 0 {
-                DispatchQueue.main.async { self.lastError = T("hub.socket_failed") }
+                self.scheduleReconnect(generation: generation, message: T("hub.socket_failed"))
                 return
             }
+            // 对端关闭后继续 write 会触发 SIGPIPE，直接杀死 GUI 进程。
+            var noSigPipe: Int32 = 1
+            setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe,
+                       socklen_t(MemoryLayout<Int32>.size))
             var addr = sockaddr_un()
             addr.sun_family = sa_family_t(AF_UNIX)
             let pathBytes = Array(self.sockPath.utf8)
@@ -701,65 +926,109 @@ final class HubClient: ObservableObject {
             }
             if rc != 0 {
                 close(s)
-                DispatchQueue.main.async {
-                    self.connected = false
-                    self.lastError = T("hub.not_running")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.connect() }
-                }
+                self.scheduleReconnect(generation: generation, message: T("hub.not_running"))
+                return
+            }
+            self.lock.lock()
+            guard generation == self.connectionGeneration else {
+                self.lock.unlock()
+                close(s)
                 return
             }
             self.fd = s
+            self.lock.unlock()
             DispatchQueue.main.async {
                 self.connected = true
                 self.lastError = nil
             }
-            Thread.detachNewThread { [weak self] in self?.readLoop() }
+            Thread.detachNewThread { [weak self] in self?.readLoop(generation: generation, fd: s) }
         }
     }
 
-    private func readLoop() {
+    private func scheduleReconnect(generation: Int, message: String? = nil) {
+        lock.lock()
+        guard generation == connectionGeneration, !reconnectScheduled else {
+            lock.unlock(); return
+        }
+        reconnectScheduled = true
+        lock.unlock()
+        DispatchQueue.main.async {
+            // 意外断线也要立即反映到界面；message 为空时使用同一“不可达”文案，
+            // 不能让 connected 停留在 true、继续展示旧 PID 而无任何连接提示。
+            self.connected = false
+            self.lastError = message ?? T("hub.not_running")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, generation == self.connectionGeneration else { return }
+            self.connect()
+        }
+    }
+
+    private func readLoop(generation: Int, fd: Int32) {
         var buf = [UInt8](repeating: 0, count: 65536)
-        while fd >= 0 {
+        while true {
+            lock.lock()
+            let current = generation == connectionGeneration && self.fd == fd
+            lock.unlock()
+            if !current { break }
             let n = read(fd, &buf, buf.count)
             if n <= 0 { break }
+            lock.lock()
+            guard generation == connectionGeneration, self.fd == fd else {
+                lock.unlock(); break
+            }
             buffer.append(contentsOf: buf[0..<n])
-            drain()
+            let responses = drainLocked()
+            lock.unlock()
+            for (obj, cb) in responses {
+                DispatchQueue.main.async { cb(obj) }
+            }
         }
-        let old = fd
-        fd = -1
-        if old >= 0 { close(old) }
-        DispatchQueue.main.async {
-            self.connected = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.connect() }
+        var shouldReconnect = false
+        lock.lock()
+        if generation == connectionGeneration && self.fd == fd {
+            self.fd = -1
+            // 在锁内关闭：connect 看到 fd=-1 后可能立刻创建新 socket；
+            // 若先解锁再 close，文件号可能已被新连接复用而误关新 fd。
+            close(fd)
+            shouldReconnect = true
         }
+        lock.unlock()
+        if shouldReconnect { scheduleReconnect(generation: generation) }
     }
 
-    private func drain() {
+    /// 调用方必须持有 lock。解析与 pending 取出在同一临界区，避免跨连接串响应。
+    private func drainLocked() -> [([String: Any], ([String: Any]) -> Void)] {
+        var responses: [([String: Any], ([String: Any]) -> Void)] = []
         while let idx = buffer.firstIndex(of: 0x0A) {
             let line = buffer.subdata(in: buffer.startIndex..<idx)
             buffer.removeSubrange(buffer.startIndex...idx)
             guard !line.isEmpty,
-                  let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any]
+                  let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  let id = obj["id"] as? Int,
+                  let cb = pending.removeValue(forKey: id)
             else { continue }
-            if let id = obj["id"] as? Int {
-                lock.lock()
-                let cb = pending.removeValue(forKey: id)
-                lock.unlock()
-                if let cb { DispatchQueue.main.async { cb(obj) } }
-            }
+            responses.append((obj, cb))
         }
+        return responses
     }
 
     func call(_ method: String, _ params: [String: Any] = [:],
               completion: @escaping ([String: Any]) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
-            if self.fd < 0 {
+            self.lock.lock()
+            let currentFD = self.fd
+            let generation = self.connectionGeneration
+            self.lock.unlock()
+            if currentFD < 0 {
                 DispatchQueue.main.async { completion(["error": ["message": T("hub.not_connected")]]) }
                 return
             }
+            self.lock.lock()
             let id = self.nextId
             self.nextId += 1
+            self.lock.unlock()
             let req: [String: Any] = ["jsonrpc": "2.0", "id": id,
                                       "method": method, "params": params]
             guard let data = try? JSONSerialization.data(withJSONObject: req) else {
@@ -768,14 +1037,44 @@ final class HubClient: ObservableObject {
                 }
                 return
             }
-            var payload = data
-            payload.append(0x0A)
             self.lock.lock()
             self.pending[id] = completion
             self.lock.unlock()
+            var payload = data
+            payload.append(0x0A)
+            var failedCallback: (([String: Any]) -> Void)?
+            var shouldReconnect = false
             payload.withUnsafeBytes { raw in
-                _ = write(self.fd, raw.baseAddress, raw.count)
+                guard let base = raw.baseAddress else { return }
+                // 持锁完成整个写循环：防止解锁后断线关闭 fd、新连接复用同一文件号。
+                self.lock.lock()
+                if generation == self.connectionGeneration && self.fd == currentFD {
+                    var sent = 0
+                    while sent < raw.count {
+                        let n = Darwin.write(currentFD, base.advanced(by: sent), raw.count - sent)
+                        if n > 0 {
+                            sent += n
+                            continue
+                        }
+                        if n < 0 && errno == EINTR { continue }
+                        // n == 0 或其他错误：短写失败，不能把请求当成已发出。
+                        self.fd = -1
+                        close(currentFD)
+                        shouldReconnect = generation == self.connectionGeneration
+                        failedCallback = self.pending.removeValue(forKey: id)
+                        break
+                    }
+                } else {
+                    failedCallback = self.pending.removeValue(forKey: id)
+                }
+                self.lock.unlock()
             }
+            if let failedCallback {
+                DispatchQueue.main.async {
+                    failedCallback(["error": ["message": T("hub.not_connected")]])
+                }
+            }
+            if shouldReconnect { scheduleReconnect(generation: generation) }
             DispatchQueue.global().asyncAfter(deadline: .now() + 15) { [weak self] in
                 guard let self else { return }
                 self.lock.lock()
@@ -790,17 +1089,39 @@ final class HubClient: ObservableObject {
 // MARK: - Root view
 
 struct ContentView: View {
+    // 窗口失焦时，所有可点蓝色控件统一切灰。
+    @Environment(\.controlActiveState) private var controlActiveState
     @StateObject private var client = HubClient()
     @StateObject private var i18n = LangState()
     @State private var status: HubStatus?
     @State private var groups: [String: [ToolItem]] = [:]
+    // 各上游在 limit 模式下的并发上限保留位（D16）。
+    // 放在 ContentView 而不是详情页 @State：详情页离开即销毁，
+    // 保留位随之丢失，而服务端在 fifo/off 下已把 max_concurrency 强制为 1/0，
+    // 用户设定的 limit 上限会永久丢失。
+    @State private var limitConcurrencyByUpstream: [String: Int] = [:]
+    // 轮询去重：内容没变就不写 @State，避免每秒整页重算（滑动卡顿的主因）。
+    @State private var lastStatusKey = ""
+    @State private var lastToolsKey = ""
+    // admin/status 或 admin/tools 取数失败的提示（不再静默吞掉，界面显示旧值时用户能分辨）。
+    @State private var refreshError: String?
     @State private var selected: String? = HomeKey.id
+    // 导航历史：返回键按用户实际访问来源回退（首页/上游详情/日志页），不做固定跳转。
+    @State private var navHistory: [String] = []
     @State private var logs: [LogEvent] = []
+    @State private var clientCalls: [LogTail.ClientCall] = []
     @State private var showAddMCP = false
     // Downstream 在线判定统一口径：最近一次 tool_call 日志时间戳 + 固定 5 分钟窗口。
-    // ideNow 每 30 秒刷新一次，过窗即熄灭；窗口重新激活时立即重算。
+    // 整组状态每 1 秒重算一次（活跃排序/亮暗随时更新）；窗口重新激活时立即重算。
     @State private var ideNow = Date()
+    // 下游 IDE 胶囊 n 选 1：nil=默认跟随「正在亮的第一个」；用户点选后按所选显示；
+    // 再点当前显示项则整组收起（ideInfoCollapsed），点其它项重新选定。
+    @State private var expandedIDE: String?
+    @State private var ideInfoCollapsed = false
     @State private var deviceModel = ""
+    @State private var statusTimer: Timer?
+    @State private var logTimer: Timer?
+    @State private var ideTimer: Timer?
 
     /// 本机设备图标：优先 system_profiler 的 machine_name（新 Mac 标识符不含 MacBook 字样，
     /// hw.model 不可靠）；未加载完时回退 hw.model 启发式。按机型显示对应 SF Symbol。
@@ -845,56 +1166,52 @@ struct ContentView: View {
         }
     }
 
-    private func ideLastCall(_ client: String) -> Double {
-        logs.filter { $0.event == "tool_call" && $0.clientName == client }
-            .map(\.epoch).max() ?? 0
-    }
+/// Downstream 亮暗分级统一口径（与灵动岛一致）：5 分钟内=在线亮色，
+/// 5–30 分钟=暗淡并后退，超过 30 分钟=从列表消失。
+let ideOnlineWindow: Double = 300
+let ideHideWindow: Double = 1800
 
-    private func ideOnline(_ client: String) -> Bool {
-        let last = ideLastCall(client)
-        return last > 0 && ideNow.timeIntervalSince1970 - last <= 300
-    }
+private struct DownstreamIDE: Identifiable {
+    let key: String
+    let name: String
+    let upstreams: [String]
+    let lastCall: Double
+    var id: String { key }
+}
 
-    /// 按下游 IDE 聚合其调用过的上游。IDE 身份来自 MCP initialize 自报的 clientInfo.name
-    /// （hub 已记为 client_name），声明式信任，只排除未声明身份的 unknown/空。
-    private var downstreamByClient: [(client: String, upstreams: [String])] {
-        var map: [String: Set<String>] = [:]
-        for e in logs where e.event == "tool_call" {
-            let client = e.clientName ?? ""
-            guard !client.isEmpty, client != "unknown", client != "?" else { continue }
-            // KimiCU 是自动化工具不是 IDE，不算下游。
-            guard !client.lowercased().contains("kimi") else { continue }
-            // 真 IDE 自报带语义版本（如 Trae CN v3.2.1）；测试脚本都是 v=1/空，不算下游 IDE。
-            let ver = e.clientVersion ?? ""
-            guard ver.contains(".") else { continue }
-            let up = normUpstream(e.upstream ?? "")
-            if !up.isEmpty { map[client, default: []].insert(up) }
+/// 按下游 IDE 聚合其调用过的上游。IDE 身份来自 MCP initialize 自报的 clientInfo.name
+/// （hub 已记为 client_name）；Trae 与 Trae CN 归一为同一 key 合并，未知客户端回退通用 key。
+private var downstreamIDEs: [DownstreamIDE] {
+    var ups: [String: Set<String>] = [:]
+    var names: [String: String] = [:]
+    var last: [String: Double] = [:]
+    for e in clientCalls {
+        guard isDownstreamClient(e.client), let key = ideKey(e.client) else { continue }
+        let up = normUpstream(e.upstream)
+        if !up.isEmpty, up != "native", up != "unknown" {
+            ups[key, default: []].insert(up)
         }
-        return map.map { (client: $0.key, upstreams: $0.value.sorted()) }
-            .sorted { $0.client < $1.client }
-    }
-
-    /// 灵动岛在线 IDE：仅 5 分钟窗口内有调用者，按最近调用降序最多 3 个；最近活跃放大在前。
-    private var onlineIDEs: [(key: String, label: String, rank: Int)] {
-        var last: [String: Double] = [:]
-        for e in logs where e.event == "tool_call" {
-            guard let k = ideKey(e.clientName ?? "") else { continue }
-            last[k] = max(last[k] ?? 0, e.epoch)
+        if names[key] == nil {
+            names[key] = knownIDEs.first { $0.key == key }?.label ?? ideDisplayName(e.client)
         }
-        let now = ideNow.timeIntervalSince1970
-        let sorted = last.filter { $0.value > 0 && now - $0.value <= 300 }
-            .sorted { $0.value > $1.value }.prefix(3)
-        return sorted.enumerated().map { idx, item in
-            (key: item.key,
-             label: knownIDEs.first { $0.key == item.key }?.label ?? item.key,
-             rank: idx)
-        }
+        last[key] = max(last[key] ?? 0, e.epoch)
     }
+    let now = ideNow.timeIntervalSince1970
+    return Set(ups.keys).union(last.keys).map { key in
+        DownstreamIDE(key: key, name: names[key] ?? key,
+                      upstreams: ups[key].map { Array($0).sorted() } ?? [],
+                      lastCall: last[key] ?? 0)
+    }
+    .filter { d in d.lastCall <= 0 || now - d.lastCall <= ideHideWindow }
+    .sorted { a, b in
+        let aOn = a.lastCall > 0 && now - a.lastCall <= ideOnlineWindow
+        let bOn = b.lastCall > 0 && now - b.lastCall <= ideOnlineWindow
+        if aOn != bOn { return aOn }
+        if a.lastCall != b.lastCall { return a.lastCall > b.lastCall }
+        return a.name.localizedStandardCompare(b.name) == .orderedAscending
+    }
+}
 
-    /// 侧栏导航顺序（⌘1… 快捷键同序）：首页 + 各上游。
-    private var navOrder: [String] {
-        [HomeKey.id] + (status?.upstreams ?? []).map(\.name)
-    }
 
     var body: some View {
         ZStack {
@@ -908,98 +1225,53 @@ struct ContentView: View {
             .background(Color.clear)
         }
         .id(i18n.lang)
-        .containerBackground(.clear, for: .window)
-        .background(.ultraThinMaterial)
+        .containerBackground(Color(nsColor: .windowBackgroundColor), for: .window)
+        .background(Color(nsColor: .windowBackgroundColor))
         .frame(minWidth: 1100, idealWidth: 1100, maxWidth: .infinity,
                minHeight: 760, idealHeight: 760, maxHeight: .infinity)
+        // 分屏/全屏拉出后回落到最小尺寸，避免留着一个超大空窗。
+        .background(WindowSizeNormalizer())
         .onAppear {
             selected = HomeKey.id
             refresh()
             refreshLogs()
+            startTimers()
         }
-        // 苹果官方 Combine 定时刷新：Timer.publish + onReceive，随视图生命周期自动连接/断开。
-        // 统计卡每秒刷新；日志体量大保持 2 秒，避免每秒拉 300 行。
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
-            refresh()
-        }
-        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
-            refreshLogs()
-        }
-        // Downstream 在线窗口 5 分钟：每 30 秒重算一次，过窗即熄灭；窗口重新激活立即重算。
-        .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
-            ideNow = Date()
-        }
+        .onDisappear { stopTimers() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             ideNow = Date()
+            refreshClientCalls()
+            refreshLogs()
+            refresh()
         }
-        // 全局快捷键：⌘R 刷新、⌘1… 切分区、Esc 回上级。
-        // 输入框编辑中一律让行（不抢占文字输入）；⌘W/⌘Q 等系统键不接管。
-        .onKeyPress(phases: .down) { press in
-            guard !textIsEditing() else { return .ignored }
-            if press.modifiers == .command {
-                switch press.characters {
-                case "r":
-                    refresh(); refreshLogs(); return .handled
-                case "1":
-                    selected = HomeKey.id; return .handled
-                case "2", "3", "4", "5", "6", "7", "8", "9":
-                    let idx = (Int(press.characters) ?? 1) - 1
-                    if idx < navOrder.count { selected = navOrder[idx]; return .handled }
-                    return .ignored
-                default:
-                    return .ignored
-                }
-            }
-            if press.modifiers.isEmpty && press.key == .escape {
-                if selected != HomeKey.id { selected = HomeKey.id; return .handled }
-                return .ignored
-            }
-            return .ignored
-        }
-        // 固定位置工具栏：返回键 + Home 键（左）、日志键（右），各页同一位置同一材质。
+        // 三颗独立原生圆钮：返回 / 首页 / 日志，不使用系统分组胶囊。
         .toolbar {
-            ToolbarItemGroup(placement: .navigation) {
-                Button {
-                    // 主页：返回键 = 进日志页；非主页：返回键 = 回上一级（首页）。
-                    selected = (selected == HomeKey.id) ? LogsKey.id : HomeKey.id
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 28, height: 28)
-                        .glassEffect(.regular, in: .circle)
+            ToolbarItem(placement: .navigation) {
+                toolbarCircleButton(symbol: "chevron.left", help: T("back")) { goBack() }
+            }
+            .sharedBackgroundVisibility(.hidden)
+            ToolbarItem(placement: .automatic) {
+                toolbarCircleButton(symbol: "house", help: T("home"),
+                                     dimmed: selected == HomeKey.id) {
+                    navHistory.removeAll()
+                    navigate(to: HomeKey.id)
                 }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.escape, modifiers: [])
-                .help(selected == HomeKey.id ? T("logs") : T("back_home") + "（Esc）")
-                Button {
-                    selected = HomeKey.id
-                } label: {
-                    Image(systemName: "house.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 28, height: 28)
-                        .glassEffect(.regular, in: .circle)
-                }
-                .buttonStyle(.plain)
                 .disabled(selected == HomeKey.id)
-                .opacity(selected == HomeKey.id ? 0.4 : 1)
-                .help(T("home") + "（⌘1）")
+                .accessibilityIdentifier("home-button")
             }
-            ToolbarItem(placement: .primaryAction) {
-                Button { selected = LogsKey.id } label: {
-                    Image(systemName: "doc.text.magnifyingglass")
-                }
-                .help(T("logs"))
+            .sharedBackgroundVisibility(.hidden)
+            ToolbarItem(placement: .automatic) {
+                toolbarCircleButton(symbol: "doc.text.magnifyingglass",
+                                    help: T("logs")) { navigate(to: LogsKey.id) }
             }
+            .sharedBackgroundVisibility(.hidden)
         }
         .sheet(isPresented: $showAddMCP) { AddMCPSheet() }
     }
 
-    /// 侧栏底部「下游 IDE」常驻区：与 AIO/Upstreams 标题同网格同字规——
-    /// 点槽位置放本机设备图标（Mac/MacBook 自动识别）、图标槽 40、文字左缘 72；
-    /// 红点提醒右对齐；灵动岛在线图标（5 分钟口径、最多 3、最近活跃放大在前）；
-    /// 下游列表：5 分钟内有调用=彩色在线，否则整行单色待机。
+    /// 侧栏底部「下游 IDE」：只保留一条图标胶囊；名称/子项等全部收进胶囊里，
+    /// 点某个 IDE 图标才在胶囊内展开名称与子项、再点收起，默认不显示。
+    /// 亮暗分级沿用灵动岛口径：5 分钟内在线亮色置前、5–30 分钟暗淡后退、超过 30 分钟消失。
     private var sidebarDownstreamDock: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 0) {
@@ -1014,89 +1286,116 @@ struct ContentView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
-                if !onlineIDEs.isEmpty {
-                    Circle().fill(Color.red).frame(width: 6, height: 6)
-                        .help(T("downstream.red_dot_help"))
-                }
             }
             .padding(.leading, 8).padding(.trailing, 8)
-            if !onlineIDEs.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(onlineIDEs, id: \.key) { ide in
-                        IDEIcon(key: ide.key, label: ide.label, online: true,
-                                size: ide.rank == 0 ? 26 : 20)
-                            .transition(.opacity.combined(with: .scale(scale: 0.8)))
-                    }
-                }
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .glassEffect(.regular, in: .capsule)
-                .padding(.leading, 8)
-                .animation(.easeInOut(duration: 0.45), value: onlineIDEs.map(\.key))
-            }
-            if downstreamByClient.isEmpty {
+
+            if downstreamIDEs.isEmpty {
                 Text(T("downstream.empty"))
                     .font(.caption2).foregroundStyle(.secondary)
                     .padding(.leading, SidebarGrid.rowInset + SidebarGrid.dotSlot
                              + SidebarGrid.iconSlot + SidebarGrid.textGap)
             } else {
-                ForEach(downstreamByClient, id: \.client) { d in
-                    let online = ideOnline(d.client)
-                    VStack(alignment: .leading, spacing: 1) {
-                        // 与上游行完全同网格：点槽 16 → 图标槽 40 → 间距 8 → 文字左缘 72。
-                        HStack(spacing: 0) {
-                            Color.clear.frame(width: SidebarGrid.dotSlot, height: 1)
-                            Group {
-                                if let k = ideKey(d.client) {
-                                    IDEIcon(key: k, label: ideDisplayName(d.client),
-                                            online: online, size: 20)
-                                } else {
-                                    Image(systemName: ideSymbol(d.client))
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(online ? Color.secondary
-                                                         : Color.secondary.opacity(0.5))
-                                }
-                            }
-                            .frame(width: SidebarGrid.iconSlot, alignment: .center)
-                            Color.clear.frame(width: SidebarGrid.textGap, height: 1)
-                            Text(ideDisplayName(d.client))
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(online ? Color.primary : Color.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 8)
-                        ForEach(d.upstreams, id: \.self) { upName in
+                // 胶囊容器：一排图标 n 选 1；默认展示「正在亮的第一个」的名称与子项，
+                // 用户点选其它图标即切换（前一个自动收起），再点当前显示项整组收起。
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        ForEach(downstreamIDEs) { d in
+                            let online = ideIsOnline(d)
+                            let showing = displayedIDE?.key == d.key
                             Button {
-                                selected = upName
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "arrow.turn.down.right")
-                                        .font(.system(size: 9)).foregroundStyle(.secondary)
-                                    Text(status?.upstreams.first {
-                                        normUpstream($0.name) == upName
-                                    }?.displayLabel ?? upName)
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary).lineLimit(1)
-                                    Spacer(minLength: 0)
+                                withAnimation(.easeInOut(duration: 0.12)) {
+                                    if showing {
+                                        expandedIDE = nil
+                                        ideInfoCollapsed = true
+                                    } else {
+                                        expandedIDE = d.key
+                                        ideInfoCollapsed = false
+                                    }
                                 }
-                                // 缩进到主文字列 +12，保持层级。
-                                .padding(.leading, SidebarGrid.rowInset + SidebarGrid.dotSlot
-                                         + SidebarGrid.iconSlot + SidebarGrid.textGap + 12)
+                            } label: {
+                                IDEIcon(key: d.key, label: d.name, online: online, size: 28)
                             }
                             .buttonStyle(.plain)
+                            .help("\(d.name) · \(online ? "online" : "offline")")
+                            .accessibilityLabel(Text(d.name))
                         }
                     }
+                    if let d = displayedIDE {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(d.name)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(ideIsOnline(d) ? Color.primary : Color.secondary.opacity(0.55))
+                                .opacity(ideIsOnline(d) ? 1 : 0.7)
+                            ForEach(d.upstreams, id: \.self) { upName in
+                                // process 是共享进程池，不是可打开的普通上游；
+                                // 没有独立详情页前只展示来源，不制造死链接。
+                                if upName == "process" {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "arrow.turn.down.right")
+                                            .font(.system(size: 10)).foregroundStyle(.tertiary)
+                                        Text(T("downstream.process"))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .opacity(ideIsOnline(d) ? 1 : 0.55)
+                                } else {
+                                    Button {
+                                        navigate(to: upName)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "arrow.turn.down.right")
+                                                .font(.system(size: 10)).foregroundStyle(.tertiary)
+                                            Text(status?.upstreams.first {
+                                                normUpstream($0.name) == upName
+                                            }?.displayLabel ?? upName)
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 0)
+                                        }
+                                        .opacity(ideIsOnline(d) ? 1 : 0.55)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.leading, SidebarGrid.rowInset + SidebarGrid.dotSlot)
+                        .padding(.top, 4)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
                 }
+                // 左内距 20 = 上游行内距 8 + 点槽 16 + 32 图标居中偏移 4，
+                // 保证胶囊首图标左缘与上方列表每行首图标列严格对齐。
+                .padding(.leading, 20).padding(.trailing, 10).padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.07),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.leading, 8)
+                .padding(.trailing, 8)
             }
         }
         .padding(.vertical, 2)
         .onAppear(perform: loadDeviceModel)
     }
 
+    /// 单个下游 IDE 是否处于 5 分钟在线窗。
+    private func ideIsOnline(_ d: DownstreamIDE) -> Bool {
+        d.lastCall > 0 && ideNow.timeIntervalSince1970 - d.lastCall <= ideOnlineWindow
+    }
+
+    /// 当前应展示信息的下游 IDE：手动选中优先；默认跟随正在亮的第一个（无在线则取最靠前）。
+    private var displayedIDE: DownstreamIDE? {
+        if ideInfoCollapsed { return nil }
+        if let key = expandedIDE { return downstreamIDEs.first { $0.key == key } }
+        return downstreamIDEs.first(where: { ideIsOnline($0) }) ?? downstreamIDEs.first
+    }
+
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 10) {
             Button {
-                selected = HomeKey.id
+                navigate(to: HomeKey.id)
             } label: {
                 // 与上游行同一三槽网格：点槽 16 → 图标槽 40 → 间距 8 → 文字左缘 72；
                 // 应用标与各行上游图标同列中心、同 24pt 画布、垂直居中。
@@ -1105,10 +1404,10 @@ struct ContentView: View {
                         .fill(health.color)
                         .frame(width: 8, height: 8)
                         .frame(width: SidebarGrid.dotSlot, alignment: .center)
-                    AIOMMark(size: 24)
+                    AIOMMark(size: 28)
                         .frame(width: SidebarGrid.iconSlot, alignment: .center)
                     Color.clear.frame(width: SidebarGrid.textGap, height: 1)
-                    Text("AIO MCP Manager")
+                    Text(appDisplayName)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(selected == HomeKey.id ? Color.primary : Color.secondary)
                         .lineLimit(1)
@@ -1118,7 +1417,6 @@ struct ContentView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .keyboardShortcut("1", modifiers: .command)
             .help(health.helpText)
             .padding(.top, 8)
             .padding(.leading, 8)
@@ -1141,11 +1439,11 @@ struct ContentView: View {
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(Color.white)
                                 .frame(width: 28, height: 28)
-                                .background(Brand.blue, in: .circle)
+                                .background(controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55), in: .circle)
                                 .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5))
                         }
                         .buttonStyle(.plain)
-                        .help("添加 MCP")
+                        .help(T("add.help"))
                     }
                     // 三区块标题同网格：文字左缘 = 点槽 16 + 图标槽 40 + 间距 8（相对内容区）。
                     .padding(.leading, SidebarGrid.rowInset + SidebarGrid.dotSlot
@@ -1157,7 +1455,12 @@ struct ContentView: View {
                     }
                 }
             }
-            .scrollIndicators(.hidden)
+            // 上游列表必须保留最小高度：下游 IDE 面板是同一 VStack 里固定在底部的兄弟节点，
+            // 展开时它的增量高度会直接从 ScrollView 的份额里扣掉，尾部行（如第 8 项
+            // 「会话中枢」）就被裁掉半行；scrollIndicators(.hidden) 又去掉了唯一的溢出提示。
+            // 给一个最小高度后，空间不够时由 ScrollView 自身滚动承接，而不是把行裁掉。
+            .frame(minHeight: 120)
+            .scrollIndicators(.visible)
 
             // 底部固定：下游 IDE 查看 tab（只显示连接成功/有调用的下游）+ 语言切换。
             Divider().opacity(0.2)
@@ -1170,8 +1473,63 @@ struct ContentView: View {
             }
         }
         .padding(12)
-        .background(Color.clear)
+        // 侧栏改成不透明底色：避免系统 vibrancy 在分屏下持续重算模糊。
+        .background(Color(nsColor: .windowBackgroundColor))
         .navigationSplitViewColumnWidth(min: 264, ideal: 264, max: 264)
+    }
+
+    /// 工具栏圆钮：返回/首页/日志三颗同尺寸、同圆度、同材质，等距排列。
+    private func toolbarCircleButton(symbol: String, help: String,
+                                     dimmed: Bool = false,
+                                     action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 28, height: 28)
+                .background(Color.primary.opacity(0.08), in: .circle)
+                .opacity(dimmed ? 0.35 : 1)
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        // 三颗钮的 SF Symbol 默认辅助名都叫 Back，逐一改成语义名（返回/首页/日志）。
+        .accessibilityLabel(Text(help))
+    }
+
+    /// 统一导航入口：记录来源页，保证返回键按真实访问历史回退。
+    private func startTimers() {
+        stopTimers()
+        statusTimer = Timer(timeInterval: 2, repeats: true) { _ in refresh() }
+        logTimer = Timer(timeInterval: 3, repeats: true) { _ in refreshLogs() }
+        ideTimer = Timer(timeInterval: 1, repeats: true) { _ in
+            ideNow = Date()
+            refreshClientCalls()
+        }
+        // Timer(timeInterval:) 尚未加入 RunLoop；只注册一次 common，避免 scheduledTimer 后重复 add。
+        for timer in [statusTimer, logTimer, ideTimer].compactMap({ $0 }) {
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+
+    private func stopTimers() {
+        statusTimer?.invalidate(); statusTimer = nil
+        logTimer?.invalidate(); logTimer = nil
+        ideTimer?.invalidate(); ideTimer = nil
+    }
+
+    private func navigate(to target: String?) {
+        guard let target, target != selected else { return }
+        if let cur = selected { navHistory.append(cur) }
+        if navHistory.count > 50 { navHistory.removeFirst(navHistory.count - 50) }
+        selected = target
+    }
+
+    /// 返回上一来源页；无历史时回首页（启动直开详情等兜底）。
+    private func goBack() {
+        while let last = navHistory.popLast() {
+            if last != selected { selected = last; return }
+        }
+        if selected != HomeKey.id { selected = HomeKey.id }
     }
 
     private var health: HubHealth {
@@ -1183,10 +1541,12 @@ struct ContentView: View {
         // 用官方 NavigationStack + navigationDestination push 详情页，让系统生成原生返回键。
         // 日志页与上游详情页同级 push：宽度继承主窗口安全区，不再是窄条 sheet。
         NavigationStack {
-            HomeDashboard(status: status, health: health, logs: logs,
+            HomeDashboard(client: client, status: status, logs: logs, clientCalls: clientCalls,
                           connected: client.connected, lastError: client.lastError,
+                          refreshError: refreshError,
                           onRefresh: { done in refresh(completion: done) },
-                          onSelectUpstream: { selected = $0 })
+                          onRefreshLogs: { refreshLogs() },
+                          onSelectUpstream: { navigate(to: $0) })
                 .padding(.horizontal, 12).padding(.bottom, 12)
                 .navigationDestination(isPresented: Binding(
                     get: { selected != HomeKey.id && selected != nil },
@@ -1199,12 +1559,30 @@ struct ContentView: View {
                     } else if let name = selected,
                               let up = status?.upstreams.first(where: { $0.name == name }) {
                         UpstreamDetail(client: client, up: up, oauth: status?.oauth[name],
-                                       tools: groups[name] ?? [], socket: status?.socket ?? "",
+                                       tools: groups[name] ?? [],
                                        http: status?.http, logs: logs,
                                        globalMax: status?.global_max_concurrency,
-                                       onBack: { selected = HomeKey.id }, onChanged: { refresh() })
+                                       limitConcurrency: Binding(
+                                        get: { self.limitConcurrencyByUpstream[up.name] },
+                                        set: { self.limitConcurrencyByUpstream[up.name] = $0 }),
+                                       onChanged: { refresh() })
                             .padding(.horizontal, 12).padding(.bottom, 12)
                             .navigationBarBackButtonHidden(true)
+                    } else if let name = selected {
+                        // 选中项不在当前 status 列表里时不再静默空白：明确报错并可刷新。
+                        VStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 26))
+                                .foregroundStyle(.orange)
+                            Text(T("detail.missing", name))
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(T("detail.missing_hint"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button(T("refresh")) { refresh() }
+                                .buttonStyle(.glassProminent)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
         }
@@ -1214,10 +1592,9 @@ struct ContentView: View {
 
     private func sidebarUpstreamRow(_ up: UpstreamInfo) -> some View {
         let isSelected = selected == up.name
-        let navIdx = (status?.upstreams.firstIndex { $0.name == up.name } ?? 0) + 2
         let shape = RoundedRectangle(cornerRadius: Radii.window - 8, style: .continuous)
         return Button {
-            selected = up.name
+            navigate(to: up.name)
         } label: {
             HStack(alignment: .center, spacing: 0) {
                 // 严格三槽对齐：绿点槽 16 → 图标槽 40 → 间距 8 → 文字；全部同一中心线。
@@ -1226,7 +1603,6 @@ struct ContentView: View {
                     .frame(width: 8, height: 8)
                     .frame(width: SidebarGrid.dotSlot, alignment: .center)
                 UpstreamIcon(name: up.name)
-                    .frame(width: 32, height: 32)
                     .frame(width: SidebarGrid.iconSlot, alignment: .center)
                 Color.clear.frame(width: SidebarGrid.textGap, height: 1)
                 VStack(alignment: .leading, spacing: 4) {
@@ -1248,7 +1624,8 @@ struct ContentView: View {
             .padding(.vertical, 6)
             .background {
                 if isSelected {
-                    shape.glassEffect(.regular, in: shape)
+                    // 选中行用纯色高亮，不再叠玻璃模糊：侧栏每秒随状态重算，模糊太贵。
+                    shape.fill(Color.primary.opacity(0.09))
                 }
             }
             .overlay {
@@ -1259,8 +1636,7 @@ struct ContentView: View {
             .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .keyboardShortcut(KeyEquivalent(Character(String(navIdx))), modifiers: .command)
-        .help(T("upstream.help", up.displayLabel) + "（⌘\(navIdx)）")
+        .help(T("upstream.help", up.displayLabel))
     }
 
     private func sideTag(_ s: String, width: CGFloat) -> some View {
@@ -1270,27 +1646,42 @@ struct ContentView: View {
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .frame(width: width, height: 16)
-            .glassEffect(.regular, in: Capsule())
+            .background(Color.primary.opacity(0.07), in: Capsule())
     }
 
     private func langButton(_ l: AppLang) -> some View {
         Button {
             i18n.lang = l
         } label: {
-            HStack(spacing: 5) {
-                if i18n.lang == l {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 12, weight: .bold))
+            // 勾选图标用 overlay 画在文字左侧的固定槽位，不参与 HStack 排版：
+            // 否则当前语言的按钮会多出一个 12pt 图标把文字整体右移约 17pt，
+            // 两个按钮虽然等宽但文字不在同一位置，切换语言时文字还会左右跳动。
+            Text(l == .zh ? T("lang.zh") : T("lang.en"))
+                .font(.system(size: 14, weight: .medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(Color.primary.opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(alignment: .leading) {
+                    if i18n.lang == l {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .padding(.leading, 8)
+                    }
                 }
-                Text(l == .zh ? T("lang.zh") : T("lang.en"))
-                    .font(.system(size: 14, weight: .medium))
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .glassEffect(.regular, in: .rect(cornerRadius: 10))
         }
         .buttonStyle(.plain)
         .help(T("language"))
+    }
+
+    /// 把服务端返回的 error 字段整理成可展示的一行文本。
+    private func errorText(_ resp: [String: Any], fallback: String) -> String {
+        if let err = resp["error"] as? [String: Any] {
+            if let msg = err["message"] as? String, !msg.isEmpty { return msg }
+            if let code = err["code"] as? Int { return "\(fallback)（code \(code)）" }
+        }
+        if let msg = resp["error"] as? String, !msg.isEmpty { return msg }
+        return fallback
     }
 
     private func refresh(completion: (() -> Void)? = nil) {
@@ -1299,22 +1690,44 @@ struct ContentView: View {
         client.call("admin/status") { resp in
             defer { group.leave() }
             guard let result = resp["result"] as? [String: Any],
-                  let data = try? JSONSerialization.data(withJSONObject: result),
+                  let data = try? JSONSerialization.data(withJSONObject: result,
+                                                         options: [.sortedKeys]),
                   let decoded = try? JSONDecoder().decode(HubStatus.self, from: data)
-            else { return }
+            else {
+                // 取数失败不能静默：否则界面继续显示上一次的 PID / 工具数，
+                // 用户无法分辨「数据是旧的」还是「刚拉到的」。
+                self.refreshError = self.errorText(resp, fallback: T("hub.status_failed"))
+                return
+            }
+            self.refreshError = nil
+            // sortedKeys 保证同内容同字节；内容不变就不触发视图重算。
+            let key = data.base64EncodedString()
+            guard key != lastStatusKey else { return }
+            lastStatusKey = key
             status = decoded
         }
         group.enter()
         client.call("admin/tools") { resp in
             defer { group.leave() }
             guard let result = resp["result"] as? [String: Any],
-                  let raw = result["groups"] as? [String: [[String: Any]]]
-            else { return }
+                  let raw = result["groups"] as? [String: [[String: Any]]],
+                  let data = try? JSONSerialization.data(withJSONObject: result,
+                                                         options: [.sortedKeys])
+            else {
+                self.refreshError = self.errorText(resp, fallback: T("hub.tools_failed"))
+                return
+            }
+            let key = data.base64EncodedString()
+            guard key != lastToolsKey else { return }
+            lastToolsKey = key
             var out: [String: [ToolItem]] = [:]
             for (k, arr) in raw {
                 out[k] = arr.compactMap { d in
                     guard let n = d["name"] as? String else { return nil }
-                    return ToolItem(name: n, description: d["description"] as? String ?? "")
+                    return ToolItem(name: n, description: d["description"] as? String ?? "",
+                                    enabled: d["enabled"] as? Bool,
+                                    effectiveLimit: (d["effective_limit"] as? NSNumber)?.intValue,
+                                    configuredLimit: (d["configured_limit"] as? NSNumber)?.intValue)
                 }
             }
             groups = out
@@ -1322,17 +1735,94 @@ struct ContentView: View {
         group.notify(queue: .main) { completion?() }
     }
 
+    /// 低频轻量刷新：只读下游调用索引（增量），供 IDE 面板 1 秒级排序使用。
+    private func refreshClientCalls() {
+        DispatchQueue.global(qos: .utility).async {
+            let calls = LogTail.readClientCalls()
+            DispatchQueue.main.async {
+                if calls.count != clientCalls.count || calls.last?.epoch != clientCalls.last?.epoch {
+                    clientCalls = calls
+                }
+            }
+        }
+    }
+
     private func refreshLogs() {
         DispatchQueue.global(qos: .utility).async {
             let parsed = LogTail.read()
+            let calls = LogTail.readClientCalls()
             DispatchQueue.main.async {
                 if parsed.count != logs.count || parsed.last?.id != logs.last?.id {
                     logs = parsed
+                }
+                if calls.count != clientCalls.count || calls.last?.epoch != clientCalls.last?.epoch {
+                    clientCalls = calls
                 }
             }
         }
     }
 }
+
+/// 依附在视图里的窗口绑定探针：视图挂进窗口时立刻回调，
+/// 保证 WindowSizeNormalizer 不再错过绑定时机。
+private final class WindowBindingProxy: NSView {
+    var onWindowChange: ((NSWindow) -> Void)?
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let window { onWindowChange?(window) }
+    }
+}
+
+/// 退出全屏/分屏后把窗口回落到最小尺寸；启动时不强制改用户已保存的尺寸。
+private struct WindowSizeNormalizer: NSViewRepresentable {
+    final class Coordinator: NSObject {
+        weak var window: NSWindow?
+        weak var proxy: WindowBindingProxy?
+        private var observing: NSWindow?
+
+        /// 绑定到具体窗口（幂等）：注册退出全屏观察者，并在贴满屏幕时回落。
+        func bind(_ window: NSWindow) {
+            guard observing !== window else { return }
+            if let observing {
+                NotificationCenter.default.removeObserver(
+                    self, name: NSWindow.didExitFullScreenNotification, object: observing)
+            }
+            self.window = window
+            observing = window
+            // 不在启动时按“高度接近屏幕”重置窗口。大屏上用户手动拉高的普通窗口
+            // 也会满足这个条件；只有真正收到 didExitFullScreen 才回落到最小尺寸。
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(Coordinator.exitFullScreen(_:)),
+                name: NSWindow.didExitFullScreenNotification,
+                object: window)
+        }
+
+        @objc func exitFullScreen(_ note: Notification) {
+            window?.setContentSize(NSSize(width: 1100, height: 760))
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        // 视图挂进窗口的时刻不确定：用 viewDidMoveToWindow 触发一次。
+        // 原实现在 DispatchQueue.main.async 里取 view.window，取不到就直接 return，
+        // 之后再也不会注册 didExitFullScreen 观察者 → 退出全屏/分屏后不回落。
+        let proxy = WindowBindingProxy()
+        proxy.onWindowChange = { window in
+            context.coordinator.bind(window)
+        }
+        view.addSubview(proxy)
+        context.coordinator.proxy = proxy
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+// MARK: - 全局路由键与输入框判定
 
 enum HomeKey {
     static let id = "__home__"
@@ -1342,49 +1832,90 @@ enum LogsKey {
     static let id = "__logs__"
 }
 
-/// 输入框编辑态判定：第一响应者是文本视图时，自定义快捷键一律让行，不抢占文字输入。
-func textIsEditing() -> Bool {
-    NSApp.keyWindow?.firstResponder is NSTextView
+/// 本应用自身的 MCP 客户端标识：不写进下游 IDE 列表，也不参与下游统计。
+func isOwnClientName(_ name: String) -> Bool {
+    let n = name.lowercased()
+    return n.contains("aio-mcp") || n.contains("aiomcp") || n.contains("aio mcp")
 }
 
 // MARK: - Home dashboard
 
 struct HomeDashboard: View {
+    @Environment(\.controlActiveState) private var controlActiveState
+    let client: HubClient
     let status: HubStatus?
-    let health: HubHealth
     let logs: [LogEvent]
+    let clientCalls: [LogTail.ClientCall]
     let connected: Bool
     let lastError: String?
+    // 管理面取数失败的提示（ContentView 的 admin/status / admin/tools 失败时非空）。
+    let refreshError: String?
     let onRefresh: (@escaping () -> Void) -> Void
+    // 点刷新时同步刷新日志表（否则要等 3 秒定时器）。
+    let onRefreshLogs: () -> Void
     let onSelectUpstream: (String) -> Void
 
-    @State private var copiedId: String?
-    @State private var copiedAll = false
     @State private var issueLabelIsCopy = false   // 点异常卡：「异常」动画变「复制」
     // 日志浏览器筛选：结果 all/ok/failed（与行状态 callState 同值域）、上游 all/内部名/native、
     // 窗口秒数（0=全部，默认全部，不再默认时间窗）。
     @State private var resultFilter = "all"
     @State private var upstreamFilter = "all"
-    @State private var toolFilter = "all"       // 工具名筛选：all / 具体工具名
-    @State private var slowFilter = "all"       // 耗时筛选：all / slow(>100ms) / fast(<=100ms)
+    @State private var clientFilter = "all"
     @State private var logWindow: Int = 0
-    // 键盘：↑/↓ 选中行、Enter 打开该上游、⌘C 复制选中条、⌘F 聚焦筛选。
+    // 鼠标点选行只保留选中底色。
     @State private var selectedCallId: String?
-    @FocusState private var filterFocus: Bool
-    @FocusState private var pageFocus: Bool
-    // 刷新按钮旋转：刷新期间持续转，完成/失败后停。
-    @State private var spinning = false
-    @State private var spinAngle: Double = 0
-    // 调用表列宽（锁定）：结果 / 时间 / 上游 / 耗时；工具列随窗口宽度自适应（复制列已删）。
-    private let colResult: CGFloat = 44
-    private let colTime: CGFloat = 56
-    private let colUpstream: CGFloat = 170
-    private let colDuration: CGFloat = 52
-
-    private var filterActive: Bool {
-        resultFilter != "all" || upstreamFilter != "all" || toolFilter != "all"
-            || slowFilter != "all" || logWindow != 0
+    @State private var taskNotice = ""
+    // 刷新按钮：环状对称旋转，最多 0.9 秒即停，不等慢请求。
+    @State private var refreshing = false
+    // 旋转起始时刻：TimelineView 按 (now - spinStart) 算角度，匀速无循环接缝。
+    @State private var spinStart = Date()
+    // 刷新代次：旧一轮的兜底计时不会停掉新一轮动画。
+    @State private var refreshGeneration = 0
+    // 六列共用同一把尺子：窗口变宽变窄都按 32/19/9/10/18/12 分配，
+    // 表头与数据行使用完全相同的宽度、间距和水平内距，避免上下错位。
+    private struct CallColumns {
+        let tool: CGFloat
+        let client: CGFloat
+        let result: CGFloat
+        let time: CGFloat
+        let upstream: CGFloat
+        let duration: CGFloat
+        let spacing: CGFloat = 8
+        let horizontalPadding: CGFloat = 4
     }
+
+    private func callColumns(_ width: CGFloat) -> CallColumns {
+        let ratios: [CGFloat] = [0.32, 0.19, 0.09, 0.10, 0.18, 0.12]
+        let available = max(0, width - 5 * 8 - 2 * 4)
+        let widths = ratios.map { floor(available * $0) }
+        return CallColumns(tool: widths[0], client: widths[1], result: widths[2],
+                           time: widths[3], upstream: widths[4], duration: widths[5])
+    }
+
+    private func clientLabel(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty, raw != "unknown" else { return T("client.unknown") }
+        return ideDisplayName(raw)
+    }
+
+    private var selectedClientLabel: String {
+        if clientFilter == "__unknown__" { return T("client.unknown") }
+        if let hit = knownClients.first(where: { $0.key == clientFilter }) { return hit.label }
+        return clientLabel(clientFilter)
+    }
+
+    private var knownClients: [(key: String, label: String)] {
+        // 与侧栏共用 32MB 调用索引，避免旧客户端离开首页日志尾部后从筛选菜单消失。
+        var byKey: [String: String] = [:]
+        for call in clientCalls {
+            guard isDownstreamClient(call.client) else { continue }
+            let key = ideKey(call.client) ?? call.client
+            guard key != "unknown" else { continue }
+            byKey[key] = clientLabel(call.client)
+        }
+        return byKey.map { ($0.key, $0.value) }
+            .sorted { $0.label < $1.label }
+    }
+
 
     private var currentNames: Set<String> {
         Set((status?.upstreams ?? []).map { normUpstream($0.name) })
@@ -1415,12 +1946,13 @@ struct HomeDashboard: View {
                     return false
                 }
             }
-            if toolFilter != "all" && (e.tool ?? e.event) != toolFilter { return false }
-            if slowFilter == "slow" {
-                guard let d = e.durationMs, d > 100 else { return false }
-            }
-            if slowFilter == "fast" {
-                guard let d = e.durationMs, d <= 100 else { return false }
+            if clientFilter != "all" {
+                let raw = e.clientName?.isEmpty == false ? e.clientName! : "unknown"
+                if clientFilter == "__unknown__" {
+                    guard raw.lowercased() == "unknown" || ideKey(raw) == "unknown" else { return false }
+                } else {
+                    guard ideKey(raw) == clientFilter || raw == clientFilter else { return false }
+                }
             }
             switch resultFilter {
             case "failed": return callState(e) == .failed
@@ -1430,66 +1962,29 @@ struct HomeDashboard: View {
         }.suffix(200).reversed())
     }
 
-    /// 工具筛选选项：只受时间窗约束，不受其它筛选影响（避免选中后选项塌缩成一个）。
-    private var toolOptions: [String] {
-        let cutoff = logWindow > 0 ? Date().timeIntervalSince1970 - Double(logWindow) : 0
-        return Array(Set(logs.filter { $0.epoch >= cutoff && belongsHere($0) }
-            .map { $0.tool ?? $0.event })).sorted()
-    }
 
     private var issues: [LogEvent] {
+        // 完整窗口结果用于计数与复制；展示层不截断，避免数字停在 50。
         Array(logs.filter {
             $0.isIssue && $0.epoch > recentCutoff && belongsHere($0)
-        }.suffix(50).reversed())
+        }.reversed())
     }
-    /// 近 30min 累计（不受筛选条影响）：排队入队次数 / 开始执行次数 / 异常数。
-    private var windowLogs: [LogEvent] {
-        logs.filter { $0.epoch > 0 && $0.epoch > recentCutoff && belongsHere($0) }
+    // 排队/执行数取服务端实时 qlen/active，并包含 process 伪上游。
+    private var queued: Int {
+        (status?.upstreams.reduce(0) { $0 + $1.qlen } ?? 0) + (status?.process_qlen ?? 0)
     }
-    // 排队/执行数取服务端实时 qlen/active（不是日志累计入队次数，后者会显示已消化的历史排队）。
-    private var queued: Int { status?.upstreams.reduce(0) { $0 + $1.qlen } ?? 0 }
-    private var running: Int { status?.upstreams.reduce(0) { $0 + $1.active } ?? 0 }
-    private var readyCount: Int {
-        status?.upstreams.filter { $0.enabled && $0.ready }.count ?? 0
+    private var running: Int {
+        (status?.upstreams.reduce(0) { $0 + $1.active } ?? 0) + (status?.process_active ?? 0)
     }
     private var rate: String {
         // 成功率与「最近工具调用」列表同口径：列表内全部 tool_call（含 admin/__qa），
         // 有记录即按 成功数/总数 显示；仅列表内确无任何调用时才显示占位符。
-        let measured = calls.filter { $0.event == "tool_call" }
+        let measured = calls.filter {
+            $0.event == "tool_call" && $0.status != "queued" && $0.state != "pending"
+        }
         guard !measured.isEmpty else { return "—" }
         let ok = measured.filter { $0.ok == true }.count
         return "\(Int((Double(ok) / Double(measured.count) * 100).rounded()))%"
-    }
-    private var lastEpoch: Double { logs.last?.epoch ?? 0 }
-
-    /// 单条复制文本（⌘C / Enter 回退），不提供「复制全部」入口。
-    private func callLine(_ c: LogEvent) -> String {
-        var parts = [clockText(c.epoch), c.tool ?? "—", c.upstream ?? "native",
-                     durationText(c.durationMs), callStateText(c)]
-        if let code = c.errorCode { parts.append(code) }
-        if let err = c.error { parts.append(err) }
-        return parts.joined(separator: " · ")
-    }
-
-    private func moveCallSelection(_ delta: Int) {
-        guard !calls.isEmpty else { return }
-        guard let cur = selectedCallId, let idx = calls.firstIndex(where: { $0.id == cur }) else {
-            selectedCallId = calls[0].id
-            return
-        }
-        let next = min(max(0, idx + delta), calls.count - 1)
-        selectedCallId = calls[next].id
-    }
-
-    private func activateCallSelection() {
-        guard let cur = selectedCallId,
-              let c = calls.first(where: { $0.id == cur }) else { return }
-        if let up = c.upstream,
-           let match = status?.upstreams.first(where: { normUpstream($0.name) == normUpstream(up) }) {
-            onSelectUpstream(match.name)
-        } else {
-            copyText(callLine(c))
-        }
     }
 
     var body: some View {
@@ -1502,52 +1997,14 @@ struct HomeDashboard: View {
                 .frame(maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        // 页面根可聚焦：SwiftUI onKeyPress 需要焦点链才收键（无焦点时按键全部丢失，实测）；
-        // onAppear 与任意点击手势都补回焦点，保证各页快捷键可用。
-        .focusable()
-        .focusEffectDisabled()
-        .focused($pageFocus)
-        .defaultFocus($pageFocus, true)
-        .onAppear {
-            DispatchQueue.main.async { pageFocus = true }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            pageFocus = true
-        }
-        .onChange(of: selectedCallId) { _, _ in
-            if !textIsEditing() { pageFocus = true }
-        }
-        // 主页快捷键：⌘F 聚焦筛选、⌘C 复制选中条、↑/↓ 选中、Enter 打开该上游。
-        .onKeyPress(phases: .down) { press in
-            guard !textIsEditing() else { return .ignored }
-            if press.modifiers == .command {
-                switch press.characters {
-                case "f": filterFocus = true; return .handled
-                case "c":
-                    guard let cur = selectedCallId,
-                          let c = calls.first(where: { $0.id == cur }) else { return .ignored }
-                    copyText(callLine(c)); return .handled
-                default: return .ignored
-                }
-            }
-            if press.modifiers.isEmpty {
-                switch press.key {
-                case .upArrow: moveCallSelection(-1); return .handled
-                case .downArrow: moveCallSelection(1); return .handled
-                case .return: activateCallSelection(); return .handled
-                default: return .ignored
-                }
-            }
-            return .ignored
-        }
     }
 
     private var header: some View {
         HStack(alignment: .center, spacing: 16) {
             // 左侧：AIO 标 + 标题（绿点已去掉，健康色由侧栏标题承载）。
             HStack(spacing: 10) {
-                AIOMMark(size: 32)
-                Text("AIO MCP Manager")
+                AIOMMark(size: 30)
+                Text(appDisplayName)
                     .font(.system(size: 26, weight: .semibold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
@@ -1570,38 +2027,76 @@ struct HomeDashboard: View {
                 if !connected, let lastError {
                     Text(lastError).font(.caption2).foregroundStyle(.red)
                 }
+                if let refreshError {
+                    Text(refreshError).font(.caption2).foregroundStyle(.orange)
+                }
             }
             .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-            // 刷新按钮置于 header 最右侧：品牌蓝圆钮，刷新期间图标持续旋转，完成/失败后停。
+            // 刷新按钮：白色圆环匀速旋转（中心对称），0.9 秒封顶，慢请求也不长转。
             Button {
-                guard !spinning else { return }
-                spinning = true
-                withAnimation(.linear(duration: 0.8).repeatForever(autoreverses: false)) {
-                    spinAngle = 360
+                guard !refreshing else { return }
+                refreshGeneration += 1
+                let gen = refreshGeneration
+                spinStart = Date()
+                refreshing = true
+                // 点「刷新」必须同时刷新调用表：原实现只走 refresh()，
+                // 「最近工具调用」要等 3 秒定时器才更新，用户点完看不到表格变化，
+                // 容易误判刷新无效。
+                onRefreshLogs()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                    finishRefresh(gen: gen)
                 }
                 onRefresh {
-                    // completion 在两个 admin 请求都返回（含超时兜底）后触发；最短旋转 0.35s 保证可见。
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        spinning = false
-                        withAnimation(.easeOut(duration: 0.2)) { spinAngle = 0 }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        finishRefresh(gen: gen)
                     }
                 }
             } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.white)
-                    .rotationEffect(.degrees(spinAngle))
-                    .frame(width: 28, height: 28)
-                    .background(Brand.blue, in: .capsule)
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5))
+                ZStack {
+                    // 圆环只在刷新期间存在于视图树；移除即停转，不会隐藏后继续重绘。
+                    if refreshing {
+                        // 旋转由 TimelineView 按时间戳直接算角度：匀速、无循环接缝。
+                        // 旧实现用 withAnimation(.linear.repeatForever) 把 spinAngle 0→360，
+                        // 但 0° 与 360° 视觉等价，repeatForever 在循环边界走最短路径（0 位移），
+                        // 每圈到顶部就顿一下；外层 .animation(value:refreshing) 的隐式事务
+                        // 还会在起止时干扰旋转——这就是「刷新动画不连续」的根因。
+                        // 现按经过时间 mod 周期取角，逐帧连续，不再依赖 repeatForever。
+                        TimelineView(.animation) { context in
+                            let elapsed = context.date.timeIntervalSince(spinStart)
+                            let angle = (elapsed / 0.7).truncatingRemainder(dividingBy: 1) * 360
+                            Circle()
+                                .trim(from: 0, to: 0.25)
+                                .stroke(Color.white,
+                                        style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                .frame(width: 14, height: 14)
+                                .rotationEffect(.degrees(angle))
+                        }
+                        .transition(.opacity)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .transition(.opacity)
+                    }
+                }
+                .animation(.easeInOut(duration: 0.16), value: refreshing)
+                .frame(width: 16, height: 16)
+                .frame(width: 28, height: 28)
+                .background(controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55), in: .circle)
             }
             .buttonStyle(.plain)
-            .keyboardShortcut("r", modifiers: .command)
-            .help(T("refresh") + "（⌘R）")
+            .help(T("refresh"))
         }
         .padding(14)
         .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
-        .glassCard(Radii.card, raised: true)
+        .glassCard(Radii.card)
+    }
+
+    /// 结束本轮刷新：移除圆环即停转（TimelineView 随视图移除而停，无残留重绘）。
+    /// 角度由时间戳驱动，不再需要无动画事务归零。
+    private func finishRefresh(gen: Int) {
+        guard gen == refreshGeneration else { return }
+        refreshing = false
     }
 
     private var metrics: some View {
@@ -1622,7 +2117,7 @@ struct HomeDashboard: View {
                     Image(systemName: issueLabelIsCopy ? "doc.on.doc" : "exclamationmark.triangle.fill")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(issueLabelIsCopy ? Color.secondary : Color.red)
-                    Text(issueLabelIsCopy ? "复制" : T("metric.issues"))
+                    Text(issueLabelIsCopy ? T("copy") : T("metric.issues"))
                         .font(.system(size: 15, weight: .semibold))
                         .lineLimit(1).minimumScaleFactor(0.6)
                         .animation(.easeInOut(duration: 0.18), value: issueLabelIsCopy)
@@ -1650,127 +2145,15 @@ struct HomeDashboard: View {
 
     private func metric(_ title: String, _ value: String,
                         _ icon: String, _ tint: Color) -> some View {
-        // 数值居中于左半、图标+标签居中于右半。
-        HStack(spacing: 0) {
-            Text(value)
-                .font(.system(size: 28, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(tint)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .frame(maxWidth: .infinity, alignment: .center)
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(tint)
-                Text(title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
-        }
-        .frame(maxWidth: .infinity, minHeight: 74)
-        .padding(.horizontal, 8)
-        .glassCard(18)
+        // 数值居中于左半、图标+标签居中于右半（内容与详情页统计卡共用）。
+        StatTileContent(value: value, label: title, icon: icon, tint: tint)
+            .glassCard(18)
     }
 
-    private func upstreamCard(cols: Int) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(T("upstream.status")).font(.system(size: 15, weight: .semibold))
-                Spacer()
-                Text(T("upstream.ready_ratio", readyCount, status?.upstreams.count ?? 0))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            ScrollView {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12),
-                                         count: cols),
-                          spacing: 10) {
-                    ForEach(status?.upstreams ?? []) { up in
-                        upstreamTile(up)
-                    }
-                }
-                .padding(.bottom, 4)
-            }
-            .frame(height: upstreamGridHeight(cols: cols))
-            .scrollIndicators(.hidden)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(Radii.card)
-    }
 
-    private func upstreamGridHeight(cols: Int) -> CGFloat {
-        let count = status?.upstreams.count ?? 0
-        let rows = max(1, Int(ceil(Double(count) / Double(max(1, cols)))))
-        let cap: CGFloat = cols >= 4 ? 200 : (cols == 3 ? 240 : 140)
-        return min(cap, CGFloat(rows) * 78)
-    }
 
-    private func upstreamTile(_ up: UpstreamInfo) -> some View {
-        let state = upstreamState(up)
-        return Button {
-            onSelectUpstream(up.name)
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(state.color)
-                        .frame(width: 8, height: 8)
-                    Text(up.displayLabel)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Text(state.label)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(state.color)
-                }
-                HStack(spacing: 8) {
-                    countPill(T("upstream.queue", up.qlen),
-                              tint: up.qlen > 0 ? .orange : .secondary)
-                    countPill(T("upstream.active", up.active),
-                              tint: up.active > 0 ? .green : .secondary)
-                    Spacer()
-                    Text(T("upstream.tools", up.tools))
-                        .font(.caption2).foregroundStyle(.tertiary)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(T("upstream.help", up.displayLabel))
-        .softTile(Radii.tile)
-    }
 
-    private func upstreamState(_ up: UpstreamInfo) -> UpstreamState {
-        if !up.enabled { return .off }
-        let now = Date().timeIntervalSince1970
-        let mine = logs.filter {
-            normUpstream($0.upstream ?? "") == normUpstream(up.name)
-                && $0.epoch > 0 && now - $0.epoch <= Health.recentWindow
-        }
-        if !up.ready || mine.contains(where: Health.isError)
-            || mine.contains(where: Health.isDown) {
-            return .failed
-        }
-        if up.qlen > 0 || up.active > 0 { return .busy }
-        return .idle
-    }
 
-    private func countPill(_ text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .medium, design: .rounded))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Color.primary.opacity(0.05), in: Capsule())
-    }
 
     /// 原生菜单项：系统 Button（hover 由系统高亮），选中项带官方勾标记，文字左对齐。
     private func menuItem(_ title: String, selected: Bool,
@@ -1787,8 +2170,8 @@ struct HomeDashboard: View {
         }
     }
 
-    /// 筛选胶囊（上一版样式回退）：蓝色玻璃胶囊 + 白字、内容自适应宽但统一高度 28、
-    /// 统一水平/垂直内距与文字居中；选中态加粗区分。值域映射保持修好的 callState 口径。
+    /// 筛选胶囊：未生效（All）时是中性玻璃，不常驻蓝底；
+    /// 只有选中了具体筛选值（active）才用蓝底白字提示「该筛选正在生效」。
     @ViewBuilder
     private func filterMenu<Content: View>(_ label: String, value: String,
                                           active: Bool,
@@ -1801,12 +2184,15 @@ struct HomeDashboard: View {
                 Text(value).lineLimit(1).truncationMode(.middle)
             }
             .font(.system(size: 12, weight: active ? .semibold : .medium))
-            .foregroundStyle(Color.white)
+            .foregroundStyle(active ? Color.white : Color.primary)
             .lineLimit(1)
             .padding(.horizontal, 11)
             .frame(height: 28)
-            .background(Brand.blue, in: .capsule)
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5))
+            .background(active ? (controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55))
+                        : Color.primary.opacity(0.07), in: .capsule)
+            .overlay(Capsule().strokeBorder(active ? Color.white.opacity(0.22)
+                                                   : Color.primary.opacity(0.10),
+                                            lineWidth: 0.5))
         }
         .buttonStyle(.plain)
         // 不用 .borderlessButton：该样式把 label 渲染成无边框accent色文字并吞掉玻璃胶囊背景
@@ -1821,14 +2207,17 @@ struct HomeDashboard: View {
             HStack(spacing: 6) {
                 Text(T("calls.title"))
                     .font(.system(size: 15, weight: .semibold))
+                if !taskNotice.isEmpty {
+                    Text(taskNotice)
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.tail)
+                }
                 Spacer()
-                Text(T("calls.autofollow", calls.count))
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .help(T("calls.select_help"))
             }
-            // 横向筛选条（上一版胶囊样式）：最左「过滤条件」分组标签 + 5 个蓝玻璃胶囊维度。
-            HStack(spacing: 6) {
-                Text(T("filter.conditions") + "：")
+            // 横向筛选条：Time / Result / Upstream / Downstream。
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                Text(T("filter.conditions") + T("label_colon"))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .padding(.trailing, 4)
@@ -1839,8 +2228,6 @@ struct HomeDashboard: View {
                                  selected: logWindow == sec) { logWindow = sec }
                     }
                 }
-                .focused($filterFocus)
-                .help(T("filter.focus_help"))
                 filterMenu(T("filter.result"), value: resultFilter == "all" ? T("filter.all")
                                     : (resultFilter == "ok" ? T("result.ok") : T("result.fail")),
                            active: resultFilter != "all") {
@@ -1858,55 +2245,68 @@ struct HomeDashboard: View {
                         menuItem(up.displayLabel, selected: upstreamFilter == up.name) { upstreamFilter = up.name }
                     }
                 }
-                filterMenu(T("filter.tool"), value: toolFilter == "all" ? T("filter.all") : toolFilter,
-                           active: toolFilter != "all") {
-                    menuItem(T("filter.all"), selected: toolFilter == "all") { toolFilter = "all" }
-                    ForEach(toolOptions, id: \.self) { t in
-                        menuItem(t, selected: toolFilter == t) { toolFilter = t }
+                filterMenu(T("filter.client"), value: clientFilter == "all" ? T("filter.all")
+                                    : selectedClientLabel,
+                           active: clientFilter != "all") {
+                    menuItem(T("filter.all"), selected: clientFilter == "all") { clientFilter = "all" }
+                    menuItem(T("client.unknown"), selected: clientFilter == "__unknown__") { clientFilter = "__unknown__" }
+                    ForEach(knownClients.filter { $0.key != "unknown" }, id: \.key) { item in
+                        menuItem(item.label, selected: clientFilter == item.key) {
+                            clientFilter = item.key
+                        }
                     }
                 }
-                filterMenu(T("filter.duration"), value: slowFilter == "all" ? T("filter.all")
-                                    : (slowFilter == "slow" ? T("filter.slow") : T("filter.fast")),
-                           active: slowFilter != "all") {
-                    menuItem(T("filter.all"), selected: slowFilter == "all") { slowFilter = "all" }
-                    menuItem(T("filter.slow"), selected: slowFilter == "slow") { slowFilter = "slow" }
-                    menuItem(T("filter.fast"), selected: slowFilter == "fast") { slowFilter = "fast" }
                 }
             }
-            // 表头：与数据行同列同基准；工具左对齐、耗时右对齐，其余列宽锁定（复制列已删）。
-            HStack(spacing: 6) {
-                Text(T("col.tool")).frame(maxWidth: .infinity, alignment: .leading)
-                Text(T("col.result")).frame(width: colResult, alignment: .center)
-                Text(T("col.time")).frame(width: colTime, alignment: .center)
-                Text(T("col.upstream")).frame(width: colUpstream, alignment: .center)
-                Text(T("col.duration")).frame(width: colDuration, alignment: .trailing)
-            }
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(.tertiary)
+            .scrollIndicators(.hidden)
 
-            Divider().opacity(0.25)
+            GeometryReader { geo in
+                let cols = callColumns(geo.size.width)
+                VStack(spacing: 6) {
+                    // 表头与数据行共用同一组比例列。
+                    HStack(spacing: cols.spacing) {
+                        Text(T("col.tool")).frame(width: cols.tool, alignment: .leading)
+                        Text(T("col.client")).frame(width: cols.client, alignment: .leading)
+                        Text(T("col.result")).frame(width: cols.result, alignment: .center)
+                        Text(T("col.time")).frame(width: cols.time, alignment: .center)
+                        Text(T("col.upstream")).frame(width: cols.upstream, alignment: .leading)
+                        Text(T("col.duration")).frame(width: cols.duration, alignment: .trailing)
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, cols.horizontalPadding)
 
-            if calls.isEmpty {
-                emptyState(T("calls.empty"))
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(calls) { c in
-                                callRow(c).id(c.id)
+                    Divider().opacity(0.25)
+
+                    if calls.isEmpty {
+                        emptyState(T("calls.empty"))
+                    } else {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 0) {
+                                    ForEach(calls) { c in
+                                        callRow(c, columns: cols).id(c.id)
+                                    }
+                                    Color.clear.frame(height: 1).id("calls-bottom")
+                                }
+                                .padding(.bottom, 8)
                             }
-                            Color.clear.frame(height: 1).id("calls-bottom")
-                        }
-                        .padding(.bottom, 8)
-                    }
-                    .frame(maxHeight: .infinity)
-                    .scrollIndicators(.hidden)
-                    .onChange(of: calls.count) { _, _ in
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            proxy.scrollTo("calls-bottom", anchor: .bottom)
+                            .scrollIndicators(.hidden)
+                            .onChange(of: calls.count) { _, _ in
+                                // calls 是「新→旧」倒序（见 calls 计算处的 .reversed()），
+                                // 最新一条在列表顶部。原先滚到 "calls-bottom"（ForEach 之后、
+                                // 即最旧一端），每来一条新调用就把用户甩到最旧记录。
+                                // 正确做法：滚到顶部（最新一条）。
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    if let top = calls.first {
+                                        proxy.scrollTo(top.id, anchor: .top)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
         .padding(20)
@@ -1916,22 +2316,30 @@ struct HomeDashboard: View {
     }
 
     private enum CallState {
-        case ok, queued, running, failed, info
+        case ok, queued, running, timeout, failed, info
     }
 
     // 行状态按事件类型映射（JSONL 实测：queue_enqueue/queue_start/process_wait/log/tool_error
     // 均无 status/ok 字段），与「结果」筛选共用同一值域。
     private func callState(_ c: LogEvent) -> CallState {
-        if c.ok == false || c.status == "error" { return .failed }
         switch c.event {
-        case "tool_error", "call_reject", "queue_error": return .failed
         case "queue_enqueue": return .queued
-        case "queue_start", "process_wait": return .running
+        case "queue_start": return .running
+        case "process_wait":
+            if c.state == "error" || c.state == "cancelled" || c.resultIsError == true {
+                return .failed
+            }
+            if c.state == "queued" { return .queued }
+            if c.state == "running" || c.finished != true { return .running }
+            return .ok
         case "log": return .info
+        case "tool_error", "call_reject", "queue_error": return .failed
         default: break
         }
-        if c.status == "queued" { return .queued }
+        if c.status == "timeout_pending" || c.state == "timeout_pending" { return .timeout }
+        if c.status == "queued" || c.state == "pending" { return .queued }
         if c.status == "running" { return .running }
+        if c.ok == false || c.status == "error" { return .failed }
         return .ok
     }
 
@@ -1942,6 +2350,7 @@ struct HomeDashboard: View {
             if let n = c.queueLen { return T("call.queued_n", n) }
             return T("call.queued")
         case .running: return T("call.running")
+        case .timeout: return T("call.timeout_pending")
         case .failed: return T("call.failed")
         case .info: return T("call.info")
         }
@@ -1951,141 +2360,95 @@ struct HomeDashboard: View {
         switch callState(c) {
         case .ok: return .green
         case .queued, .running: return .yellow
+        case .timeout: return .orange
         case .failed: return .red
         case .info: return .secondary
         }
     }
 
-    private func callRow(_ c: LogEvent) -> some View {
-        // 单行五列：工具 / 结果 / 时间 / 上游 / 耗时，与表头同宽同基准（复制按钮已删）。
-        // 点击/↑↓ 选中：品牌蓝浅底高亮；⌘C 复制选中条，Enter 打开该上游。
+    private func fetchTaskResult(_ ticket: Int) {
+        taskNotice = T("call.fetch_result")
+        // 原生工具走 MCP 协议；直接调用方法名会被 JSON-RPC 层判为 unsupported。
+        let args: [String: Any] = ["ticket": ticket, "offset": 0]
+        client.call("tools/call", ["name": "aio_task_result", "arguments": args]) { resp in
+            if let err = resp["error"] as? [String: Any],
+               let message = err["message"] as? String {
+                taskNotice = message
+                return
+            }
+            guard let result = resp["result"] as? [String: Any],
+                  let content = result["content"] as? [[String: Any]] else {
+                taskNotice = T("call.result_not_ready", ticket)
+                return
+            }
+            let text = content.compactMap { $0["text"] as? String }.joined(separator: "\n")
+            let structured = result["structuredContent"] as? [String: Any]
+            let isError = (result["isError"] as? Bool)
+                ?? (structured?["ok"] as? Bool == false)
+            if isError == true || text.isEmpty {
+                taskNotice = text.isEmpty ? T("call.result_not_ready", ticket) : text
+                return
+            }
+            copyText(text)
+            taskNotice = T("call.result_copied", ticket)
+        }
+    }
+
+    private func callRow(_ c: LogEvent, columns: CallColumns) -> some View {
+        // 六列：工具 / 下游 / 结果 / 时间 / 上游 / 耗时。
         let isSelected = selectedCallId == c.id
-        return HStack(spacing: 6) {
+        return HStack(spacing: columns.spacing) {
             Text(c.tool ?? c.event)
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text(callStateText(c))
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(callStateColor(c))
-                .lineLimit(1).minimumScaleFactor(0.8)
-                .frame(width: colResult, alignment: .center)
+                .frame(width: columns.tool, alignment: .leading)
+            Text(clientLabel(c.clientName))
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle)
+                .frame(width: columns.client, alignment: .leading)
+            if callState(c) == .timeout, let ticket = c.ticket {
+                Button { fetchTaskResult(ticket) } label: {
+                    Text(T("call.fetch_result"))
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.orange)
+                .frame(width: columns.result, alignment: .center)
+                .help(T("call.fetch_result_help", ticket))
+            } else {
+                Text(callStateText(c))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(callStateColor(c))
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .frame(width: columns.result, alignment: .center)
+            }
             Text(clockText(c.epoch))
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(width: colTime, alignment: .center)
+                .frame(width: columns.time, alignment: .center)
             Text(c.upstream ?? "native")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.middle)
-                .frame(width: colUpstream, alignment: .center)
+                .frame(width: columns.upstream, alignment: .leading)
             Text(durationText(c.durationMs))
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(width: colDuration, alignment: .trailing)
+                .frame(width: columns.duration, alignment: .trailing)
         }
         .padding(.vertical, 3)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, columns.horizontalPadding)
         .background(isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture { selectedCallId = c.id }
     }
 
-    private var issuesCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(T("issues.title")).font(.system(size: 15, weight: .semibold))
-                Text("\(issues.count)")
-                    .font(.caption)
-                    .foregroundStyle(issues.isEmpty ? Color.secondary : Color.red)
-                Spacer()
-                Button {
-                    copyAllIssues()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: copiedAll ? "checkmark" : "doc.on.doc")
-                        Text(copiedAll ? T("copied") : T("copy_all"))
-                    }
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(copiedAll ? Color.green : Color.secondary)
-                    .frame(width: 76, alignment: .trailing)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(T("issues.copy_all_help"))
-            }
-            if issues.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle").foregroundStyle(.green)
-                    Text(T("issues.empty", logs.count))
-                        .font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 8)
-                Spacer(minLength: 0)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(issues) { e in
-                            issueRow(e)
-                        }
-                    }
-                    .padding(.bottom, 8)
-                }
-                .frame(maxHeight: .infinity)
-                // 与「最近工具调用」一致：保留滚动能力，只隐藏可见滚动条。
-                .scrollIndicators(.hidden)
-            }
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity,
-               alignment: .topLeading)
-        .glassCard(Radii.card)
-    }
 
-    private func issueRow(_ e: LogEvent) -> some View {
-        let severe = e.level == "error" || e.ok == false || e.event == "queue_error"
-        let tint: Color = severe ? .red : .orange
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Circle().fill(tint).frame(width: 6, height: 6)
-                Text(clockText(e.epoch))
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                Text(e.tool ?? e.upstream ?? e.event)
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .lineLimit(1).truncationMode(.middle)
-                Spacer()
-                Text(e.errorCode ?? e.event)
-                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(tint)
-                    .lineLimit(1)
-                Button {
-                    copy(formattedIssue(e), id: e.id)
-                } label: {
-                    Image(systemName: copiedId == e.id ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(copiedId == e.id ? Color.green : Color.secondary)
-                        .frame(width: 16, height: 16)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(T("issues.copy_help"))
-            }
-            Text(e.issueText)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .softTile(Radii.row)
-    }
 
     private func formattedIssue(_ e: LogEvent) -> String {
         var head = "[\(clockText(e.epoch))]"
@@ -2096,21 +2459,10 @@ struct HomeDashboard: View {
         return body.isEmpty ? head : "\(head) · \(body)"
     }
 
-    private func copy(_ text: String, id: String) {
-        copyText(text)
-        copiedId = id
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            if copiedId == id { copiedId = nil }
-        }
-    }
 
     private func copyAllIssues() {
         let text = issues.map(formattedIssue).joined(separator: "\n")
         copyText(text)
-        copiedAll = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            copiedAll = false
-        }
     }
 
     private func emptyState(_ text: String) -> some View {
@@ -2125,139 +2477,166 @@ struct HomeDashboard: View {
 
 // MARK: - Detail
 
+private final class PageIdentity {
+    var upstreamName = ""
+    var generation = UUID()
+    func begin(_ name: String) {
+        upstreamName = name
+        generation = UUID()
+    }
+}
+
 struct UpstreamDetail: View {
+    @Environment(\.controlActiveState) private var controlActiveState
     let client: HubClient
     let up: UpstreamInfo
     let oauth: OAuthState?
     let tools: [ToolItem]
-    let socket: String
     let http: String?
     let logs: [LogEvent]
     let globalMax: Int?
-    let onBack: () -> Void
+    /// limit 模式下的并发上限保留位（D16）：由 ContentView 持有，跨详情页存活。
+    @Binding var limitConcurrency: Int?
     let onChanged: () -> Void
 
     @State private var mode: String = "fifo"
     @State private var concurrency: String = "1"
     @State private var timeout: String = "60"
     @State private var priority: String = "100"
+    // 上一次已知的服务端真值（用于判断本地输入框有没有被用户手动改过）。
+    // 服务端值变化时，只有「本地值仍等于上一次服务端真值」的字段才跟随刷新，
+    // 用户正在编辑的字段不会被服务端推送冲掉。
+    @State private var lastServerQueue: ServerQueue = ServerQueue.unknown
     @State private var copied = ""
-    @State private var copiedKey: String?
     @State private var hoveredTool: String?
     @State private var hoveredOAuth = false
-    @State private var disabledTools: Set<String> = []
-    @State private var toolLimits: [String: Int] = [:]
+    @State private var enabledOverrides: [String: Bool] = [:]
+    @State private var limitOverrides: [String: Int] = [:]
+    // 引用盒保存当前上游名。Swift 闭包捕获的是旧 struct 值，不能用 self.up.name 防串页。
+    @State private var pageIdentity = PageIdentity()
     @State private var limitNote: [String: String] = [:]
-    // 工具行点击 → 完整说明弹层；并发下拉锚点 = 数字本身；↑/↓ 选中工具、Enter 开说明。
-    @State private var toolSheet: ToolItem?
+    @State private var toolNote: [String: String] = [:]
+    // 工具行点击只选中；描述固定显示原文前两行。
     @State private var pickerTool: String?
     @State private var selectedToolName: String?
+    // 窗口是否在前台：失焦时选中行不留蓝底。
+    @State private var windowActive = NSApplication.shared.isActive
     // 标题改名：draftName 为编辑缓冲，显示统一走 displayName；up.name 始终只用于路由。
     @State private var editingName = false
     @State private var draftName = ""
     @State private var displayNameOverride: String?
     @State private var nameMessage = ""
     @FocusState private var nameFocused: Bool
-    @FocusState private var pageFocus: Bool
     // 开关乐观更新：点击先改本地显示，不等 2 秒刷新；失败回滚。
     @State private var enabledOverride: Bool?
+    // 服务端拒绝启用时的说明（kill switch / 需要 OAuth）。
+    @State private var enabledMessage: String = ""
+
+    /// 服务端队列真值快照。
+    /// 放在 struct 里而不是散落的 @State：onChange 需要一个 Equatable 的单一比较对象，
+    /// 且必须用 onChange 传入的 new 值驱动刷新（不依赖闭包里读到的 up），
+    /// 这样无论 SwiftUI 如何重算视图，刷新用的都是本次变化后的服务端真值。
+    ///
+    /// 2026-12-04 D17（独立复核订正）：此前本处注释写「onChange 闭包捕获上一轮 self、
+    /// 闭包里读到的 up 是旧值」。独立复核用无窗口 SwiftUI 探针实测认为该前提在本机不成立
+    /// （探针读到的闭包内值为新值）。实现仍按 new 值驱动（结果正确且不依赖该前提），
+    /// 但注释不再断言未经证实的 SwiftUI 行为，避免后续按错误前提改动已正确的代码。
+    private struct ServerQueue: Equatable {
+        var name: String
+        var mode: String
+        var maxConcurrency: Int
+        var timeout: Double
+        var priority: Int
+
+        static let unknown = ServerQueue(name: "", mode: "", maxConcurrency: 0,
+                                        timeout: 0, priority: 0)
+
+        /// 与本地输入框一致的显示形态（off 模式下并发显示破折号）。
+        var displayConcurrency: String { mode == "off" ? "—" : String(maxConcurrency) }
+        var displayTimeout: String { String(Int(timeout)) }
+        var displayPriority: String { String(max(1, min(1000, priority))) }
+    }
+
+    /// 可写回的队列字段集合：用于「只提交用户本次真正改过的字段」（D14）。
+    private enum QueueField: Hashable {
+        case concurrency, timeout, priority
+    }
 
     private var displayName: String { displayNameOverride ?? up.displayLabel }
     private var enabledNow: Bool { enabledOverride ?? up.enabled }
 
-    /// 该上游对应的下游客户端（从日志 tool_call 的 client_name 统计，按调用数降序）。
-    private var downstreamClients: [(name: String, calls: Int)] {
-        var counts: [String: Int] = [:]
-        for e in logs where e.event == "tool_call"
-            && normUpstream(e.upstream ?? "") == normUpstream(up.name) {
-            let name = e.clientName ?? "unknown"
-            // 只认带语义版本的 IDE 自报身份；测试脚本 v=1/空 不算下游。
-            guard !(e.clientVersion ?? "").isEmpty, (e.clientVersion ?? "").contains(".") else { continue }
-            counts[name, default: 0] += 1
-        }
-        return counts.map { (name: $0.key, calls: $0.value) }
-            .sorted { $0.calls > $1.calls }
+    /// 当前从服务端读到的队列真值。
+    private var serverQueue: ServerQueue {
+        ServerQueue(name: up.name, mode: up.mode, maxConcurrency: up.max_concurrency,
+                    timeout: up.timeout_sec, priority: up.priority)
     }
+
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // 返回键/Home 键由 ContentView 全局工具栏提供（固定位置），此处不再自定义。
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    header
-                    liveStats
-                    controls
-                    toolsCard
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Color.clear.frame(height: 1).id("detail-top")
+                        header
+                        liveStats
+                        controls
+                        toolsCard
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 24)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, 24)
+                .scrollIndicators(.hidden)
+                .onChange(of: up.name) { _, _ in
+                    proxy.scrollTo("detail-top", anchor: .top)
+                }
             }
-            .scrollIndicators(.hidden)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        // 页面根可聚焦：SwiftUI onKeyPress 需要焦点链才收键（无焦点时按键全部丢失，实测）；
-        // onAppear 与任意点击手势都补回焦点，保证各页快捷键可用。
-        .focusable()
-        .focusEffectDisabled()
-        .focused($pageFocus)
-        .defaultFocus($pageFocus, true)
-        .onAppear {
-            DispatchQueue.main.async { pageFocus = true }
-        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            pageFocus = true
+            windowActive = true
         }
-        .onChange(of: selectedToolName) { _, _ in
-            if !textIsEditing() { pageFocus = true }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            windowActive = false
         }
-        // 详情页快捷键：Esc 关下拉/弹层/退出改名，否则交全局回上级；↑/↓ 选工具、Enter 开说明。
-        .onKeyPress(phases: .down) { press in
-            guard !textIsEditing() else { return .ignored }
-            if press.modifiers == .command {
-                if press.characters == "c", let n = selectedToolName,
-                   let t = tools.first(where: { $0.name == n }) {
-                    let limit = toolLimits[t.name] ?? toolLimit(t.name)
-                    copyText("\(t.displayName) · \(T("tools.limit_label")) \(limit) · \(t.flatDescription)")
-                    return .handled
-                }
-                return .ignored
-            }
-            if press.modifiers.isEmpty {
-                switch press.key {
-                case .escape:
-                    if pickerTool != nil { pickerTool = nil; return .handled }
-                    if toolSheet != nil { toolSheet = nil; return .handled }
-                    if editingName { cancelNameEdit(); return .handled }
-                    return .ignored
-                case .upArrow: moveToolSelection(-1); return .handled
-                case .downArrow: moveToolSelection(1); return .handled
-                case .return:
-                    if let n = selectedToolName, let t = tools.first(where: { $0.name == n }) {
-                        toolSheet = t; return .handled
-                    }
-                    return .ignored
-                default: return .ignored
-                }
-            }
-            return .ignored
+        .onAppear {
+            pageIdentity.begin(up.name)
+            sync(serverQueue)
         }
-        .sheet(item: $toolSheet) { t in
-            ToolDescriptionSheet(tool: t, upstreamName: displayName,
-                                 limit: toolLimits[t.name] ?? toolLimit(t.name))
-        }
-        .onAppear(perform: sync)
-        .onChange(of: up.name) { _, _ in
-            sync()
+        .onChange(of: up.name) { _, newName in
+            pageIdentity.begin(newName)
+            sync(serverQueue)
             editingName = false
             nameFocused = false
             displayNameOverride = nil
             nameMessage = ""
+            enabledOverride = nil
+            enabledOverrides.removeAll()
+            limitOverrides.removeAll()
+            limitNote.removeAll()
+            toolNote.removeAll()
+            pickerTool = nil
+            selectedToolName = nil
         }
         .onChange(of: up.displayLabel) { _, new in
             if new == displayNameOverride { displayNameOverride = nil }
         }
         .onChange(of: up.enabled) { _, new in
             if new == enabledOverride { enabledOverride = nil }
+        }
+        // 服务端队列真值变化（任意一项）时跟随刷新本地输入框。
+        // 用 onChange 传入的 new 快照驱动，不依赖闭包里读到的 up。
+        .onChange(of: serverQueue) { _, newQueue in
+            // 上游模式/并发上限改变后，旧的工具 effective 数字可能已失效；以服务端最新目录为准。
+            if newQueue.mode != lastServerQueue.mode
+               || newQueue.maxConcurrency != lastServerQueue.maxConcurrency {
+                limitOverrides.removeAll()
+            }
+            syncQueueFieldsFromServer(newQueue)
+        }
+        .onChange(of: globalMax) { _, _ in
+            limitOverrides.removeAll()
         }
     }
 
@@ -2271,13 +2650,22 @@ struct UpstreamDetail: View {
                     TextField("", text: $draftName)
                         .font(.system(size: 26, weight: .semibold))
                         .textFieldStyle(.plain)
-                        .frame(minWidth: 80)
+                        .frame(minWidth: 80, maxWidth: 260)
                         .focused($nameFocused)
-                        .onSubmit(commitName)
-                        .onExitCommand { cancelNameEdit() }
-                        .onChange(of: nameFocused) { _, focused in
-                            if !focused { commitName() }
-                        }
+                    Button { commitName() } label: {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .frame(width: 26, height: 26)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .accessibilityLabel(Text(T("detail.rename_save")))
+                    Button { cancelNameEdit() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 26, height: 26)
+                    }
+                    .buttonStyle(.glass)
+                    .accessibilityLabel(Text(T("cancel")))
                 } else {
                     Button {
                         beginNameEdit()
@@ -2295,7 +2683,7 @@ struct UpstreamDetail: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 10).padding(.vertical, 4)
                     .frame(minHeight: 24, alignment: .center)
-                    .glassEffect(.regular, in: .capsule)
+                    .background(Color.primary.opacity(0.07), in: .capsule)
                 // 授权状态挪到状态胶囊右边同组；与状态徽章同字体/字号/字重/内距/高度。
                 if let oauth {
                     if oauth.state == "authorized" {
@@ -2309,7 +2697,7 @@ struct UpstreamDetail: View {
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal, 10).padding(.vertical, 4)
                                 .frame(minHeight: 24, alignment: .center)
-                                .glassEffect(.regular, in: .capsule)
+                                .background(Color.primary.opacity(0.07), in: .capsule)
                                 .animation(.easeInOut(duration: 0.15), value: hoveredOAuth)
                         }
                         .buttonStyle(.plain)
@@ -2335,39 +2723,64 @@ struct UpstreamDetail: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 10).padding(.vertical, 4)
                         .frame(minHeight: 24, alignment: .center)
-                        .glassEffect(.regular, in: .capsule)
+                        .background(Color.primary.opacity(0.07), in: .capsule)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            // 服务端拒绝启用的原因（kill switch / 需要 OAuth）就地显示，
+            // 避免开关显示「开」而服务端实际「关」且用户看不到原因。
+            if !enabledMessage.isEmpty {
+                Text(enabledMessage)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+            }
             // 右侧：仅启用总开关（Copy summary 按钮已移除），严格贴右、右边距 14pt 不变。
             Toggle(T("enable"), isOn: Binding(
                 get: { enabledNow },
                 set: { v in
                     enabledOverride = v
-                    client.call("admin/set_enabled", ["upstream": up.name, "enabled": v]) { resp in
+                    let targetUpstream = up.name
+                    let identity = pageIdentity
+                    let requestGeneration = identity.generation
+                    client.call("admin/set_enabled", ["upstream": targetUpstream, "enabled": v]) { resp in
+                        guard identity.generation == requestGeneration else { return }
                         if resp["error"] != nil {
                             self.enabledOverride = !v
                             return
+                        }
+                        // 服务端的「拒绝启用」走 result 而非 JSON-RPC error：
+                        // kill switch 开启返回 {enabled:false, kill_switch:true, message:…}，
+                        // 需要 OAuth 返回 {enabled:false, auth_required:true, authorize_url:…, message:…}。
+                        // 这两条路径若按「成功」处理，enabledOverride 会永远留在 true，
+                        // 开关长期显示「开」而服务端实际「关」。故按服务端真值回滚并展示 message。
+                        if let result = resp["result"] as? [String: Any] {
+                            let serverEnabled = result["enabled"] as? Bool
+                            let refused = (result["kill_switch"] as? Bool == true)
+                                || (result["auth_required"] as? Bool == true)
+                                || (serverEnabled == false && v)
+                            if refused {
+                                self.enabledOverride = serverEnabled ?? !v
+                                if let msg = result["message"] as? String, !msg.isEmpty {
+                                    self.enabledMessage = msg
+                                }
+                                return
+                            }
                         }
                         self.onChanged()
                     }
                 }))
             .toggleStyle(.switch)
             .labelsHidden()
+            .tint(Brand.blue)
+            // 与工具行开关同一内缩量：两者都往卡片内侧收 8pt，而不是贴边。
+            .padding(.trailing, 8)
         }
         .padding(14)
         .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
-        .glassCard(Radii.card, raised: true)
-    }
-
-    private func moveToolSelection(_ delta: Int) {
-        guard !tools.isEmpty else { return }
-        guard let cur = selectedToolName, let idx = tools.firstIndex(where: { $0.name == cur }) else {
-            selectedToolName = tools[0].name
-            return
-        }
-        let next = min(max(0, idx + delta), tools.count - 1)
-        selectedToolName = tools[next].name
+        .glassCard(Radii.card)
     }
 
     private func cancelNameEdit() {
@@ -2397,9 +2810,12 @@ struct UpstreamDetail: View {
             return
         }
         guard value != displayName else { return }
-        // 路由名用 up.name（内部标识），只有显示名被替换。
+        let targetUpstream = up.name
+        let identity = pageIdentity
+        let requestGeneration = identity.generation
         client.call("admin/set_display_name",
-                    ["upstream": up.name, "display_name": value]) { resp in
+                    ["upstream": targetUpstream, "display_name": value]) { resp in
+            guard identity.generation == requestGeneration else { return }
             if resp["error"] != nil {
                 self.renameFailed()
                 return
@@ -2424,99 +2840,48 @@ struct UpstreamDetail: View {
         HStack(spacing: 12) {
             statTile("\(up.qlen)", T("stat.queue"), "hourglass", .orange)
             statTile("\(up.active)", T("stat.running"), "bolt.fill", .green)
-            statTile("\(upCalls.count)", T("stat.recent"), "clock", .blue)
             statTile("\(upIssues.count)", T("stat.issues"), "exclamationmark.triangle.fill", .red)
         }
         .frame(maxWidth: .infinity)
     }
 
-    /// 与首页统计卡同一版式：数值居中左半、图标+标签居中右半，无描述行。
+    /// 与首页统计卡同一版式（共用 StatTileContent）：数值居中左半、图标+标签居中右半，无描述行。
     private func statTile(_ value: String, _ label: String,
                           _ icon: String, _ tint: Color) -> some View {
-        HStack(spacing: 0) {
-            Text(value)
-                .font(.system(size: 28, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(tint)
-                .lineLimit(1).minimumScaleFactor(0.75)
-                .frame(maxWidth: .infinity, alignment: .center)
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(tint)
-                Text(label)
-                    .font(.system(size: 15, weight: .semibold))
-                    .lineLimit(1).minimumScaleFactor(0.6)
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
-        }
-        .frame(maxWidth: .infinity, minHeight: 74)
-        .padding(.horizontal, 8)
-        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        StatTileContent(value: value, label: label, icon: icon, tint: tint)
+            .background(Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private var downstreamCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(T("downstream.title")).font(.system(size: 15, weight: .semibold))
-                Spacer()
-                Text("\(downstreamClients.count)")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if downstreamClients.isEmpty {
-                Text(T("downstream.empty"))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2),
-                          spacing: 8) {
-                    ForEach(downstreamClients, id: \.name) { d in
-                        HStack(spacing: 6) {
-                            Image(systemName: ideSymbol(d.name))
-                                .font(.system(size: 11)).foregroundStyle(.secondary)
-                            Text(d.name)
-                                .font(.system(size: 11, weight: .medium))
-                                .lineLimit(1).truncationMode(.middle)
-                            Spacer(minLength: 2)
-                            Text("\(d.calls)")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 10).padding(.vertical, 7)
-                        .glassEffect(.regular, in: .rect(cornerRadius: 10))
-                    }
-                }
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(Radii.card)
-    }
 
     private var controls: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(T("policy.title")).font(.system(size: 15, weight: .semibold))
 
-            // 一行四控件统一网格：Concurrent / Timeout / Priority 固定宽（留足三位数+单位），
-            // off/fifo/limit 一体化分段控件占剩余宽度自适应（三段等分、段内文字居中）。
-            // 最小窗口 1100 下实测可容纳：3×158 + 3×8 间距 + 分段 ≥226，不换行不裁切。
-            HStack(spacing: 8) {
+            // 一行四控件：四个控件本身保持固有宽度，窗口变宽时增加的是控件之间的间距，
+            // 不再把剩余宽度灌进 off/fifo/limit 分段（避免三段被拉长、文字松散）。
+            // 最小窗口 1100 下：3×158 + 分段 226 + 3×12 最小间距 = 736，不换行不裁切。
+            HStack(spacing: 0) {
                 GlassNumberField(label: T("policy.concurrency_label"), text: $concurrency,
                                  minValue: 1, maxValue: max(1, globalMax ?? 8),
-                                 onCommit: { self.applyQueue() })
+                                 enabled: mode == "limit",
+                                 onCommit: { self.commitConcurrency() })
                     .frame(width: 158, height: 46)
+                Spacer(minLength: 12)
                 GlassNumberField(label: T("policy.timeout"), text: $timeout,
                                  minValue: 1, maxValue: 3600, unit: "s",
-                                 onCommit: { self.applyQueue() })
+                                 onCommit: { self.applyQueue(changed: [.timeout]) })
                     .frame(width: 158, height: 46)
+                Spacer(minLength: 12)
                 GlassNumberField(label: T("policy.priority"), text: $priority,
-                                 minValue: 1, maxValue: 7, helpText: T("policy.priority_help"),
-                                 onCommit: { self.applyQueue() })
+                                 minValue: 1, maxValue: 1000,
+                                 onCommit: { self.applyQueue(changed: [.priority]) })
                     .frame(width: 158, height: 46)
+                Spacer(minLength: 12)
                 GlassSegmented(labels: [T("policy.off"), T("policy.fifo"), T("policy.limit")],
                                tags: ["off", "fifo", "limit"], selection: $mode,
                                onCommit: { applyQueue(mode: $0) })
-                    .frame(maxWidth: .infinity, minHeight: 46, maxHeight: 46)
+                    .frame(width: 226, height: 46)
             }
             .font(.callout)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2552,317 +2917,315 @@ struct UpstreamDetail: View {
         .glassCard(Radii.card)
     }
 
-    /// 队列设置即时生效：模式切换 / 数字回车 / 上下箭头后自动写回，无需 Apply 按钮。
-    private func applyQueue(mode overrideMode: String? = nil) {
-        let q: [String: Any] = [
-            "mode": overrideMode ?? mode,
-            "max_concurrency": Int(concurrency) ?? 1,
-            "timeout_sec": Double(timeout) ?? 60,
-            "priority": Int(priority) ?? 7,
-        ]
-        client.call("admin/set_queue", ["upstream": up.name, "queue": q]) { _ in
+    /// 队列设置即时生效：模式切换 / 数字完成按钮 / 上下箭头后自动写回，无需 Apply 按钮。
+    ///
+    /// 并发上限的「用户设定值」与「服务端当前值」必须分开保存：
+    /// 服务端只有一个存放位 up.max_concurrency，admin/set_queue 在 mode≠limit 时
+    /// 会把它强制写成 1/0 并落盘。若这里直接把本地文本框（已被 sync() 刷成服务端当前值）
+    /// 发回，limit→fifo→limit 往返一次就会把用户设定的上限永久改写成 1。
+    /// 因此 limit 模式下单独记住 limitConcurrency，切回 limit 时发送该保留值。
+    ///
+    /// 注意：保留位只能在「用户真的在并发输入框里改了值」时更新（见 commitConcurrency），
+    /// 不能在 applyQueue 里用文本框值推断 —— sync() 也会把服务端当前值写进同一个文本框，
+    /// 两者无法区分，那样切回 limit 时保留位会被文本框里的 1 覆盖，修复等于无效。
+    /// - Parameters:
+    ///   - overrideMode: 分段控件切换时传入的新模式；数字控件提交时传 nil（用当前 mode）。
+    ///   - changed: 本次提交实际改动的字段集合。
+    ///     只提交用户真正改过的字段 —— 服务端 set_queue 对未出现的键保持原值，
+    ///     这样别的字段即使在本轮轮询（2s）之后被外部改动，也不会被旧值覆盖回去
+    ///     （D14：原先一律发全量四字段，存在把服务端外部改动覆盖掉的窗口）。
+    private func applyQueue(mode overrideMode: String? = nil,
+                             changed: Set<QueueField> = []) {
+        let identity = pageIdentity
+        let requestGeneration = identity.generation
+        let nextMode = overrideMode ?? mode
+        let requestedConcurrency = nextMode == "off" ? 0
+            : nextMode == "fifo" ? 1
+            : (limitConcurrency ?? Int(concurrency) ?? max(1, up.max_concurrency))
+        // 只带用户本次真正改过的字段；mode 与 max_concurrency 始终带。
+        //
+        // max_concurrency 必须始终带：服务端 admin/set_queue 在 limit 模式下
+        // 对缺席的 max_concurrency 会直接写成默认值 2（server.py:2731-2733），
+        // 只在用户改并发时才带的话，改 timeout 会把用户设定的 limit 上限冲成 2。
+        // 这里带的是保留位 limitConcurrency（用户设定的值），与 D2 语义一致。
+        //
+        // timeout_sec / priority 才按「用户本次真正改过」条件发送：
+        // 服务端对缺席的键保持原值，这样未被改动的字段即使在本轮轮询（2s）之后
+        // 被外部改动，也不会被 GUI 的旧值覆盖回去（D14）。
+        var q: [String: Any] = ["mode": nextMode, "max_concurrency": requestedConcurrency]
+        if changed.contains(.timeout) {
+            q["timeout_sec"] = Double(timeout) ?? 60
+        }
+        if changed.contains(.priority) {
+            q["priority"] = Int(priority) ?? up.priority
+        }
+        client.call("admin/set_queue", ["upstream": up.name, "queue": q]) { response in
+            if identity.generation == requestGeneration,
+               let result = response["result"] as? [String: Any],
+               let queue = result["queue"] as? [String: Any] {
+                self.mode = queue["mode"] as? String ?? nextMode
+                // 只刷新本次真正提交的字段：ack 里带的是服务端全量真值，
+                // 若无条件覆盖并发输入框，用户未提交的其它字段编辑会被静默丢弃（D15）。
+                if let conc = queue["max_concurrency"] as? Int {
+                    self.concurrency = self.mode == "off" ? "—" : String(conc)
+                    // 服务端确认的 limit 值存回保留位（切回 limit 时按它发回）。
+                    if self.mode == "limit" { self.limitConcurrency = conc }
+                }
+                if changed.contains(.timeout), let timeout = queue["timeout_sec"] as? Double {
+                    self.timeout = String(Int(timeout))
+                }
+                if changed.contains(.priority), let priority = queue["priority"] as? Int {
+                    self.priority = String(priority)
+                }
+                // 写回后的服务端真值即基线：本地值与它一致，
+                // 后续服务端再变化时才会被判定为「用户没改过」并跟随刷新。
+                // 用服务端确认值而非 up（此刻 up 的轮询快照可能仍是旧值）。
+                self.lastServerQueue = ServerQueue(
+                    name: self.up.name, mode: self.mode,
+                    maxConcurrency: (queue["max_concurrency"] as? Int) ?? self.up.max_concurrency,
+                    timeout: (queue["timeout_sec"] as? Double) ?? self.up.timeout_sec,
+                    priority: (queue["priority"] as? Int) ?? self.up.priority)
+            } else if identity.generation == requestGeneration {
+                // 写回失败（Hub 重启 / 上游改名 / 方法改名）：分段控件已先本地改值，
+                // 必须回滚到服务端真值，否则与顶部状态徽标长期矛盾。
+                //
+                // 2026-12-04 D13：四项必须全部回滚，并同步基线。
+                // 原实现只回滚 mode/concurrency，却把基线的 timeout/priority 写成服务端值，
+                // 而本地这两项仍是用户未提交值 → 两者不再相等，
+                // 该字段被永久钉住、不再跟随服务端变化；
+                // 且下一次写回会把本地旧值发回服务端，覆盖服务端真实改动
+                // （这正是 D12 要消灭的症状在失败路径上的残留）。
+                //
+                // 2026-12-04 D20：回滚基准改用 lastServerQueue，不再用 self.up。
+                // self.up 是请求发出那一刻捕获的旧快照，而 HubClient 响应超时 15s、
+                // 上游轮询 2s —— 请求与失败回调之间必有更新的轮询落地。
+                // 用旧快照回滚会把界面钉在过期值上，且此后没有新的 onChange 触发自愈。
+                // lastServerQueue 恒为最近一次观测到的服务端真值，是正确的回滚基准。
+                let serverTruth = ServerQueue(
+                    name: self.up.name, mode: self.lastServerQueue.mode,
+                    maxConcurrency: self.lastServerQueue.maxConcurrency,
+                    timeout: self.lastServerQueue.timeout,
+                    priority: self.lastServerQueue.priority)
+                self.mode = serverTruth.mode
+                self.concurrency = serverTruth.displayConcurrency
+                self.timeout = serverTruth.displayTimeout
+                self.priority = serverTruth.displayPriority
+                //
+                // 2026-12-04 D19：保留位必须一并回滚。
+                // commitConcurrency() 在提交前已把用户输入写进 limitConcurrency；
+                // 若失败时不回滚，被服务端拒绝的值会留在保留位里，
+                // 而后续任意一次写回都恒带 max_concurrency=保留位（D14 起该字段恒发），
+                // 于是「被拒绝的值」被静默推给服务端。
+                if serverTruth.mode == "limit" {
+                    self.limitConcurrency = serverTruth.maxConcurrency
+                }
+                // 基线与回滚后的本地值保持一致：本地值 == 基线，
+                // 后续服务端再变化时才会被判定为「用户没改过」并跟随刷新。
+                self.lastServerQueue = serverTruth
+            }
             onChanged()
         }
     }
 
-    private func oauthCard(_ o: OAuthState) -> some View {
-        // 标题在左、状态标签+操作按钮在右，全部同一行（参考上游标题卡布局）。
-        HStack(spacing: 10) {
-            Text(T("oauth.title")).font(.system(size: 15, weight: .semibold))
-            Spacer(minLength: 8)
-            Text(label(o.state))
-                .font(.caption)
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .frame(minHeight: 24, alignment: .center)
-                .glassEffect(.regular.tint(tint(o.state)), in: .capsule)
-            Button(T("oauth.begin")) {
-                client.call("admin/oauth_begin", ["provider": o.provider]) { resp in
-                    if let r = resp["result"] as? [String: Any],
-                       let u = r["authorize_url"] as? String,
-                       let url = URL(string: u) {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-            }
-            .buttonStyle(.glassProminent)
-            Button(T("oauth.revoke")) {
-                client.call("admin/oauth_revoke", ["provider": o.provider]) { _ in onChanged() }
-            }
-            .buttonStyle(.glass)
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(Radii.card)
-    }
 
     private var toolsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(T("tools.title")).font(.system(size: 15, weight: .semibold))
                 Spacer()
-                Text(T("tools.select_help"))
-                    .font(.caption2).foregroundStyle(.secondary)
             }
-            ForEach(tools) { t in
-                toolRow(t)
+            LazyVStack(spacing: 10) {
+                ForEach(tools) { t in
+                    toolRow(t)
+                }
             }
         }
         // 水平内距 14 与头部卡一致：行右末开关与总开关同一 x（右缘 14pt）。
         .padding(.vertical, 20)
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(Radii.card)
+        // 超长列表卡不用背景模糊：几千点高的 glass 会让滚动每帧重算，改轻量填充。
+        .softTile(Radii.card)
     }
 
     private func toolRow(_ t: ToolItem) -> some View {
-        let enabled = !disabledTools.contains(t.name)
-        let limit = toolLimits[t.name] ?? toolLimit(t.name)
+        let enabled = enabledOverrides[t.name] ?? t.isEnabled
+        let cap = max(1, min(up.mode == "off" ? (globalMax ?? 8) : up.max_concurrency,
+                             globalMax ?? 8))
+        let configuredLimit = limitOverrides[t.name] ?? t.configuredLimit
+        // 按钮显示“实际生效值”，不是用户写入的配置值。配置为 0 时继承上游；
+        // 配置为正数但高于 cap 时，服务端同样会钳到 cap。
+        let limit: Int
+        if let configuredLimit, configuredLimit > 0 {
+            limit = min(configuredLimit, cap)
+        } else {
+            limit = t.effectiveLimit ?? toolLimit(t.name)
+        }
         let hovered = hoveredTool == t.name
         let isSelected = selectedToolName == t.name
-        let cap = max(1, min(up.max_concurrency, globalMax ?? up.max_concurrency))
+        // 窗口或列表不在焦点时，选中行退回中性灰，不留常驻蓝底。
+        let selectedActive = isSelected && windowActive
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(t.displayName).font(.system(size: 13, weight: .bold, design: .monospaced))
-                    if !t.flatDescription.isEmpty {
-                        Text(t.flatDescription)
-                            .font(.caption).foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Spacer(minLength: 0)
-                // 并发控件：标签在外、数字胶囊为下拉锚点（popover 对齐数字本身）；
-                // 下拉选中项蓝底白字。点击行其它区域 = 打开完整说明。
-                HStack(spacing: 4) {
+            // 第一行：工具名 + Limit + 开关。工具名通常很短，右侧留白正好放控件；
+            // 描述移到第二行并占满整行宽度，不再被控件挤到截断。
+            HStack(alignment: .center, spacing: 12) {
+                Text(t.displayName).font(.system(size: 13, weight: .bold, design: .monospaced))
+                    .lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 12)
+                    .contentShape(Rectangle())
+                // 并发控件：标签在外、数字胶囊为下拉锚点；与开关拉开 16pt。
+                HStack(spacing: 8) {
                     Text(T("tools.limit_label"))
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.secondary)
                     Button { pickerTool = t.name } label: {
                         HStack(spacing: 3) {
-                            Text("\(limit)")
+                            Text(configuredLimit == 0
+                                 ? T("tools.inherit_value", limit) : "\(limit)")
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .monospacedDigit()
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 7, weight: .bold))
                         }
-                        .foregroundStyle(Color.white)
+                        // 非常驻蓝底：只有选择器弹出（正在交互）时才用蓝底白字。
+                        .foregroundStyle(pickerTool == t.name ? Color.white : Color.primary)
                         .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(Brand.blue, in: Capsule())
+                        .background(pickerTool == t.name
+                                    ? (controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55))
+                                    : Color.primary.opacity(0.08), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08),
+                                                        lineWidth: 0.5))
                     }
                     .buttonStyle(.plain)
+                    .help(configuredLimit == 0
+                          ? T("tools.inherit_help", limit)
+                          : (configuredLimit ?? limit) > limit
+                            ? T("tools.clamped_help", configuredLimit ?? limit, limit) : "")
                     .popover(isPresented: Binding(
                         get: { pickerTool == t.name },
                         set: { if !$0 { pickerTool = nil } }), arrowEdge: .bottom) {
-                        ToolLimitPicker(cap: cap, current: limit) { n in
+                        ToolLimitPicker(cap: cap,
+                                        current: min(max(0, configuredLimit ?? 0), cap),
+                                        effective: limit) { n in
                             setToolLimit(t.name, n)
                             pickerTool = nil
                         }
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
 
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                // 启用开关统一行右末列：所有行同一 x，与头部总开关右边距一致（14pt）。
+                // 启用开关统一行右末列：与头部总开关同列；与 Limit 拉开间距。
+                // 2026-12-04：开关必须写回后端（admin/set_tool_enabled），
+                // 否则只在本地集合里改，服务端 tool_switches.disabled 恒为空，
+                // IDE 侧工具实际从未被关闭。
                 Toggle("", isOn: Binding(
                     get: { enabled },
                     set: { v in
-                        if v { disabledTools.remove(t.name) }
-                        else { disabledTools.insert(t.name) }
+                        enabledOverrides[t.name] = v
+                        let identity = pageIdentity
+                        let requestGeneration = identity.generation
+                        client.call("admin/set_tool_enabled",
+                                    ["tool": t.name, "enabled": v]) { resp in
+                            guard identity.generation == requestGeneration else { return }
+                            if let err = resp["error"] as? [String: Any] {
+                                enabledOverrides[t.name] = !v
+                                toolNote[t.name] = (err["message"] as? String)
+                                    ?? T("tools.switch_failed")
+                            } else {
+                                enabledOverrides[t.name] = nil
+                                toolNote[t.name] = nil
+                                onChanged()
+                            }
+                        }
                     }))
                 .toggleStyle(.switch)
                 .labelsHidden()
+                .tint(Brand.blue)
+                .padding(.trailing, 8)
                 .help(T("tools.switch_help"))
             }
+            // 第二行只显示工具原始描述，不提供重复展开页。
+            HStack(alignment: .top, spacing: 8) {
+                if !t.flatDescription.isEmpty {
+                    Text(t.flatDescription)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                } else {
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(.leading, 12)
             if let note = limitNote[t.name] {
                 Text(note)
                     .font(.caption2)
                     .foregroundStyle(.orange)
-                    .padding(.leading, 10)
+                    .padding(.leading, 12)
+            }
+            if let note = toolNote[t.name] {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .padding(.leading, 12)
             }
         }
-        .padding(.vertical, 10)
-        .padding(.leading, 10)
-        .background(isSelected ? Color.accentColor.opacity(0.14)
+        .padding(.vertical, 12)
+        // 左右内距由 toolsCard 统一提供（14），行内不再叠加，保证开关与头部卡右缘同列。
+        // 蓝底只在窗口聚焦且该行被鼠标选中时出现；失焦或仅悬停时是中性灰。
+        .background(selectedActive ? Color.accentColor.opacity(0.05)
                     : Color.primary.opacity(hovered ? 0.075 : 0.04),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+                .strokeBorder(selectedActive ? Color.accentColor.opacity(0.18)
+                              : Color.primary.opacity(0.07), lineWidth: 0.5)
         )
         .contentShape(Rectangle())
         .onTapGesture {
-            selectedToolName = t.name
-            toolSheet = t
+            selectedToolName = selectedToolName == t.name ? nil : t.name
         }
         .onHover { hoveredTool = $0 ? t.name : nil }
-        .help(T("tools.row_help"))
+        .id(t.name)
     }
 
     private func setToolLimit(_ tool: String, _ wanted: Int) {
-        let cap = max(1, min(up.max_concurrency, globalMax ?? up.max_concurrency))
-        let value = min(max(1, wanted), cap)
-        toolLimits[tool] = value
-        limitNote[tool] = value < wanted
-            ? T("tools.clamped", value, cap)
+        let cap = max(1, min(up.mode == "off" ? (globalMax ?? 8) : up.max_concurrency,
+                             globalMax ?? 8))
+        // 0 是服务端的合法配置值：继承上游。只有正数才需要夹到 [1, cap]。
+        let value = wanted == 0 ? 0 : min(max(1, wanted), cap)
+        limitOverrides[tool] = value
+        limitNote[tool] = wanted > cap
+            ? T("tools.clamped", max(1, value), cap)
             : T("tools.saved_preview")
-    }
-
-    private var durationCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(T("duration.title")).font(.system(size: 15, weight: .semibold))
-                Spacer()
-                Text(T("duration.count", durations.count))
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-            if durations.isEmpty {
-                Text(T("duration.empty"))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .padding(.vertical, 8)
-            } else {
-                HStack(spacing: 20) {
-                    durationStat(T("duration.avg"), durationText(durationStats.avg))
-                    durationStat(T("duration.p95"), durationText(durationStats.p95))
-                    durationStat(T("duration.max"), durationText(durationStats.max))
-                }
-                ForEach(Array(durationBuckets.enumerated()), id: \.offset) { _, bucket in
-                    HStack(spacing: 8) {
-                        Text(bucket.0)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 76, alignment: .leading)
-                        GeometryReader { geo in
-                            let width = geo.size.width
-                                * CGFloat(bucket.1) / CGFloat(max(1, durationMaxBucket))
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(Color.secondary.opacity(0.12))
-                                Capsule()
-                                    .fill(Color.accentColor.opacity(0.75))
-                                    .frame(width: max(bucket.1 == 0 ? 0 : 3, width))
-                            }
+        let identity = pageIdentity
+        let requestGeneration = identity.generation
+        client.call("admin/set_tool_limit",
+                    ["tool": tool, "max_concurrency": value]) { resp in
+                        guard identity.generation == requestGeneration else { return }
+                        if let err = resp["error"] as? [String: Any] {
+                            limitOverrides[tool] = nil
+                            toolNote[tool] = (err["message"] as? String)
+                                ?? T("tools.limit_failed")
+                        } else if let info = resp["result"] as? [String: Any] {
+                            // 请求成功即结束乐观显示；后续以 admin/tools 快照为唯一真值。
+                            // 不在这里保留 configured/effective，否则外部后续变更会被旧值挡住。
+                            limitOverrides[tool] = nil
+                            limitNote[tool] = (info["message"] as? String)
+                                ?? T("tools.saved_preview")
+                            toolNote[tool] = nil
+                            onChanged()
                         }
-                        .frame(height: 6)
-                        Text("\(bucket.1)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, alignment: .trailing)
                     }
-                }
-            }
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(Radii.card)
     }
 
-    private func durationStat(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption2).foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                .monospacedDigit()
-        }
-    }
 
-    private var issuesCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(T("detail.issues_title")).font(.system(size: 15, weight: .semibold))
-                Spacer()
-                Text(T("detail.issues_count", upIssues.count))
-                    .font(.caption2)
-                    .foregroundStyle(upIssues.isEmpty ? Color.secondary : Color.red)
-            }
-            if upIssues.isEmpty {
-                Text(T("detail.issues_empty"))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .padding(.vertical, 8)
-            } else {
-                ForEach(upIssues) { e in
-                    HStack(alignment: .top, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(clockText(e.epoch))
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                Text(e.tool ?? e.event)
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                Spacer()
-                                Text(e.errorCode ?? e.event)
-                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(Color.red)
-                            }
-                            Text(e.issueText)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        Button {
-                            copy(formattedIssue(e), key: e.id)
-                        } label: {
-                            Image(systemName: copiedKey == e.id ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundStyle(copiedKey == e.id ? Color.green : Color.secondary)
-                                .frame(width: 16, height: 16)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(T("issues.copy_help"))
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .glassEffect(.regular, in: .rect(cornerRadius: 12))
-                }
-            }
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(Radii.card)
-    }
+
 
     private var normName: String { normUpstream(up.name) }
 
-    /// 今日调用（本地日历日），用于统计卡的「今天」口径。
-    private var upCalls: [LogEvent] {
-        logs.filter {
-            $0.event == "tool_call" && isToday($0)
-                && normUpstream($0.upstream ?? "") == normName
-        }
-    }
-
-    private var durations: [Double] {
-        upCalls.compactMap(\.durationMs)
-    }
-
-    private var durationStats: (avg: Double, p95: Double, max: Double) {
-        let sorted = durations.sorted()
-        guard !sorted.isEmpty else { return (0, 0, 0) }
-        let avg = sorted.reduce(0, +) / Double(sorted.count)
-        let idx = min(sorted.count - 1, Int(Double(sorted.count) * 0.95))
-        return (avg, sorted[idx], sorted[sorted.count - 1])
-    }
-
-    private var durationBuckets: [(String, Int)] {
-        var buckets: [(String, Int)] = [
-            ("<100 ms", 0), ("100–500 ms", 0), ("0.5–1 s", 0), ("1–5 s", 0), ("≥5 s", 0),
-        ]
-        for d in durations {
-            if d < 100 { buckets[0].1 += 1 }
-            else if d < 500 { buckets[1].1 += 1 }
-            else if d < 1000 { buckets[2].1 += 1 }
-            else if d < 5000 { buckets[3].1 += 1 }
-            else { buckets[4].1 += 1 }
-        }
-        return buckets
-    }
-
-    private var durationMaxBucket: Int {
-        max(1, durationBuckets.map { $0.1 }.max() ?? 1)
-    }
-
+    /// 今日异常（本地日历日），用于异常卡。
     private var upIssues: [LogEvent] {
         return Array(logs.filter {
             guard $0.isIssue, isToday($0) else { return false }
@@ -2871,14 +3234,31 @@ struct UpstreamDetail: View {
                 return msg.contains(up.name) || (up.raw_name.map { msg.contains($0) } ?? false)
             }
             return false
-        }.suffix(30).reversed())
+        }.reversed())
     }
 
     private var state: UpstreamState {
         if !up.enabled { return .off }
-        if !up.ready || upIssues.contains(where: Health.isError) { return .failed }
+        // 失败判定用与侧栏健康点一致的「近 30 分钟」窗口（Health.recentWindow）；
+        // 原实现用「今天」口径的 upIssues，只要今天出现过一次错误就整日常亮红字，
+        // 与同一时刻侧栏显示的绿色健康点矛盾，用户无法判断此刻是否真的故障。
+        if !up.ready { return .failed }
+        if recentUpIssues.contains(where: Health.isError) { return .failed }
         if up.qlen > 0 || up.active > 0 { return .busy }
         return .idle
+    }
+
+    /// 近 30 分钟内该上游的异常（与 Health.recentWindow 同口径）。
+    private var recentUpIssues: [LogEvent] {
+        let cutoff = Date().timeIntervalSince1970 - Health.recentWindow
+        return logs.filter { e in
+            guard e.isIssue, e.epoch > cutoff else { return false }
+            if normUpstream(e.upstream ?? "") == normName { return true }
+            if let msg = e.msg {
+                return msg.contains(up.name) || (up.raw_name.map { msg.contains($0) } ?? false)
+            }
+            return false
+        }
     }
 
     private func toolLimit(_ tool: String) -> Int {
@@ -2886,25 +3266,8 @@ struct UpstreamDetail: View {
             ?? up.max_concurrency
     }
 
-    private func formattedIssue(_ e: LogEvent) -> String {
-        var head = "[\(clockText(e.epoch))] \(up.name)"
-        if let tool = e.tool { head += " \(tool)" }
-        head += " \(e.errorCode ?? e.event)"
-        let body = e.issueText
-        return body.isEmpty ? head : "\(head) · \(body)"
-    }
 
-    private func copy(_ text: String, key: String) {
-        copyText(text)
-        markCopied(key)
-    }
 
-    private func markCopied(_ key: String) {
-        copiedKey = key
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            if copiedKey == key { copiedKey = nil }
-        }
-    }
 
     private func label(_ s: String) -> String {
         switch s {
@@ -2915,20 +3278,48 @@ struct UpstreamDetail: View {
         }
     }
 
-    private func tint(_ s: String) -> Color {
-        switch s {
-        case "authorized": return .green
-        case "expiring": return .orange
-        case "needs_reauth": return .red
-        default: return .gray
-        }
+
+    /// 进入/切换上游：强制用服务端真值刷新全部队列字段。
+    private func sync(_ q: ServerQueue) {
+        mode = q.mode
+        // off=不限上游并发，fifo=1，limit=用户设定；只有 off 显示破折号。
+        concurrency = q.displayConcurrency
+        // limit 模式下的并发上限是「用户设定值」：服务端只在 limit 模式下才保留它，
+        // 切到 fifo/off 后会被强制写成 1/0，所以保留位只在服务端仍处于 limit 时才刷新。
+        // 若在 fifo/off 状态下也刷新，切到 fifo 后服务端把值写成 1，保留位就会退化成 1，
+        // 切回 limit 时又会把用户设定的上限改掉。
+        if q.mode == "limit" { limitConcurrency = q.maxConcurrency }
+        timeout = q.displayTimeout
+        // 2026-12-04：priority 量纲与服务端一致（越小越先执行）。
+        // 原实现把服务端 10~100 夹到 1~7 再回写，覆写了服务端真实优先级
+        // （现网 60→7 / 70→5 / 40→7 / 10→7 即由此产生，调度顺序与配置意图相反）。
+        // 允许 1~1000 覆盖既有 10~100，同时兼容历史的 1~7 取值。
+        priority = q.displayPriority
+        // 记下本次服务端真值，供后续「服务端变化时是否跟随刷新」做比对。
+        lastServerQueue = q
     }
 
-    private func sync() {
-        mode = up.mode
-        concurrency = String(max(1, up.max_concurrency))
-        timeout = String(Int(up.timeout_sec))
-        priority = String(max(1, min(7, up.priority)))
+    /// 服务端队列值变化后，把本地输入框跟随刷新。
+    /// 只有「本地值仍等于上一次已知的服务端真值」（= 用户没手动改过）的字段才跟随，
+    /// 用户正在编辑的字段原样保留，避免把输入内容冲掉。
+    /// limitConcurrency 保留位只在服务端仍处于 limit 模式时刷新（不破坏 D2 修复）。
+    /// 必须传入 onChange 给出的 new 快照，不依赖闭包里读到的 up。
+    private func syncQueueFieldsFromServer(_ q: ServerQueue) {
+        if mode == lastServerQueue.mode { mode = q.mode }
+        if concurrency == lastServerQueue.displayConcurrency { concurrency = q.displayConcurrency }
+        if timeout == lastServerQueue.displayTimeout { timeout = q.displayTimeout }
+        if priority == lastServerQueue.displayPriority { priority = q.displayPriority }
+        // 保留位只在服务端仍处于 limit 时刷新；fifo/off 下服务端把 max 强制写成 1/0，
+        // 此时刷新保留位会把用户设定的上限退化成 1（D2 修复的禁区）。
+        if q.mode == "limit" { limitConcurrency = q.maxConcurrency }
+        lastServerQueue = q
+    }
+
+    /// 并发输入框提交：这是「用户真的改了上限」的唯一点，
+    /// 在这里更新保留位 limitConcurrency，然后再写回服务端。
+    private func commitConcurrency() {
+        if let typed = Int(concurrency), typed >= 1 { limitConcurrency = typed }
+        applyQueue(changed: [.concurrency])
     }
 
     private func copy(_ value: String, tag: String, silent: Bool = false) {
@@ -2940,17 +3331,27 @@ struct UpstreamDetail: View {
 // MARK: - Logs（全宽页面，与主窗口同安全区；搜索/行号/跟随/单条复制）
 
 struct LogPage: View {
+    @Environment(\.controlActiveState) private var controlActiveState
     @State private var lines: [String] = []
     @State private var query = ""
     @State private var selIndex: Int? = nil
+    // 每行对应的日志真实序号（取自日志自带的 seq 字段），与 lines 一一对应。
+    @State private var lineNumbers: [Int] = []
+    @State private var loadGeneration = 0
+    @State private var logTimer: Timer?
+    @State private var atLogBottom = true
     @FocusState private var searchFocus: Bool
-    @FocusState private var pageFocus: Bool
 
-    /// 过滤后保留原始行号（idx 为文件窗口内 0 基行号），行号列显示 idx+1。
-    private var filtered: [(idx: Int, line: String)] {
+    /// 过滤后保留真实行号（取自日志 seq 字段），行号列显示该序号。
+    private var filtered: [(idx: Int, no: Int, line: String)] {
         lines.enumerated()
             .filter { query.isEmpty || $0.element.localizedCaseInsensitiveContains(query) }
-            .map { (idx: $0.offset, line: $0.element) }
+            .map { pair in
+                let idx = pair.offset
+                return (idx: idx,
+                        no: idx < lineNumbers.count ? lineNumbers[idx] : (idx + 1),
+                        line: pair.element)
+            }
     }
 
     var body: some View {
@@ -2960,19 +3361,18 @@ struct LogPage: View {
                 Spacer()
                 Text(T("logs.count", filtered.count))
                     .font(.caption2).foregroundStyle(.secondary)
-                    .help(T("logs.select_help"))
                 Button { load() } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(Color.white)
+                        .frame(width: 16, height: 16)
                         .frame(width: 28, height: 28)
-                        .background(Brand.blue, in: .capsule)
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5))
+                        .background(controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55), in: .circle)
                 }
                 .buttonStyle(.plain)
-                .help(T("refresh") + "（⌘R）")
+                .help(T("refresh"))
             }
-            // 搜索框：⌘F 聚焦；Esc 先退出搜索焦点，再按才回上级。
+            // 点击整个搜索胶囊都聚焦输入框。
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
@@ -2980,6 +3380,9 @@ struct LogPage: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .focused($searchFocus)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { searchFocus = true }
                 if !query.isEmpty {
                     Button { query = "" } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -2991,165 +3394,155 @@ struct LogPage: View {
             .padding(.horizontal, 10)
             .frame(height: 30)
             .frame(maxWidth: 420, alignment: .leading)
-            .glassEffect(.regular, in: .capsule)
-            .help(T("filter.focus_help"))
+            .background(Color.primary.opacity(0.07), in: .capsule)
+            .contentShape(Capsule())
+            .onTapGesture { searchFocus = true }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(filtered, id: \.idx) { item in
+                        // 选中态按日志真实序号（seq）标识，而不是窗口内下标：
+                        // 下标在 2 秒刷新后会随窗口滑动而指向另一条内容，高亮会漂移。
+                        ForEach(filtered, id: \.no) { item in
                             HStack(spacing: 8) {
-                                Text("\(item.idx + 1)")
+                                Text("\(item.no)")
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundStyle(.tertiary)
                                     .frame(width: 40, alignment: .trailing)
                                 Text(item.line)
                                     .font(.system(size: 11, design: .monospaced))
-                                    .textSelection(.enabled)
                                     .lineLimit(1).truncationMode(.tail)
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
                             }
                             .padding(.vertical, 2).padding(.horizontal, 6)
-                            .background(selIndex == item.idx ? Color.accentColor.opacity(0.16) : Color.clear,
+                            .background(selIndex == item.no ? Color.accentColor.opacity(0.16) : Color.clear,
                                         in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                             .contentShape(Rectangle())
                             .onTapGesture(count: 2) { copyText(item.line) }
-                            .onTapGesture { selIndex = item.idx }
-                            .id(item.idx)
+                            .onTapGesture { selIndex = item.no }
+                            .id(item.no)
                         }
                         Color.clear.frame(height: 1).id("log-bottom")
                     }
                     .padding(.bottom, 8)
                 }
                 .scrollIndicators(.hidden)
-                .glassEffect(.regular, in: .rect(cornerRadius: 14))
+                .softTile(14)
                 .onAppear { proxy.scrollTo("log-bottom", anchor: .bottom) }
-                .onChange(of: lines.count) { _, _ in
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        proxy.scrollTo("log-bottom", anchor: .bottom)
-                    }
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    let visibleBottom = geometry.contentOffset.y + geometry.containerSize.height
+                    return visibleBottom >= geometry.contentSize.height - 32
+                } action: { _, atBottom in
+                    atLogBottom = atBottom
+                }
+                .onChange(of: lineNumbers.last) { _, _ in
+                    // 尾部窗口固定 300 行，达到上限后 count 不再变化；必须看最新 seq。
+                    // 用户上滚查看旧日志时暂停强制跟随，回到底部后恢复。
+                    if atLogBottom { proxy.scrollTo("log-bottom", anchor: .bottom) }
+                }
+                .onChange(of: query) { _, _ in
+                    atLogBottom = true
+                    proxy.scrollTo("log-bottom", anchor: .bottom)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        // 页面根可聚焦：SwiftUI onKeyPress 需要焦点链才收键（无焦点时按键全部丢失，实测）；
-        // onAppear 与任意点击手势都补回焦点，保证各页快捷键可用。
-        .focusable()
-        .focusEffectDisabled()
-        .focused($pageFocus)
-        .defaultFocus($pageFocus, true)
         .onAppear {
-            DispatchQueue.main.async { pageFocus = true }
+            load()
+            logTimer?.invalidate()
+            logTimer = Timer(timeInterval: 2, repeats: true) { _ in load() }
+            if let logTimer { RunLoop.main.add(logTimer, forMode: .common) }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            pageFocus = true
+        .onDisappear {
+            logTimer?.invalidate()
+            logTimer = nil
         }
-        .onAppear { load(); pageFocus = true }
-        // 跟随尾巴：2s 自动重载并滚到底（与主页日志刷新同节奏）。
-        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in load() }
-        .onKeyPress(phases: .down) { press in
-            guard !textIsEditing() else { return .ignored }
-            if press.modifiers == .command {
-                switch press.characters {
-                case "r": load(); return .handled
-                case "f": searchFocus = true; return .handled
-                case "c":
-                    guard !textIsEditing(), let i = selIndex, i < lines.count else { return .ignored }
-                    copyText(lines[i]); return .handled
-                default: return .ignored
-                }
-            }
-            if press.modifiers.isEmpty {
-                switch press.key {
-                case .escape:
-                    if searchFocus { searchFocus = false; return .handled }
-                    return .ignored
-                case .upArrow: moveSel(-1); return .handled
-                case .downArrow: moveSel(1); return .handled
-                case .return:
-                    if let i = selIndex, i < lines.count { copyText(lines[i]); return .handled }
-                    return .ignored
-                default: return .ignored
-                }
-            }
-            return .ignored
-        }
-    }
-
-    private func moveSel(_ delta: Int) {
-        let f = filtered
-        guard !f.isEmpty else { return }
-        guard let cur = selIndex, let at = f.firstIndex(where: { $0.idx == cur }) else {
-            selIndex = f[0].idx
-            return
-        }
-        let next = min(max(0, at + delta), f.count - 1)
-        selIndex = f[next].idx
     }
 
     private func load() {
+        loadGeneration += 1
+        let requestGeneration = loadGeneration
         DispatchQueue.global(qos: .utility).async {
             let raw = LogTail.readRawLines(maxLines: 300)
-            DispatchQueue.main.async { lines = raw }
+            // 行号列显示日志文件的真实行号，而不是「尾部 300 行窗口内」的序号：
+            // 原实现恒显示 1...300，日志增长后同一行号指向不同内容，
+            // 且 selIndex 用窗口内下标作标识，2 秒刷新后高亮会跳到另一条上。
+            // 真实行号直接取日志自带的 seq 字段（每行都有，ref 同源），
+            // 不扫描整份文件数行数 —— 日志可达数十 MB，全量扫描是性能回归。
+            let numbered = raw.enumerated().map { off, line in
+                (no: LogTail.seqOf(line) ?? (off + 1), line: line)
+            }
+            DispatchQueue.main.async {
+                guard requestGeneration == loadGeneration else { return }
+                lines = numbered.map { $0.line }
+                lineNumbers = numbered.map { $0.no }
+            }
         }
     }
 }
 
 // MARK: - AIO MCP mark
 
-/// Vector twin of artwork/app-icon/AIOMCP.icon: A-shaped strands + glass hub.
+/// Vector twin of artwork/app-icon/AIOMCP-AIO.icon:
+/// 实心 A（三角孔与横杠）+ 右侧斜 I + 蓝色正圆 O。几何坐标与 SVG 同源。
 struct AIOMMark: View {
     var size: CGFloat = 24
 
-    private let barColor = Color(red: 0.353, green: 0.784, blue: 0.980)
-
     var body: some View {
         ZStack {
-            AIOMarkLegs()
-                .stroke(Color.primary, style: StrokeStyle(lineWidth: size * 96 / 1024,
-                                                           lineCap: .round, lineJoin: .round))
-            AIOMarkBar()
-                .stroke(barColor, style: StrokeStyle(lineWidth: size * 92 / 1024,
-                                                     lineCap: .round))
             Circle()
-                .fill(Color.primary)
-                .frame(width: size * 172 / 1024, height: size * 172 / 1024)
-                .offset(y: size * 148 / 1024)
-            Circle()
-                .fill(barColor)
-                .frame(width: size * 56 / 1024, height: size * 56 / 1024)
-                .offset(y: size * 148 / 1024)
+                .stroke(Brand.blue, lineWidth: size * 56 / 1024)
+                .frame(width: size * 810 / 1024, height: size * 810 / 1024)
+            AIOMarkI().fill(Brand.blue)
+            AIOMarkA().fill(Color.primary, style: FillStyle(eoFill: true))
         }
         .frame(width: size, height: size)
         .accessibilityLabel("AIO MCP")
     }
 }
 
-private struct AIOMarkLegs: Shape {
+private struct AIOMarkA: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
-        p.move(to: markPoint(286, 790, in: rect))
-        p.addCurve(to: markPoint(512, 300, in: rect),
-                   control1: markPoint(360, 560, in: rect),
-                   control2: markPoint(460, 340, in: rect))
-        p.addCurve(to: markPoint(738, 790, in: rect),
-                   control1: markPoint(564, 340, in: rect),
-                   control2: markPoint(664, 560, in: rect))
-        return p
+        p.move(to: markPoint(258, 75, in: rect))
+        p.addLine(to: markPoint(360, 75, in: rect))
+        p.addLine(to: markPoint(544, 538, in: rect))
+        p.addLine(to: markPoint(443, 538, in: rect))
+        p.addLine(to: markPoint(410, 432, in: rect))
+        p.addLine(to: markPoint(209, 432, in: rect))
+        p.addLine(to: markPoint(174, 538, in: rect))
+        p.addLine(to: markPoint(73, 538, in: rect))
+        p.closeSubpath()
+        p.move(to: markPoint(309, 190, in: rect))
+        p.addLine(to: markPoint(246, 357, in: rect))
+        p.addLine(to: markPoint(372, 357, in: rect))
+        p.closeSubpath()
+        return p.applying(CGAffineTransform(scaleX: 0.9483, y: 0.9483))
+            .applying(CGAffineTransform(translationX: 130.77, y: 200.88))
+            .applying(CGAffineTransform(scaleX: rect.width / 1024,
+                                        y: rect.height / 1024))
+            .applying(CGAffineTransform(translationX: rect.minX, y: rect.minY))
     }
 }
 
-private struct AIOMarkBar: Shape {
+private struct AIOMarkI: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
-        p.move(to: markPoint(250, 660, in: rect))
-        p.addLine(to: markPoint(774, 660, in: rect))
-        return p
+        p.move(to: markPoint(456, 75, in: rect))
+        p.addLine(to: markPoint(547, 75, in: rect))
+        p.addLine(to: markPoint(732, 538, in: rect))
+        p.addLine(to: markPoint(633, 538, in: rect))
+        p.closeSubpath()
+        return p.applying(CGAffineTransform(scaleX: 0.9483, y: 0.9483))
+            .applying(CGAffineTransform(translationX: 130.77, y: 200.88))
+            .applying(CGAffineTransform(scaleX: rect.width / 1024,
+                                        y: rect.height / 1024))
+            .applying(CGAffineTransform(translationX: rect.minX, y: rect.minY))
     }
 }
 
 private func markPoint(_ x: CGFloat, _ y: CGFloat, in rect: CGRect) -> CGPoint {
-    CGPoint(x: rect.minX + x / 1024 * rect.width,
-            y: rect.minY + y / 1024 * rect.height)
+    CGPoint(x: x, y: y)
 }
 
 // MARK: - Add MCP (copyable setup guide)
@@ -3250,12 +3643,12 @@ private struct AddMCPSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("添加 MCP · 接入教程").font(.title3.weight(.semibold))
+                Text(T("addsheet.title")).font(.title3.weight(.semibold))
                 Spacer()
                 Button { copyText(SetupGuide.markdown); copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
                 } label: {
-                    Label(copied ? "已复制" : "复制全文",
+                    Label(copied ? T("copied") : T("copy.fulltext"),
                           systemImage: copied ? "checkmark" : "doc.on.doc")
                 }
                 .buttonStyle(.glassProminent)
@@ -3263,7 +3656,6 @@ private struct AddMCPSheet: View {
                     Image(systemName: "xmark").font(.system(size: 12, weight: .semibold))
                 }
                 .buttonStyle(.glass)
-                .keyboardShortcut(.escape, modifiers: [])
             }
             ScrollView {
                 Text(SetupGuide.markdown)
@@ -3272,16 +3664,11 @@ private struct AddMCPSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
-            .glassEffect(.regular, in: .rect(cornerRadius: 12))
+            .background(Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .padding(20)
         .frame(width: 720, height: 560)
-        .onKeyPress(phases: .down) { press in
-            if press.modifiers.isEmpty && press.key == .escape {
-                dismiss(); return .handled
-            }
-            return .ignored
-        }
     }
 }
 
@@ -3292,6 +3679,8 @@ private struct GlassSegmented: View {
     let tags: [String]
     @Binding var selection: String
     var onCommit: ((String) -> Void)? = nil
+    // 窗口失焦时选中块跟随系统变灰，不再保持品牌蓝。
+    @Environment(\.controlActiveState) private var activeState
 
     var body: some View {
         GeometryReader { geo in
@@ -3303,11 +3692,11 @@ private struct GlassSegmented: View {
                 // 轨道：与同排数字框同一套 liquid glass——胶囊造型、同高 46、系统玻璃描边/高光；
                 // 不再叠自加灰填充与 0.5 描边（那正是与数字框不一致、显灰的根源）。
                 Capsule(style: .continuous)
-                    .glassEffect(.regular, in: .capsule)
+                    .fill(Color.primary.opacity(0.07))
                 // 滑块：实心品牌蓝胶囊 + 深字高对比；偏移 = 段宽×序号 + 内缩，
                 // 三段等宽，左右上下内距恒等、圆角随轨道，切换精确对齐无贴边。
                 Capsule(style: .continuous)
-                    .fill(Brand.blue)
+                    .fill(activeState == .key ? Brand.blue : Color.gray.opacity(0.55))
                     .overlay(
                         Capsule(style: .continuous)
                             .strokeBorder(Color.white.opacity(0.25), lineWidth: 0.5)
@@ -3322,14 +3711,17 @@ private struct GlassSegmented: View {
                             onCommit?(tag)
                         } label: {
                             Text(label)
-                                .font(.system(size: 13, weight: selection == tag ? .bold : .medium))
-                                .foregroundStyle(selection == tag ? Color.black.opacity(0.85) : Color.primary.opacity(0.85))
+                                // 三段同字重：选中只换颜色，不换字重，切换不抖。
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(selection == tag ? Color.white : Color.primary.opacity(0.9))
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
                 }
+                // 与轨道同高、垂直居中；胶囊与轨道同心，文字水平/垂直中心一致。
+                .frame(height: geo.size.height)
             }
         }
         .frame(height: 46)
@@ -3338,7 +3730,7 @@ private struct GlassSegmented: View {
 
 // MARK: - Glass number field（标签：数值 + 上下箭头 + 点击数字输入）
 
-/// 数字玻璃控件：失焦/Enter 立即提交保存；Esc 取消还原；数字槽固定宽（等宽数字右对齐），
+/// 数字玻璃控件：点完成按钮或失焦保存；数字槽固定宽（等宽数字右对齐），
 /// 编辑态与非编辑态同槽同宽，输入 1/2/3 位数布局不抖动；单位（如 s）在槽外固定宽不影响对齐。
 private struct GlassNumberField: View {
     let label: String
@@ -3347,6 +3739,7 @@ private struct GlassNumberField: View {
     let maxValue: Int
     var helpText: String? = nil
     var unit: String? = nil
+    var enabled: Bool = true
     var onCommit: (() -> Void)? = nil
     @State private var editing = false
     @State private var draft = ""
@@ -3357,7 +3750,7 @@ private struct GlassNumberField: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(label + "：")
+            Text(label + T("label_colon"))
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1).minimumScaleFactor(0.7)
@@ -3368,47 +3761,69 @@ private struct GlassNumberField: View {
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .multilineTextAlignment(.trailing)
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(Color.primary)
                         .focused($focused)
-                        .onSubmit { commit() }
-                        .onExitCommand { cancel() }
                 } else {
                     Text(text)
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(Color.primary)
                         .monospacedDigit()
-                        .contentShape(Rectangle())
-                        .onTapGesture { beginEdit() }
                 }
             }
             // 固定数字槽：三位数（含 3600 四位）+ 光标不挤不裁；两态同宽同位置。
+            // 点击热区覆盖整个 40×20 槽，而不是只包住数字字形。
             .frame(width: 40, height: 20, alignment: .trailing)
+            .contentShape(Rectangle())
+            .onTapGesture { if enabled && !editing { beginEdit() } }
             if let unit {
                 Text(unit)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(width: 8, alignment: .leading)
             }
-            VStack(spacing: 2) {
-                Button { step(1) } label: {
-                    Image(systemName: "chevron.up").font(.system(size: 11, weight: .bold))
-                        .frame(width: 20, height: 14)
-                        .contentShape(Rectangle())
+            if enabled {
+                if editing {
+                    Button { commit() } label: {
+                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
+                            .frame(width: 20, height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Brand.blue)
+                    .accessibilityLabel(Text(T("detail.number_save")))
+                } else {
+                    VStack(spacing: 2) {
+                        Button { step(1) } label: {
+                            Image(systemName: "chevron.up").font(.system(size: 11, weight: .bold))
+                                .frame(width: 20, height: 14)
+                                .contentShape(Rectangle())
+                        }
+                        Button { step(-1) } label: {
+                            Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold))
+                                .frame(width: 20, height: 14)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
                 }
-                Button { step(-1) } label: {
-                    Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold))
-                        .frame(width: 20, height: 14)
-                        .contentShape(Rectangle())
-                }
+            } else {
+                // 保留数字槽右侧宽度，避免模式切换时后续控件左右跳动。
+                Color.clear.frame(width: 20, height: 30)
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 10)
         .frame(height: 46)
-        .glassEffect(.regular, in: .capsule)
+        // 未编辑时是中性玻璃，不常驻蓝底；只有进入数字编辑才泛蓝提示焦点。
+        .background(editing ? Brand.blue.opacity(0.16) : Color.primary.opacity(0.07),
+                    in: .capsule)
+        .overlay(Capsule().strokeBorder(editing ? Brand.blue.opacity(0.55)
+                                                : Color.primary.opacity(0.10),
+                                        lineWidth: 0.5))
         .help(helpText ?? "")
-        // 失焦立即提交保存（点击非输入区域 / Tab 走开）。
+        .opacity(enabled ? 1 : 0.45)
+        .allowsHitTesting(enabled)
+        // 点击其他区域导致输入框失焦时提交保存。
         .onChange(of: focused) { _, f in
             if !f && editing { commit() }
         }
@@ -3425,13 +3840,6 @@ private struct GlassNumberField: View {
         }
     }
 
-    private func cancel() {
-        text = draft
-        editing = false
-        focused = false
-        selection = nil
-    }
-
     private func step(_ delta: Int) {
         let v = max(minValue, min(maxValue, intValue + delta))
         guard v != intValue else { return }
@@ -3440,94 +3848,68 @@ private struct GlassNumberField: View {
     }
 
     private func commit() {
-        let v = max(minValue, min(maxValue, intValue))
-        let changed = text != String(v)
+        guard editing else { return }
+        let oldText = draft
+        guard let parsed = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            text = oldText
+            editing = false
+            selection = nil
+            return
+        }
+        let v = max(minValue, min(maxValue, parsed))
         text = String(v)
         editing = false
         selection = nil
-        if changed { onCommit?() }
+        let oldValue = Int(oldText.trimmingCharacters(in: .whitespacesAndNewlines))
+        if oldValue != v { onCommit?() }
     }
 }
 
-// MARK: - 工具完整说明弹层（全文不截断、可滚动）
-
-private struct ToolDescriptionSheet: View {
-    let tool: ToolItem
-    let upstreamName: String
-    let limit: Int
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Text(tool.displayName)
-                    .font(.system(size: 16, weight: .bold, design: .monospaced))
-                Spacer()
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark").font(.system(size: 12, weight: .semibold))
-                }
-                .buttonStyle(.glass)
-                .keyboardShortcut(.escape, modifiers: [])
-                .help(T("close") + "（Esc）")
-            }
-            HStack(spacing: 8) {
-                Text(T("tools.sheet.upstream") + "：\(upstreamName)")
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .glassEffect(.regular, in: .capsule)
-                Text(T("tools.sheet.limit") + "：\(limit)")
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .glassEffect(.regular, in: .capsule)
-            }
-            ScrollView {
-                Text(tool.description)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-            }
-            .glassEffect(.regular, in: .rect(cornerRadius: 12))
-        }
-        .padding(18)
-        .frame(width: 860, height: 560)
-        .background(.ultraThinMaterial)
-        .onKeyPress(phases: .down) { press in
-            if press.modifiers.isEmpty && press.key == .escape {
-                dismiss(); return .handled
-            }
-            return .ignored
-        }
-    }
-}
 
 // MARK: - 工具并发下拉（锚点=数字；选中项蓝底白字）
 
 private struct ToolLimitPicker: View {
+    @Environment(\.controlActiveState) private var controlActiveState
     let cap: Int
+    /// 服务端配置值：0＝继承上游；1...cap＝单独限制。
     let current: Int
+    /// 实际上限，用于在“继承”项右侧显示当前生效数字。
+    let effective: Int
     let pick: (Int) -> Void
+
+    private var values: [Int] { [0] + Array(1...max(1, cap)) }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 2) {
-                ForEach(1...max(1, cap), id: \.self) { n in
+                ForEach(values, id: \.self) { n in
                     Button { pick(n) } label: {
-                        Text("\(n)")
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(n == current ? Color.white : Color.primary)
-                            .frame(maxWidth: .infinity, minHeight: 24)
-                            .background(n == current ? Brand.blue : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        HStack(spacing: 4) {
+                            Text(n == 0 ? T("tools.inherit") : "\(n)")
+                                .font(.system(size: 12, weight: .medium, design: n == 0 ? .default : .monospaced))
+                            if n == 0 {
+                                Spacer(minLength: 2)
+                                Text("\(effective)")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(current == 0 ? Color.white.opacity(0.8) : Color.secondary)
+                            }
+                        }
+                        .monospacedDigit()
+                        .foregroundStyle(n == current ? Color.white : Color.primary)
+                        .frame(maxWidth: .infinity, minHeight: 24)
+                        .padding(.horizontal, 6)
+                        .background(n == current
+                                    ? (controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55))
+                                    : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("limit-\(n)")
                 }
             }
             .padding(6)
         }
-        .frame(width: 76)
+        .frame(width: 112)
         .frame(maxHeight: 260)
     }
 }

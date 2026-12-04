@@ -14,6 +14,8 @@ import time
 BASE = os.path.dirname(os.path.abspath(__file__))
 SHIM = os.path.join(BASE, "shim.py")
 HUB = os.path.join(BASE, "server.py")
+# 2026-12-04：HOME 原先未定义，模块级 NameError 会让整套验收脚本根本起不来。
+HOME = os.path.expanduser("~")
 DEFAULT_SOCK = os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock")
 DEFAULT_LOG_DIR = os.path.expanduser(
     "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/logs/aio-mcp")
@@ -84,6 +86,12 @@ class Client:
             time.sleep(0.02)
         return None
 
+    def request(self, mid, method, params=None, timeout=20):
+        """发任意 JSON-RPC 方法（非 tools/call），如 admin/schema_stats。"""
+        self.send({"jsonrpc": "2.0", "id": mid, "method": method,
+                   "params": {} if params is None else params})
+        return self.wait(mid, timeout)
+
     def call(self, mid, name, args=None, token=None, timeout=120):
         params = {"name": name, "arguments": args or {}}
         if token:
@@ -100,8 +108,27 @@ class Client:
             pass
 
 
+def envelope_error(msg):
+    """返回 JSON-RPC 信封不合规的原因；合规返回 None。
+
+    2026-12-04：原先只看 result.isError，缺 jsonrpc/result 外层的畸形响应会被判通过（假绿）。
+    """
+    if not isinstance(msg, dict):
+        return "response is not an object"
+    if msg.get("jsonrpc") != "2.0":
+        return "missing or invalid jsonrpc envelope: %r" % (msg.get("jsonrpc"),)
+    if "result" not in msg:
+        return "missing result field"
+    if not isinstance(msg.get("result"), dict):
+        return "result is not an object"
+    return None
+
+
 def ok(msg):
-    return bool(msg) and not ((msg.get("result") or {}).get("isError"))
+    """硬断言：信封合规（jsonrpc=2.0 + result 为对象）且工具未报 isError。"""
+    if envelope_error(msg) is not None:
+        return False
+    return not (msg.get("result") or {}).get("isError")
 
 
 def text(msg, n=160):
@@ -112,19 +139,33 @@ def text(msg, n=160):
 
 
 def read_log_lines(log_dir, since):
+    """解析服务端 JSONL 事件日志，返回 [(epoch, rec)]。
+
+    2026-12-04：服务端日志已改为一行一条 JSON 事件，旧纯文本正则必然取不到事件。
+    取不到就如实返回空，由调用方标注，不伪造时间与位次。
+    """
     out = []
     for p in sorted(glob.glob(os.path.join(log_dir, "aio-mcp-*.log"))):
         try:
             with open(p, encoding="utf-8", errors="replace") as f:
                 for line in f:
-                    m = re.match(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\]", line)
-                    if not m:
+                    line = line.strip()
+                    if not line.startswith("{"):
                         continue
-                    ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S.%f"))
-                    if ts >= since:
-                        out.append((ts, line))
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    ts = rec.get("epoch")
+                    if not isinstance(ts, (int, float)):
+                        continue
+                    if float(ts) >= since:
+                        out.append((float(ts), rec))
         except OSError:
             pass
+    out.sort(key=lambda x: x[0])
     return out
 
 
@@ -138,11 +179,24 @@ def started_notes(client, token):
 def test_smoke(sock, expected=None):
     c = Client("smoke", sock)
     names = [t.get("name") for t in c.tools]
-    detail = {"tools": len(names), "expected": expected}
+    # 2026-12-04：工具总数不再写死（37/126 一上线就过期），改为向服务端现取。
+    stats = c.request(900, "admin/schema_stats", {})
+    server_count = None
+    if isinstance(stats, dict) and isinstance(stats.get("result"), dict):
+        server_count = stats["result"].get("current_tools")
+    detail = {"tools": len(names), "expected": expected,
+              "server_current_tools": server_count}
     passed = True
     if expected is not None and len(names) != expected:
         passed = False
         detail["error"] = f"tool count {len(names)} != {expected}"
+    elif server_count is None:
+        passed = False
+        detail["error"] = "admin/schema_stats 不可用，取不到动态期望工具数"
+    elif len(names) != server_count:
+        passed = False
+        detail["error"] = (f"tools/list {len(names)} != "
+                            f"admin/schema_stats.current_tools {server_count}")
     r1, _, _ = c.call(10, "motrix_list_downloads", {})
     r2, _, _ = c.call(11, "desktop_commander_list_directory", {"path": "/tmp"})
     detail["motrix"] = text(r1, 120)
@@ -178,13 +232,18 @@ def test_dual_fifo(sock, log_dir):
 
     events = read_log_lines(log_dir, t_start - 1)
     starts, dones = {}, []
-    for ts, line in events:
-        m = re.search(r"start up=desktop-commander tool=start_process ticket=(\d+)", line)
-        if m:
-            starts[int(m.group(1))] = ts
-        m = re.search(r"done up=desktop-commander tool=start_process ticket=(\d+)", line)
-        if m:
-            dones.append((ts, int(m.group(1))))
+    for ts, rec in events:
+        # 2026-12-04：按 JSONL 事件字段取时间与位次（native=start_process 即目标工具）。
+        if rec.get("native") != "start_process":
+            continue
+        tk = rec.get("ticket")
+        if not isinstance(tk, int):
+            continue
+        event = rec.get("event")
+        if event == "queue_start":
+            starts[tk] = ts
+        elif event in ("queue_done", "queue_error"):
+            dones.append((ts, tk))
     dones.sort()
     intervals = [(ticket, starts.get(ticket), ts) for ts, ticket in dones if ticket in starts]
     overlap = []
@@ -200,6 +259,11 @@ def test_dual_fifo(sock, log_dir):
     detail = {"calls": len(rows), "ok": sum(1 for r in rows if r["ok"]),
               "intervals": len(intervals), "overlap": overlap,
               "ticket_order": ticket_order, "fifo_ok": fifo_ok,
+              "log_events": len(events), "start_events": len(starts),
+              "done_events": len(dones),
+              "log_note": ("" if starts and dones else
+                           "JSONL 日志里没找到对应的 queue_start/queue_done 事件，"
+                           "按实际缺失判定，不补造时间与位次"),
               "dur": [round(r["t1"] - r["t0"], 2) for r in rows]}
     return passed, detail
 
@@ -365,6 +429,11 @@ def test_fault():
 
 
 def test_parity(sock):
+    # 2026-12-04 交叉审查 R5：macremote 已退役，tools.json 可能不存在。
+    # 原实现裸 open 直接 FileNotFoundError 崩掉 full 套件；现如实跳过并标注。
+    if not os.path.exists(MACREMOTE_TOOLS):
+        return True, {"skipped": True,
+                      "note": f"对齐基准不存在（{MACREMOTE_TOOLS}），按跳过处理，不伪造对齐结论"}
     with open(MACREMOTE_TOOLS, encoding="utf-8") as f:
         expected = {t["id"] for t in json.load(f)}
     c = Client("parity", sock)
@@ -372,7 +441,9 @@ def test_parity(sock):
     c.close()
     extra = names - expected
     missing = expected - names
-    passed = not missing and extra == {"aio_task_status", "aio_queue_stats"}
+    # 2026-12-04：原生 admin 工具 4 个（交叉审查 R1 新增 aio_task_result）。
+    admin_tools = {"aio_task_status", "aio_cancel", "aio_queue_stats", "aio_task_result"}
+    passed = not missing and extra == admin_tools
     return passed, {"admin_tools": len(names), "expected": len(expected),
                     "missing": sorted(missing)[:10], "extra": sorted(extra)[:10]}
 
@@ -385,9 +456,16 @@ def main():
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
 
+    # 2026-12-04 交叉审查 R5：默认 socket 指生产中枢，stage1/full 会发真实
+    # 工具调用（含 start_process）。这里显式警示；隔离验证请传 --socket。
+    if os.path.abspath(args.socket) == os.path.abspath(DEFAULT_SOCK):
+        sys.stderr.write(
+            "[warn] 目标 socket 是生产中枢（%s）：本套件会发真实工具调用。\n"
+            "[warn] 隔离验证请用 --socket /tmp/<隔离目录>/server.sock。\n" % args.socket)
+
     results = {}
     if args.suite == "stage1":
-        results["smoke"] = test_smoke(args.socket, expected=37)
+        results["smoke"] = test_smoke(args.socket)
         results["dual_fifo"] = test_dual_fifo(args.socket, args.log_dir)
         results["progress"] = test_progress(args.socket)
         results["cross"] = test_cross(args.socket)
@@ -396,7 +474,7 @@ def main():
         results["smoke"] = test_smoke(args.socket, expected=None)
         results["fault"] = test_fault()
     else:
-        results["smoke"] = test_smoke(args.socket, expected=126)
+        results["smoke"] = test_smoke(args.socket)
         results["dual_fifo"] = test_dual_fifo(args.socket, args.log_dir)
         results["progress"] = test_progress(args.socket)
         results["cross"] = test_cross(args.socket)

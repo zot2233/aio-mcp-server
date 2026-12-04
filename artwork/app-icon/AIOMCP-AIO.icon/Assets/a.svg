@@ -1,7 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <path d="M 250 796 C 330 616 450 416 512 356 C 574 416 694 616 774 796"
-        fill="none" stroke="#7E8FA6" stroke-width="90"
-        stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 360 660 L 664 660" fill="none" stroke="#7E8FA6" stroke-width="70"
-        stroke-linecap="round"/>
+  <g transform="translate(130.77 200.88) scale(0.9483)">
+    <path d="M258 75 L360 75 L544 538 L443 538 L410 432 L209 432 L174 538 L73 538 Z
+             M309 190 L246 357 L372 357 Z" fill="#F2F7FF" fill-rule="evenodd"/>
+  </g>
 </svg>

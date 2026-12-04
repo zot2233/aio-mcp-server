@@ -10,7 +10,8 @@ ICT="/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Ex
 DETAIL="AIOMCP-AIO.icon"
 SMALL="AIOMCP-AIO-small.icon"
 
-rm -rf build png
+# 只清图标自己的产物；build/AIOMCPManager.app 与 build/verify 等 GUI 验收件必须保留。
+rm -rf build/AIOMCP.iconset build/ir build/AIOMCP.icns build/Assets.car png
 mkdir -p build/AIOMCP.iconset build/ir png/detailed png/small
 
 # 1. Detailed renders (128-1024)

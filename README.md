@@ -1,8 +1,8 @@
 # AIO MCP — Local MCP Gateway, Aggregator & Manager for macOS
 
-**One MCP server for all your MCP servers — local-first, 127 tools, native SwiftUI manager.**
+**One MCP server for all your MCP servers — local-first, 131 tools, native SwiftUI manager.**
 
-AIO MCP is a local-first MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one Unix-socket endpoint, merges their tools (127 by default), and exposes them to Claude, Cursor, Trae, Qoder, WorkBuddy and any other MCP client. Unlike cloud MCP gateways or Go-based all-in-one servers, AIO MCP keeps credentials on-device (macOS Keychain), applies per-upstream queue policies and mutex groups, and ships a native SwiftUI MCP manager with liquid-glass UI, OAuth 2.1 + PKCE, structured JSONL logs, and live tool inventory — all in one place.
+AIO MCP is a local-first MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one Unix-socket endpoint, merges their tools (131 with this repo's default upstream set), and exposes them to Claude, Cursor, Trae, Qoder, WorkBuddy and any other MCP client. Unlike cloud MCP gateways or Go-based all-in-one servers, AIO MCP keeps credentials on-device (macOS Keychain), applies per-upstream queue policies and mutex groups, and ships a native SwiftUI MCP manager with liquid-glass UI, OAuth 2.1 + PKCE, structured JSONL logs, and live tool inventory — all in one place.
 
 ## Why
 
@@ -10,7 +10,7 @@ Most MCP clients want their own server entries, their own credentials and their 
 
 ## Features
 
-- **MCP gateway / aggregator**: merges `tools/list` from every upstream; name conflicts get a stable prefix and a recorded mapping. The default install exposes **127 tools**: 85 upstream, 39 process and 3 native (`aio_cancel`, `aio_task_status`, `aio_queue_stats`).
+- **MCP gateway / aggregator**: merges `tools/list` from every upstream; name conflicts get a stable prefix and a recorded mapping. The default install exposes **131 tools**: 89 upstream, 39 process and 3 native (`aio_cancel`, `aio_task_status`, `aio_queue_stats`).
 - **MCP proxy with queue policies**: per-upstream `off`, `fifo` or `limit` with configurable concurrency, timeout and priority.
 - **Local-first auth**: IDE connects over a Unix domain socket (directory `700`, socket `600`, kernel peer-uid check). No token in IDE config.
 - **OAuth 2.1 + PKCE**: the hub is the OAuth client. Authorization-code with loopback callback, refresh tokens in the macOS Keychain, automatic refresh before expiry.
@@ -100,9 +100,13 @@ Each upstream has a `queue` block:
 | `fifo` | Strictly serial per upstream | stateful or read/write mixed servers |
 | `limit` | At most N concurrent | stateless queries that tolerate parallelism |
 
-Defaults in this repo: mixed read/write upstreams (`desktop-commander`, `motrix`, `sop-minimal-fix`, `github`) use `fifo`; the exclusive GUI upstreams (`title-refresh`, `kimi-cu-browser`) use `fifo` with low priority; the pure search upstream (`everything-search`) uses `limit` with `max_concurrency: 4`; process tools use `process_concurrency: 4`.
+Defaults in this repo: mixed read/write upstreams (`desktop-commander`, `motrix`, `sop-minimal-fix`, `github`) use `fifo`; the exclusive GUI upstreams (`title-refresh`, `kimi-cu-browser`) use `fifo` with `priority: 10`; the pure search upstream (`everything-search`) uses `limit` with `max_concurrency: 4` and `priority: 100`; process tools use `process_concurrency: 4`.
 
-There is **no global concurrency cap and no queue-length cap**. Limits are per upstream (`max_concurrency`) or per process pool (`process_concurrency`), and queued jobs are unbounded. A `limit` value applies only to that upstream; it does not throttle the hub.
+Priority semantics (2026-12-04, aligned with the implementation): **a smaller `priority` number means higher priority** — the wait list is sorted by `(priority, enqueued)` ascending, so `10` is dispatched before `100`. Priority also applies **across upstreams**, so it overrides global FIFO: among jobs that are already waiting, a later request carrying a smaller priority number is dispatched before an earlier one. The GUI-exclusive upstreams (`title-refresh`, `kimi-cu-browser`, priority 10) therefore run *ahead of* the read-only search upstream (`everything-search`, priority 100), not behind it.
+
+Priority only arbitrates among **queued** jobs. If a free slot is available, a request starts as soon as it arrives, whatever its priority — priority never delays a job that could start right away, and it never reorders requests that never queued together.
+
+There is a **global concurrency cap** and **no queue-length cap**. The cap lives in `limits.global.max_concurrency` (default and repo value `8`) and bounds the number of jobs the hub runs at once across all upstreams and the process pool; a per-upstream `max_concurrency` above the global cap is clamped down to it. There is no limit on how many jobs may wait in a queue. A `limit` value applies to that upstream only, but the global cap still applies to it.
 
 Measured latency (5 calls each, single client) and queue stress (8 concurrent 0.4 s calls against a local mock):
 
@@ -151,6 +155,7 @@ The GUI talks to the same Unix socket as the stdio shim and uses the `admin/*` J
 
 - `admin/status`, `admin/tools`, `admin/logs`, `admin/info`
 - `admin/set_queue`, `admin/set_enabled` (changes persist to `upstreams.json`)
+- `admin/set_tool_enabled`, `admin/set_tool_limit` (per-tool switch and concurrency limit; persisted)
 - `admin/oauth_status`, `admin/oauth_begin`, `admin/oauth_revoke`
 - `admin/http_token_copy` (same-uid socket only; never logged or displayed)
 
@@ -164,7 +169,7 @@ Close the GUI at any time; the launchd service keeps running. `AIO_MCP_SOCK` ove
 - OAuth with a local provider: authorization, no-cache re-resolution, auto-refresh, refresh failure, no-refresh-token expiry, bad state and token-endpoint 500 all produced the expected state.
 - Isolated three-round dry run against a mock upstream: read-only, writes confined to a temp root, invalid arguments, timeout and mid-call crash. Errors came back structured; other upstreams stayed usable; the crashed upstream recovered.
 - `kill -9` on the launchd service: process respawned and the tool list returned to the full count.
-- GUI: the built macOS 27 window rendered the glass panels, all 7 upstreams with live status, the selected upstream's 25 tools and its queue controls.
+- GUI: the built macOS 27 window rendered the glass panels, all 8 upstreams with live status, the selected upstream's 25 tools and its queue controls; toggling a tool, editing its concurrency limit and stepping a priority were each verified to write back to the running server (`admin/set_tool_enabled`, `admin/set_tool_limit`, `admin/set_queue`).
 
 ## Layout
 

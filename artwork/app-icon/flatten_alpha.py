@@ -89,18 +89,19 @@ def write_png(path, w, h, rgb):
 def main():
     src, dst = sys.argv[1], sys.argv[2]
     w, h, ch, buf = read_png(src)
-    # background = opaque pixel safely inside the mask on the middle row
-    # (the document solid fill). Mask-edge AA pixels and the top specular
-    # highlight are not the fill, so sample at 1/16 width, not at the edge.
-    bg = None
-    x = w // 16
-    while x < w:
-        i = (h // 2 * w + x) * ch
-        if ch == 3 or buf[i + 3] == 255:
-            bg = tuple(buf[i:i + 3])
-            break
-        x += 1
-    assert bg is not None, 'no opaque background pixel found'
+    # Sample the dark fill inside the O ring and above the AI glyphs. Pick the
+    # darkest opaque pixel in that small region so a highlight or stroke cannot
+    # become the background used for transparent corner compositing.
+    candidates = []
+    for y in range(max(1, int(h * 0.16)), max(2, int(h * 0.25))):
+        for x in range(int(w * 0.35), int(w * 0.65)):
+            i = (y * w + x) * ch
+            if ch == 4 and buf[i + 3] != 255:
+                continue
+            rgb = tuple(buf[i:i + 3])
+            candidates.append((sum(rgb), rgb))
+    assert candidates, 'no opaque background pixel found'
+    bg = min(candidates)[1]
     out = bytearray(w * h * 3)
     for i in range(w * h):
         s = i * ch

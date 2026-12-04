@@ -219,6 +219,10 @@ class OAuthManager:
             raise CredentialError("no refresh token; re-authorization required")
         refresh_token = self.store.resolve(rec["refresh_ref"])
         cfg = rec.get("cfg") or {}
+        # 记录本次尝试时间：needs_reauth 的瞬时故障自动重试有 5 分钟冷却，
+        # 避免上游每 3 秒重连就打一次 token 端点。
+        rec["last_refresh_attempt_at"] = time.time()
+        self.records.upsert(provider, rec)
         data = urllib.parse.urlencode({
             "grant_type": "refresh_token",
             "refresh_token": refresh_token,
@@ -227,9 +231,16 @@ class OAuthManager:
         try:
             tok = self._token_request(cfg["token_url"], data,
                                       cfg.get("client_secret_ref"))
-        except Exception:
-            rec["state"] = "needs_reauth"
-            self.records.upsert(provider, rec)
+        except CredentialError as e:
+            # 只有 token 端点明确拒绝（HTTP 400/401，invalid_grant 等）才是真的需要重新授权；
+            # URLError / 超时 / 5xx 属于瞬时网络或服务端故障，保留原记录与 refresh token，
+            # 下次启动可自动重试。否则一次断网就把状态永久打成 needs_reauth。
+            msg = str(e)
+            permanent = ("HTTP 400" in msg or "HTTP 401" in msg
+                         or "invalid_grant" in msg or "invalid_token" in msg)
+            if permanent:
+                rec["state"] = "needs_reauth"
+                self.records.upsert(provider, rec)
             raise
         self._save_tokens(provider, cfg, tok)
         return self.status(provider)
@@ -240,7 +251,16 @@ class OAuthManager:
         if st["state"] == "unauthorized":
             raise CredentialError("not authorized")
         if st["state"] == "needs_reauth":
-            raise CredentialError("re-authorization required")
+            # 旧版本可能把一次瞬时网络错误误标成 needs_reauth。
+            # 只要 refresh token 还在，每 5 分钟允许自动重试一次；
+            # 真正被拒时 refresh() 会再次标记，不会无限重试。
+            rec = self.records.get(provider) or {}
+            last = float(rec.get("last_refresh_attempt_at") or 0)
+            if rec.get("refresh_ref") and time.time() - last > 300:
+                self.refresh(provider)
+                st = self.status(provider)
+            else:
+                raise CredentialError("re-authorization required")
         if st["state"] == "expiring":
             self.refresh(provider)
             st = self.status(provider)
@@ -275,7 +295,18 @@ class OAuthManager:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 return json.loads(resp.read().decode())
         except urllib.error.HTTPError as e:
-            raise CredentialError(f"token endpoint HTTP {e.code}")
+            body = ""
+            try:
+                body = e.read().decode(errors="replace")[:300]
+            except Exception:
+                pass
+            # 带上 error code，refresh() 才能区分「令牌被拒」与「服务端临时错误」。
+            code = ""
+            try:
+                code = (json.loads(body).get("error") or "")
+            except Exception:
+                pass
+            raise CredentialError(f"token endpoint HTTP {e.code} {code}".strip())
         except Exception as e:
             raise CredentialError(f"token endpoint failed: {type(e).__name__}")
 
