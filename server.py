@@ -2316,6 +2316,12 @@ class AioServer:
             elif job.error:
                 low = str(job.error).lower()
                 is_auth = any(k in low for k in ("auth", "unauthorized", "401", "token"))
+                if is_auth:
+                    # 2026-12-05：真实调用返回鉴权失败 → 记真实探测失败，
+                    # 令 admin/status 的 usable 立刻转 false，状态不再只信记录。
+                    self.auth_failures[up.raw_name] = {
+                        "reason": f"真实调用鉴权失败：{str(job.error)[:200]}",
+                        "at": time.time()}
                 self._error(send, mid, f"{name} 执行失败：{job.error}",
                             code="AUTH_INVALID" if is_auth else "UPSTREAM_ERROR",
                             tool=name, upstream=up.name, raw=str(job.error),
@@ -2348,6 +2354,9 @@ class AioServer:
                                 client_name=client_name,
                                 client_version=client_version)
                     return
+            # 2026-12-05：真实调用成功 = 真实探测通过，清除该上游鉴权失败标记。
+            if up.spec.get("oauth"):
+                self.auth_failures.pop(up.raw_name, None)
             resp["id"] = mid
             # 2026-12-04：上游 env 由中枢静态注入（如 HUB_CLIENT_ID=minimax），
             # 上游回包自报的 served_client 会把所有调用方都写成同一个身份；
@@ -2849,7 +2858,10 @@ class AioServer:
             missing = "访问令牌即将过期，将自动刷新"
         snap.update(st)
         fail = self.auth_failures.get(up.raw_name)
-        snap.update({"state": state, "usable": state in ("authorized", "expiring"),
+        # 2026-12-05：usable 必须反映真实结果——授权记录说 authorized，但真实调用
+        # 已返回 401（auth_failures 有真实探测失败）时，usable 一律 false，状态不许骗人。
+        snap.update({"state": state,
+                     "usable": state in ("authorized", "expiring") and fail is None,
                      "missing": missing, "pending": bool(self.auth_intent.get(up.raw_name)),
                      "last_error": fail.get("reason") if fail else None,
                      "last_error_at": fail.get("at") if fail else None})
@@ -3449,8 +3461,14 @@ class AioServer:
                     if _up.urlsplit(self.path).path != path:
                         raise ValueError("bad path")
                     hub.oauth.finish(provider, code, state)
-                    if provider in hub.auth_intent:
-                        hub._enable_after_auth(provider)
+                    # 2026-12-05：授权成功后必须让上游重新加载新 token。
+                    # stdio 上游（如 github）的 token 仅在进程启动时经 env(token_env)
+                    # 注入；旧进程会一直拿着旧 token → 真实调用一直 401。
+                    # 此前只有当 provider 在 auth_intent（首次启用触发的授权）时才重启用，
+                    # 对"已启用、运行中上游重新授权"不生效。现无条件重启用：
+                    # _enable_after_auth → resume()+start_once() → _start_proc()
+                    # 会先 _kill_proc() 再以最新钥匙串重建 env，旧进程随之被替换。
+                    hub._enable_after_auth(provider)
                     msg = "授权成功，开关已自动打开，可以关闭此页面。"
                 except Exception as e:
                     hub.auth_intent.pop(provider, None)

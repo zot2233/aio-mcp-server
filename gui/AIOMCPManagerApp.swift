@@ -2,7 +2,11 @@ import SwiftUI
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem?
+
     private func configureWindow(_ w: NSWindow) {
+        // AX 自动化按窗口标题定位：标题栏视觉隐藏，但 AX 标题必须非空。
+        if w.title.isEmpty { w.title = appDisplayName }
         if w.frame.height > 1000 || w.frame.width > 1600 {
             w.setContentSize(NSSize(width: 1100, height: 760))
             w.center()
@@ -19,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installMenuBarIcon()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
@@ -29,6 +34,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             NSApp.activate(ignoringOtherApps: true)
         }
+    }
+
+    private func installMenuBarIcon() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+                let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 1.2, dy: 1.2))
+                ring.lineWidth = 1.5
+                NSColor.black.setStroke()
+                ring.stroke()
+                // 简化 A/I：菜单栏 18pt 下只保留两个字形，不画底板。
+                let a = NSBezierPath()
+                a.move(to: NSPoint(x: 4.2, y: 3.4))
+                a.line(to: NSPoint(x: 7.0, y: 14.4))
+                a.line(to: NSPoint(x: 9.0, y: 14.4))
+                a.line(to: NSPoint(x: 11.8, y: 3.4))
+                a.line(to: NSPoint(x: 9.8, y: 3.4))
+                a.line(to: NSPoint(x: 9.1, y: 6.5))
+                a.line(to: NSPoint(x: 6.8, y: 6.5))
+                a.line(to: NSPoint(x: 6.1, y: 3.4))
+                a.close()
+                NSColor.black.setFill()
+                a.fill()
+                let i = NSBezierPath()
+                i.move(to: NSPoint(x: 11.0, y: 14.4))
+                i.line(to: NSPoint(x: 12.9, y: 14.4))
+                i.line(to: NSPoint(x: 15.0, y: 3.4))
+                i.line(to: NSPoint(x: 13.1, y: 3.4))
+                i.close()
+                i.fill()
+                return true
+            }
+            image.isTemplate = true
+            image.size = NSSize(width: 18, height: 18)
+            button.image = image
+            button.toolTip = "AIO MCP"
+        }
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "打开 AIO MCP", action: #selector(openMainWindow), keyEquivalent: ""))
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "退出 AIO MCP", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
+        for entry in menu.items where entry.action == #selector(openMainWindow) {
+            entry.target = self
+        }
+        item.menu = menu
+        statusItem = item
+    }
+
+    @objc private func openMainWindow() {
+        NSApp.setActivationPolicy(.regular)
+        if let w = NSApp.windows.first {
+            w.makeKeyAndOrderFront(nil)
+        } else {
+            createFallbackWindow()
+        }
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     /// 关闭最后一个窗口后，点击 Dock 或再次打开应用应恢复主窗口。

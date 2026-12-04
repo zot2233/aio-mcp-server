@@ -702,9 +702,9 @@ func isDownstreamClient(_ client: String) -> Bool {
     guard !c.isEmpty, c != "?" else { return false }
     let low = c.lowercased()
     if low == "unknown" { return true }
-    if low.contains("kimi") { return false }
     if isOwnClientName(c) { return false }
-    if low.contains("mavis") || low.contains("local-runtime") { return false }
+    // 不再按 IDE/自动化品牌排除：MiniMax（mavis/local-runtime）、Kimi 等真实 MCP
+    // 客户端都应出现在「下游客户端」。只排除本应用、测试探针和压测脚本。
     if low.contains("test") || low.contains("probe")
         || low.contains("script") || low.contains("smoke")
         || low.contains("verify") || low.contains("recheck")
@@ -723,7 +723,8 @@ func ideDisplayName(_ client: String) -> String {
     if n == "unknown" { return T("client.unknown") }
     if n.contains("workbuddy") || n.contains("work buddy") || n.contains("work-buddy")
         || n.contains("codebuddy") || n.contains("code buddy") { return "WorkBuddy" }
-    if n.contains("kimi") { return "KimiCU" }
+    if n.contains("kimi") { return "Kimi" }
+    if n.contains("mavis") || n.contains("minimax") { return "MiniMax" }
     if n.contains("claude") { return "Claude Code" }
     if n.contains("cursor") { return "Cursor" }
     if n.contains("windsurf") { return "Windsurf" }
@@ -868,9 +869,9 @@ private struct UpstreamIcon: View {
     var body: some View {
         Group {
             if normUpstream(name) == "session_hub" {
-                // 会话中枢（本地组件）：Apple App 图标形状 squircle tile，
-                // 与官方 PNG 行同一 28pt 画布，不再回退小尺寸矢量标。
-                SessionHubTile()
+                // 会话中枢与顶部 AIO MCP 使用完全相同的品牌标、尺寸和中心，
+                // 不再使用另一套带底板/内边距的图标。
+                AIOMMark(size: 28)
             } else if let image = Self.officialImage(for: name) {
                 // 彩色官方标一律保留原色，不再 template 抹灰。
                 Image(nsImage: image)
@@ -886,26 +887,6 @@ private struct UpstreamIcon: View {
         }
         // 与应用标统一 28pt 图形、40pt 槽位；PNG 自身留白由同一画布吸收。
         .frame(width: 28, height: 28)
-    }
-}
-
-/// 会话中枢行图标（交接件十七方案 A：纯代码绘制，无 PNG 资产、无拷贝行部署坑）。
-/// 深底 squircle（圆角 ≈ 边长 × 0.2237，continuous 曲率，对齐 AIOMCP.icns 外轮廓）
-/// + 白 A + 品牌蓝 I，字形复用同文件 AIOMarkA / AIOMarkI Shape，与应用标同一视觉语言。
-private struct SessionHubTile: View {
-    var body: some View {
-        let side: CGFloat = 28
-        RoundedRectangle(cornerRadius: side * 0.2237, style: .continuous)
-            .fill(Color(red: 0.086, green: 0.098, blue: 0.125))
-            .overlay {
-                ZStack {
-                    AIOMarkI().fill(Brand.blue)
-                    AIOMarkA().fill(Color.white, style: FillStyle(eoFill: true))
-                }
-                .padding(side * 0.16)
-            }
-            .frame(width: side, height: side)
-            .accessibilityLabel("session-hub")
     }
 }
 
@@ -1194,6 +1175,21 @@ struct ContentView: View {
     @State private var statusTimer: Timer?
     @State private var logTimer: Timer?
     @State private var ideTimer: Timer?
+    // 系统侧栏按钮直接写此绑定。关闭/展开时禁用事务动画，
+    // 不再叠加第二条 SwiftUI 过渡曲线。
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { columnVisibility },
+            set: { newValue in
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    columnVisibility = newValue
+                }
+            }
+        )
+    }
 
     /// 本机设备图标：优先 system_profiler 的 machine_name（新 Mac 标识符不含 MacBook 字样，
     /// hw.model 不可靠）；未加载完时回退 hw.model 启发式。按机型显示对应 SF Symbol。
@@ -1309,22 +1305,27 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
 
     var body: some View {
         ZStack {
-            NavigationSplitView {
+            NavigationSplitView(columnVisibility: sidebarVisibility) {
                 sidebar
             } detail: {
                 detail
             }
-            // Apple Notes 同款：系统原生 balanced 样式收放（去掉自定义动画，避免窗口缩放残影）。
+            // 保持系统 balanced 布局；可见性事务已禁用动画。
             .navigationSplitViewStyle(.balanced)
             .background(Color.clear)
         }
         .id(i18n.lang)
         .containerBackground(Color(nsColor: .windowBackgroundColor), for: .window)
         .background(Color(nsColor: .windowBackgroundColor))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("aio.window.root")
+        .accessibilityLabel(Text(appDisplayName))
         .frame(minWidth: 1100, idealWidth: 1100, maxWidth: .infinity,
                minHeight: 760, idealHeight: 760, maxHeight: .infinity)
         // 分屏/全屏拉出后回落到最小尺寸，避免留着一个超大空窗。
         .background(WindowSizeNormalizer())
+        // 隐藏系统侧栏钮（改为自绘，保证与返回/主页同规格）。
+        .background(SystemSidebarToggleStyler())
         .onAppear {
             selected = HomeKey.id
             refresh()
@@ -1332,26 +1333,31 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             startTimers()
         }
         .onDisappear { stopTimers() }
+        .onReceive(NotificationCenter.default.publisher(for: .aioToggleSidebar)) { _ in
+            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             ideNow = Date()
             refreshClientCalls()
             refreshLogs()
             refresh()
         }
-        // 三颗独立原生圆钮：返回 / 首页 / 日志，不使用系统分组胶囊。
+        // 三颗圆钮（侧栏 / 返回 / 主页）走同一个 toolbarCircleButton：
+        // 直径、图标视觉大小、上下留白与水平中线全部一致。
         .toolbar {
             ToolbarItem(placement: .navigation) {
-                toolbarCircleButton(symbol: "chevron.left", help: T("back")) { goBack() }
+                toolbarCircleButton(symbol: "chevron.left", help: T("back"),
+                                     identifier: "aio.toolbar.back") { goBack() }
             }
             .sharedBackgroundVisibility(.hidden)
             ToolbarItem(placement: .automatic) {
                 toolbarCircleButton(symbol: "house", help: T("home"),
+                                     identifier: "aio.toolbar.home",
                                      dimmed: selected == HomeKey.id) {
                     navHistory.removeAll()
                     navigate(to: HomeKey.id)
                 }
                 .disabled(selected == HomeKey.id)
-                .accessibilityIdentifier("home-button")
             }
             .sharedBackgroundVisibility(.hidden)
         }
@@ -1370,6 +1376,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                     .foregroundStyle(Color.green)
                     .help(T("downstream.device", deviceModel.isEmpty ? "Mac" : deviceModel))
                     .frame(width: SidebarGrid.iconSlot, alignment: .center)
+                    .accessibilityIdentifier("aio.sidebar.device")
+                    .accessibilityLabel(Text(T("downstream.device", deviceModel.isEmpty ? "Mac" : deviceModel)))
                 Color.clear.frame(width: SidebarGrid.textGap, height: 1)
                 Text(T("downstream.sidebar"))
                     .font(.system(size: 14, weight: .semibold))
@@ -1392,14 +1400,14 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                             let online = ideIsOnline(d)
                             let showing = displayedIDE?.key == d.key
                             Button {
-                                withAnimation(.easeInOut(duration: 0.12)) {
-                                    if showing {
-                                        expandedIDE = nil
-                                        ideInfoCollapsed = true
-                                    } else {
-                                        expandedIDE = d.key
-                                        ideInfoCollapsed = false
-                                    }
+                                // 不用位移动画：底部面板高度变化会推动上方 ScrollView，
+                                // 在分屏滚动时表现为侧栏整体拉伸/抖动。状态直接切换。
+                                if showing {
+                                    expandedIDE = nil
+                                    ideInfoCollapsed = true
+                                } else {
+                                    expandedIDE = d.key
+                                    ideInfoCollapsed = false
                                 }
                             } label: {
                                 IDEIcon(key: d.key, label: d.name, online: online, size: 28)
@@ -1407,6 +1415,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                             .buttonStyle(.plain)
                             .help("\(d.name) · \(online ? "online" : "offline")")
                             .accessibilityLabel(Text(d.name))
+                            .accessibilityIdentifier("aio.sidebar.downstream.\(d.key)")
+                            .accessibilityValue(Text(online ? T("connected") : T("disconnected")))
+                            .accessibilityAddTraits(showing ? AccessibilityTraits.isSelected : AccessibilityTraits())
                         }
                     }
                     if let d = displayedIDE {
@@ -1447,12 +1458,16 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                                         .opacity(ideIsOnline(d) ? 1 : 0.55)
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityIdentifier("aio.sidebar.downstream.\(d.key).upstream.\(upName)")
+                                    .accessibilityLabel(Text(status?.upstreams.first {
+                                        normUpstream($0.name) == upName
+                                    }?.displayLabel ?? upName))
                                 }
                             }
                         }
                         .padding(.leading, SidebarGrid.rowInset + SidebarGrid.dotSlot)
                         .padding(.top, 4)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .transition(.opacity)
                     }
                 }
                 // 左内距 20 = 上游行内距 8 + 点槽 16 + 32 图标居中偏移 4，
@@ -1499,6 +1514,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                         .frame(width: 8, height: 8)
                         .frame(width: SidebarGrid.dotSlot, alignment: .center)
                     AIOMMark(size: 28)
+                        .frame(width: 28, height: 28)
                         .frame(width: SidebarGrid.iconSlot, alignment: .center)
                     Color.clear.frame(width: SidebarGrid.textGap, height: 1)
                     Text(appDisplayName)
@@ -1514,6 +1530,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .help(health.helpText)
             .padding(.top, 8)
             .padding(.leading, 8)
+            .accessibilityIdentifier("aio.sidebar.home")
+            .accessibilityLabel(Text(appDisplayName))
+            .accessibilityValue(Text(health.title))
+            .accessibilityHint(Text(health.helpText))
 
             Rectangle()
                 .fill(Color(nsColor: .separatorColor))
@@ -1538,6 +1558,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                         }
                         .buttonStyle(.plain)
                         .help(T("add.help"))
+                        .accessibilityIdentifier("aio.sidebar.add")
+                        .accessibilityLabel(Text(T("add.help")))
                     }
                     // 三区块标题同网格：文字左缘 = 点槽 16 + 图标槽 40 + 间距 8（相对内容区）。
                     .padding(.leading, SidebarGrid.rowInset + SidebarGrid.dotSlot
@@ -1569,11 +1591,14 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .padding(12)
         // 侧栏改成不透明底色：避免系统 vibrancy 在分屏下持续重算模糊。
         .background(Color(nsColor: .windowBackgroundColor))
-        .navigationSplitViewColumnWidth(min: 264, ideal: 264, max: 264)
+        // min=ideal=max=264 会把系统分隔条锁死，拖拽时与约束冲突，表现为抖动/回弹。
+        // 给默认宽度和有效范围即可；不要把拖拽中的实时宽度写回 ideal，避免布局反馈。
+        .navigationSplitViewColumnWidth(min: 240, ideal: 264, max: 360)
     }
 
     /// 工具栏圆钮：返回/首页/日志三颗同尺寸、同圆度、同材质，等距排列。
     private func toolbarCircleButton(symbol: String, help: String,
+                                     identifier: String,
                                      dimmed: Bool = false,
                                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -1588,6 +1613,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .help(help)
         // 三颗钮的 SF Symbol 默认辅助名都叫 Back，逐一改成语义名（返回/首页/日志）。
         .accessibilityLabel(Text(help))
+        .accessibilityIdentifier(identifier)
     }
 
     /// 2026-12-04 审查 P2-7：三个定时器过去无条件跑——2 秒拉 status/tools、3 秒读整窗日志、
@@ -1739,6 +1765,21 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         .buttonStyle(.plain)
         .help(T("upstream.help", up.displayLabel))
+        .accessibilityIdentifier("aio.sidebar.upstream.\(up.name)")
+        .accessibilityLabel(Text(up.displayLabel))
+        .accessibilityValue(Text(sidebarStatus(up)))
+        .accessibilityHint(Text(T("upstream.help", up.displayLabel)))
+    }
+
+    /// 侧栏上游行的可读状态：工具数 · 模式 · 就绪/停用 · 排队与执行数。
+    private func sidebarStatus(_ up: UpstreamInfo) -> String {
+        var parts = [T("upstream.tools", up.tools), up.mode]
+        if !up.enabled { parts.append(T("state.off")) }
+        else { parts.append(up.ready ? T("state.ready") : T("state.not_ready")) }
+        if up.qlen + up.active > 0 {
+            parts.append("\(T("upstream.queue", up.qlen)) · \(T("upstream.active", up.active))")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func sideTag(_ s: String, width: CGFloat) -> some View {
@@ -1774,6 +1815,11 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         .buttonStyle(.plain)
         .help(T("language"))
+        .accessibilityIdentifier(l == .zh ? "aio.lang.zh" : "aio.lang.en")
+        .accessibilityLabel(Text(l == .zh ? T("lang.zh") : T("lang.en")))
+        .accessibilityValue(Text(i18n.lang == l ? T("current") : ""))
+        .accessibilityAddTraits(i18n.lang == l ? AccessibilityTraits.isSelected : AccessibilityTraits())
+        .accessibilityHint(Text(T("language")))
     }
 
     /// 把服务端返回的 error 字段整理成可展示的一行文本。
@@ -1938,6 +1984,73 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
+/// 统一系统侧栏钮外观。实测 SwiftUI 无法把这个系统 item 移到自绘位置，且其玻璃圆
+/// 比自绘返回/主页更大更低；这里保留它的侧栏槽位（分隔线左侧），把 item 视图换成
+/// 与 toolbarCircleButton 相同的 28pt 圆钮，三颗圆径、图标大小与中线随之统一。
+private struct SystemSidebarToggleStyler: NSViewRepresentable {
+    final class Coordinator: NSObject {
+        weak var window: NSWindow?
+        private var timer: Timer?
+        private var installed = false
+        func bind(_ window: NSWindow) {
+            guard self.window !== window else { return }
+            self.window = window
+            installed = false
+            timer?.invalidate()
+            let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+                self?.installIfNeeded()
+            }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+            installIfNeeded()
+        }
+        func installIfNeeded() {
+            guard !installed, let tb = window?.toolbar,
+                  let item = tb.items.first(where: {
+                      $0.itemIdentifier.rawValue == "com.apple.SwiftUI.navigationSplitView.toggleSidebar"
+                  }) else { return }
+            let btn = NSButton()
+            btn.isBordered = false
+            btn.bezelStyle = .regularSquare
+            btn.imagePosition = .imageOnly
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+            btn.image = NSImage(systemSymbolName: "sidebar.left",
+                                accessibilityDescription: T("sidebar.toggle"))?
+                .withSymbolConfiguration(cfg)
+            btn.contentTintColor = .labelColor
+            btn.wantsLayer = true
+            btn.layer?.cornerRadius = 14
+            btn.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            btn.frame = NSRect(x: 0, y: 0, width: 28, height: 28)
+            btn.target = self
+            btn.action = #selector(toggleSidebarAction)
+            btn.setAccessibilityIdentifier("aio.toolbar.sidebar")
+            btn.setAccessibilityLabel(T("sidebar.toggle"))
+            btn.toolTip = T("sidebar.toggle")
+            item.view = btn
+            item.minSize = NSSize(width: 28, height: 28)
+            item.maxSize = NSSize(width: 28, height: 28)
+            installed = true
+        }
+        @objc func toggleSidebarAction() {
+            NotificationCenter.default.post(name: .aioToggleSidebar, object: nil)
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        let proxy = WindowBindingProxy()
+        proxy.onWindowChange = { context.coordinator.bind($0) }
+        view.addSubview(proxy)
+        return view
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+extension Notification.Name {
+    static let aioToggleSidebar = Notification.Name("aioToggleSidebar")
+}
+
 // MARK: - 全局路由键与输入框判定
 
 enum HomeKey {
@@ -1977,6 +2090,12 @@ struct HomeDashboard: View {
     @State private var logWindow: Int = 3600
     // 鼠标点选行只保留选中底色。
     @State private var selectedCallId: String?
+    // 是否跟随最新端（列表顶部）。只有用户停在最新端时才随新调用滚动；
+    // 用户一旦滚离顶部就停止自动跟随，等其自行回到顶部再恢复。
+    @State private var followNewest = true
+    // 用户滚离顶部期间冻结列表内容：否则新行从顶部插入会把视图顶走，
+    // 看起来仍然像「自动跟随」，只是方向相反。回顶部时解除冻结并切回实时数据。
+    @State private var frozenCalls: [LogEvent]?
     @State private var taskNotice = ""
     // 刷新按钮：环状对称旋转，最多 0.9 秒即停，不等慢请求。
     @State private var refreshing = false
@@ -2008,6 +2127,15 @@ struct HomeDashboard: View {
     private func clientLabel(_ raw: String?) -> String {
         guard let raw, !raw.isEmpty, raw != "unknown" else { return T("client.unknown") }
         return ideDisplayName(raw)
+    }
+
+    /// 来源（下游）列：客户端名 + 调用方自报版本号；版本为空时不显示多余空格。
+    /// client_version 由 MCP initialize 的 clientInfo.version 透传，用于区分同一 IDE 的多版本。
+    private func clientLabel(_ call: LogEvent) -> String {
+        let base = clientLabel(call.clientName)
+        guard let v = call.clientVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !v.isEmpty else { return base }
+        return "\(base) \(v)"
     }
 
     private var selectedClientLabel: String {
@@ -2166,11 +2294,16 @@ struct HomeDashboard: View {
             // 左侧：AIO 标 + 标题（绿点已去掉，健康色由侧栏标题承载）。
             HStack(spacing: 10) {
                 AIOMMark(size: 30)
+                    .accessibilityHidden(true)
                 Text(appDisplayName)
                     .font(.system(size: 26, weight: .semibold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("aio.home.title")
+            .accessibilityLabel(Text(appDisplayName))
+            .accessibilityAddTraits([.isStaticText, .isHeader])
             Spacer(minLength: 8)
             // 右侧状态：12pt + fixedSize 保证一行不换行；靠左让出刷新按钮空间。
             VStack(alignment: .trailing, spacing: 3) {
@@ -2248,6 +2381,8 @@ struct HomeDashboard: View {
             }
             .buttonStyle(.plain)
             .help(T("refresh"))
+            .accessibilityIdentifier("aio.home.refresh")
+            .accessibilityLabel(Text(T("refresh")))
         }
         .padding(14)
         .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
@@ -2271,8 +2406,10 @@ struct HomeDashboard: View {
         let failedCount = rows.filter { callState($0) == .failed }.count
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3),
                          spacing: 10) {
-            metric(T("metric.queued"), "\(queuedCount)", "hourglass", .orange)
-            metric(T("metric.running"), "\(runningCount)", "bolt.fill", .green)
+            metric(T("metric.queued"), "\(queuedCount)", "hourglass", .orange,
+                   id: "aio.home.metric.queued")
+            metric(T("metric.running"), "\(runningCount)", "bolt.fill", .green,
+                   id: "aio.home.metric.running")
             // 异常条数：数值左、图标+标签右，与其它两卡同一网格；复制按钮固定 14pt 占位避免挤压标签。
             HStack(spacing: 0) {
                 Text("\(failedCount)")
@@ -2308,13 +2445,30 @@ struct HomeDashboard: View {
                     }
                 }
             }
+            // AX 一次激活即复制全部异常摘要（不经过「先变复制再点」的两步视觉态）。
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("aio.home.metric.issues")
+            .accessibilityLabel(Text(T("metric.issues")))
+            .accessibilityValue(Text("\(failedCount)"))
+            .accessibilityHint(Text(T("issues.copy_all_help")))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                guard !issues.isEmpty else { return }
+                copyAllIssues()
+                issueLabelIsCopy = false
+            }
         }
     }
 
     private func metric(_ title: String, _ value: String,
-                        _ icon: String, _ tint: Color) -> some View {
+                        _ icon: String, _ tint: Color, id: String) -> some View {
         // 数值居中于左半、图标+标签居中于右半（内容与详情页统计卡共用）。
         StatTileContent(value: value, label: title, icon: icon, tint: tint)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(title))
+            .accessibilityValue(Text(value))
+            .accessibilityAddTraits(.isStaticText)
+            .accessibilityIdentifier(id)
             .glassCard(18)
     }
 
@@ -2342,7 +2496,7 @@ struct HomeDashboard: View {
     /// 只有选中了具体筛选值（active）才用蓝底白字提示「该筛选正在生效」。
     @ViewBuilder
     private func filterMenu<Content: View>(_ label: String, value: String,
-                                          active: Bool,
+                                          active: Bool, id: String,
                                           @ViewBuilder menu: () -> Content) -> some View {
         Menu {
             menu()
@@ -2367,11 +2521,21 @@ struct HomeDashboard: View {
         // （实测截图为蓝色文字列头式）。默认 menuStyle 才原样渲染 label 的 glassEffect 胶囊。
         .menuIndicator(.hidden)
         .fixedSize(horizontal: true, vertical: false)
+        .accessibilityIdentifier(id)
+        .accessibilityLabel(Text(label + " " + value))
+        .accessibilityAddTraits(active ? AccessibilityTraits.isSelected : AccessibilityTraits())
+    }
+
+    /// 筛选条件指纹：变化时解除冻结并从最新端重新展示。
+    private var filterSignature: String {
+        "\(resultFilter)|\(upstreamFilter)|\(clientFilter)|\(logWindow)"
     }
 
     private var callsCard: some View {
+        // 冻结期间用快照渲染，保证用户查看旧记录时列表内容与位置都不动。
+        let rows = frozenCalls ?? calls
         // 收紧标题→表头、表头→首行的空隙；字体与滚动逻辑保持不变。
-        VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(T("calls.title"))
                     .font(.system(size: 15, weight: .semibold))
@@ -2390,7 +2554,7 @@ struct HomeDashboard: View {
                     .foregroundStyle(.secondary)
                     .padding(.trailing, 4)
                 filterMenu(T("filter.time"), value: T("filter.minutes", logWindow / 60),
-                           active: logWindow != 3600) {
+                           active: logWindow != 3600, id: "aio.home.filter.time") {
                     // 「全部」档已删：去行数上限后无限时间窗会把大日志全量灌进列表。
                     ForEach([300, 1800, 3600], id: \.self) { sec in
                         menuItem(T("filter.minutes", sec / 60),
@@ -2399,7 +2563,7 @@ struct HomeDashboard: View {
                 }
                 filterMenu(T("filter.result"), value: resultFilter == "all" ? T("filter.all")
                                     : (resultFilter == "ok" ? T("result.ok") : T("result.fail")),
-                           active: resultFilter != "all") {
+                           active: resultFilter != "all", id: "aio.home.filter.result") {
                     menuItem(T("filter.all"), selected: resultFilter == "all") { resultFilter = "all" }
                     menuItem(T("result.ok"), selected: resultFilter == "ok") { resultFilter = "ok" }
                     menuItem(T("result.fail"), selected: resultFilter == "failed") { resultFilter = "failed" }
@@ -2407,7 +2571,7 @@ struct HomeDashboard: View {
                 filterMenu(T("filter.upstream"), value: upstreamFilter == "all" ? T("filter.all")
                                     : (upstreamFilter == "__native__" ? T("filter.native")
                                        : (status?.upstreams.first { $0.name == upstreamFilter }?.displayLabel ?? upstreamFilter)),
-                           active: upstreamFilter != "all") {
+                           active: upstreamFilter != "all", id: "aio.home.filter.upstream") {
                     menuItem(T("filter.all"), selected: upstreamFilter == "all") { upstreamFilter = "all" }
                     menuItem(T("filter.native"), selected: upstreamFilter == "__native__") { upstreamFilter = "__native__" }
                     ForEach(status?.upstreams ?? []) { up in
@@ -2416,7 +2580,7 @@ struct HomeDashboard: View {
                 }
                 filterMenu(T("filter.client"), value: clientFilter == "all" ? T("filter.all")
                                     : selectedClientLabel,
-                           active: clientFilter != "all") {
+                           active: clientFilter != "all", id: "aio.home.filter.client") {
                     menuItem(T("filter.all"), selected: clientFilter == "all") { clientFilter = "all" }
                     menuItem(T("client.unknown"), selected: clientFilter == "__unknown__") { clientFilter = "__unknown__" }
                     ForEach(knownClients.filter { $0.key != "unknown" }, id: \.key) { item in
@@ -2447,13 +2611,13 @@ struct HomeDashboard: View {
 
                     Divider().opacity(0.25)
 
-                    if calls.isEmpty {
+                    if rows.isEmpty {
                         emptyState(T("calls.empty"))
                     } else {
                         ScrollViewReader { proxy in
                             ScrollView {
                                 LazyVStack(alignment: .leading, spacing: 0) {
-                                    ForEach(calls) { c in
+                                    ForEach(rows) { c in
                                         callRow(c, columns: cols).id(c.id)
                                     }
                                     Color.clear.frame(height: 1).id("calls-bottom")
@@ -2461,15 +2625,33 @@ struct HomeDashboard: View {
                                 .padding(.bottom, 8)
                             }
                             .scrollIndicators(.hidden)
-                            .onChange(of: calls.count) { _, _ in
-                                // calls 是「新→旧」倒序（见 calls 计算处的 .reversed()），
-                                // 最新一条在列表顶部。原先滚到 "calls-bottom"（ForEach 之后、
-                                // 即最旧一端），每来一条新调用就把用户甩到最旧记录。
-                                // 正确做法：滚到顶部（最新一条）。
+                            // calls 是「新→旧」倒序，最新一条在列表顶部。
+                            // 记录用户是否停在最新端：只有停在顶部时才跟随新调用；
+                            // 滚离顶部（去看旧记录）期间绝不抢滚动位置，回顶部自动恢复。
+                            .onScrollGeometryChange(for: Bool.self) { geo in
+                                geo.visibleRect.minY <= 8
+                            } action: { wasAtNewest, atNewest in
+                                followNewest = atNewest
+                                if wasAtNewest && !atNewest {
+                                    frozenCalls = calls
+                                } else if !wasAtNewest && atNewest {
+                                    frozenCalls = nil
+                                }
+                            }
+                            // 用户主动改筛选：解除冻结，回到最新端重新展示。
+                            .onChange(of: filterSignature) { _, _ in
+                                frozenCalls = nil
+                                followNewest = true
+                                if let top = calls.first {
+                                    proxy.scrollTo(top.id, anchor: .top)
+                                }
+                            }
+                            // 用首行 id 而不是 count：时间窗滑动导致「进一条、出一条」
+                            // 时 count 不变，但首行已换，仍需跟随。
+                            .onChange(of: calls.first?.id) { _, _ in
+                                guard followNewest, let top = calls.first else { return }
                                 withAnimation(.easeOut(duration: 0.18)) {
-                                    if let top = calls.first {
-                                        proxy.scrollTo(top.id, anchor: .top)
-                                    }
+                                    proxy.scrollTo(top.id, anchor: .top)
                                 }
                             }
                         }
@@ -2571,7 +2753,7 @@ struct HomeDashboard: View {
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .lineLimit(1).truncationMode(.middle)
                 .frame(width: columns.tool, alignment: .leading)
-            Text(clientLabel(c.clientName))
+            Text(clientLabel(c))
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.middle)
@@ -2586,6 +2768,9 @@ struct HomeDashboard: View {
                 .foregroundStyle(.orange)
                 .frame(width: columns.result, alignment: .center)
                 .help(T("call.fetch_result_help", ticket))
+                .accessibilityIdentifier("aio.home.call.fetch.\(ticket)")
+                .accessibilityLabel(Text(T("call.fetch_result")))
+                .accessibilityHint(Text(T("call.fetch_result_help", ticket)))
             } else {
                 Text(callStateText(c))
                     .font(.system(size: 10, weight: .semibold))
@@ -2615,6 +2800,20 @@ struct HomeDashboard: View {
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture { selectedCallId = c.id }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("aio.home.call.\(c.id)")
+        .accessibilityLabel(Text(callRowLabel(c)))
+        .accessibilityValue(Text(callStateText(c)))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { selectedCallId = c.id }
+    }
+
+    /// 调用行的可读摘要（工具 · 下游 · 结果 · 时间 · 上游 · 耗时）。
+    private func callRowLabel(_ c: LogEvent) -> String {
+        let tool = c.tool ?? c.event
+        return [tool, clientLabel(c), clockText(c.epoch),
+                c.upstream ?? "native", durationText(c.durationMs)]
+            .joined(separator: " · ")
     }
 
 
@@ -2828,6 +3027,7 @@ struct UpstreamDetail: View {
                     }
                     .buttonStyle(.glassProminent)
                     .accessibilityLabel(Text(T("detail.rename_save")))
+                    .accessibilityIdentifier("aio.detail.\(up.name).rename.save")
                     Button { cancelNameEdit() } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .semibold))
@@ -2835,6 +3035,7 @@ struct UpstreamDetail: View {
                     }
                     .buttonStyle(.glass)
                     .accessibilityLabel(Text(T("cancel")))
+                    .accessibilityIdentifier("aio.detail.\(up.name).rename.cancel")
                 } else {
                     Button {
                         beginNameEdit()
@@ -2845,6 +3046,9 @@ struct UpstreamDetail: View {
                     }
                     .buttonStyle(.plain)
                     .help(T("detail.rename_help"))
+                    .accessibilityIdentifier("aio.detail.\(up.name).rename")
+                    .accessibilityLabel(Text(displayName))
+                    .accessibilityHint(Text(T("detail.rename_help")))
                 }
                 Text(state.label)
                     .font(.system(size: 12, weight: .semibold))
@@ -2853,6 +3057,8 @@ struct UpstreamDetail: View {
                     .padding(.horizontal, 10).padding(.vertical, 4)
                     .frame(minHeight: 24, alignment: .center)
                     .background(Color.primary.opacity(0.07), in: .capsule)
+                    .accessibilityIdentifier("aio.detail.\(up.name).state")
+                    .accessibilityLabel(Text(state.label))
                 // 授权状态挪到状态胶囊右边同组；与状态徽章同字体/字号/字重/内距/高度。
                 if let oauth {
                     if oauth.state == "authorized" {
@@ -2871,6 +3077,8 @@ struct UpstreamDetail: View {
                         }
                         .buttonStyle(.plain)
                         .onHover { hoveredOAuth = $0 }
+                        .accessibilityIdentifier("aio.detail.\(up.name).oauth")
+                        .accessibilityLabel(Text(label(oauth.state)))
                     } else {
                         // 未授权/将过期/需重授权：只显示授权按钮，点了才授权。
                         Button(T("oauth.begin")) {
@@ -2883,6 +3091,8 @@ struct UpstreamDetail: View {
                             }
                         }
                         .buttonStyle(.glassProminent)
+                        .accessibilityIdentifier("aio.detail.\(up.name).oauth")
+                        .accessibilityLabel(Text(T("oauth.begin")))
                     }
                 }
                 if !nameMessage.isEmpty {
@@ -2944,6 +3154,8 @@ struct UpstreamDetail: View {
             .toggleStyle(.switch)
             .labelsHidden()
             .tint(Brand.blue)
+            .accessibilityIdentifier("aio.detail.\(up.name).enable")
+            .accessibilityLabel(Text(T("enable") + " " + displayName))
             // 与工具行开关同一内缩量：两者都往卡片内侧收 8pt，而不是贴边。
             .padding(.trailing, 8)
         }
@@ -3007,17 +3219,25 @@ struct UpstreamDetail: View {
 
     private var liveStats: some View {
         HStack(spacing: 12) {
-            statTile("\(up.qlen)", T("stat.queue"), "hourglass", .orange)
-            statTile("\(up.active)", T("stat.running"), "bolt.fill", .green)
-            statTile("\(upIssues.count)", T("stat.issues"), "exclamationmark.triangle.fill", .red)
+            statTile("\(up.qlen)", T("stat.queue"), "hourglass", .orange,
+                     id: "aio.detail.\(up.name).stat.queue")
+            statTile("\(up.active)", T("stat.running"), "bolt.fill", .green,
+                     id: "aio.detail.\(up.name).stat.running")
+            statTile("\(upIssues.count)", T("stat.issues"), "exclamationmark.triangle.fill", .red,
+                     id: "aio.detail.\(up.name).stat.issues")
         }
         .frame(maxWidth: .infinity)
     }
 
     /// 与首页统计卡同一版式（共用 StatTileContent）：数值居中左半、图标+标签居中右半，无描述行。
     private func statTile(_ value: String, _ label: String,
-                          _ icon: String, _ tint: Color) -> some View {
+                          _ icon: String, _ tint: Color, id: String) -> some View {
         StatTileContent(value: value, label: label, icon: icon, tint: tint)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(label))
+            .accessibilityValue(Text(value))
+            .accessibilityAddTraits(.isStaticText)
+            .accessibilityIdentifier(id)
             .background(Color.primary.opacity(0.06),
                         in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
@@ -3034,22 +3254,26 @@ struct UpstreamDetail: View {
                 GlassNumberField(label: T("policy.concurrency_label"), text: $concurrency,
                                  minValue: 1, maxValue: max(1, globalMax ?? 8),
                                  enabled: mode == "limit",
-                                 onCommit: { self.commitConcurrency() })
+                                 onCommit: { self.commitConcurrency() },
+                                 accessibilityID: "aio.detail.\(up.name).concurrency")
                     .frame(width: 158, height: 46)
                 Spacer(minLength: 12)
                 GlassNumberField(label: T("policy.timeout"), text: $timeout,
                                  minValue: 1, maxValue: 3600, unit: "s",
-                                 onCommit: { self.applyQueue(changed: [.timeout]) })
+                                 onCommit: { self.applyQueue(changed: [.timeout]) },
+                                 accessibilityID: "aio.detail.\(up.name).timeout")
                     .frame(width: 158, height: 46)
                 Spacer(minLength: 12)
                 GlassNumberField(label: T("policy.priority"), text: $priority,
                                  minValue: 1, maxValue: 1000,
-                                 onCommit: { self.applyQueue(changed: [.priority]) })
+                                 onCommit: { self.applyQueue(changed: [.priority]) },
+                                 accessibilityID: "aio.detail.\(up.name).priority")
                     .frame(width: 158, height: 46)
                 Spacer(minLength: 12)
                 GlassSegmented(labels: [T("policy.off"), T("policy.fifo"), T("policy.limit")],
                                tags: ["off", "fifo", "limit"], selection: $mode,
-                               onCommit: { applyQueue(mode: $0) })
+                               onCommit: { applyQueue(mode: $0) },
+                               accessibilityID: "aio.detail.\(up.name).mode")
                     .frame(width: 226, height: 46)
             }
             .font(.callout)
@@ -3065,6 +3289,8 @@ struct UpstreamDetail: View {
                         Label(T("copy.http"), systemImage: "link")
                     }
                     .buttonStyle(.glass)
+                    .accessibilityIdentifier("aio.detail.\(up.name).copy_http")
+                    .accessibilityLabel(Text(T("copy.http")))
                     Button {
                         client.call("admin/http_token_copy") { resp in
                             if let r = resp["result"] as? [String: Any],
@@ -3076,6 +3302,8 @@ struct UpstreamDetail: View {
                         Label(T("copy.token"), systemImage: "key")
                     }
                     .buttonStyle(.glass)
+                    .accessibilityIdentifier("aio.detail.\(up.name).copy_token")
+                    .accessibilityLabel(Text(T("copy.token")))
                     Spacer()
                     Text(copied).font(.caption).foregroundStyle(.secondary)
                 }
@@ -3203,7 +3431,10 @@ struct UpstreamDetail: View {
                 Text(T("tools.title")).font(.system(size: 15, weight: .semibold))
                 Spacer()
             }
-            LazyVStack(spacing: 10) {
+            // 全部工具行一次性进视图树：LazyVStack 只实例化屏内行，AX 自动化
+            // 看不到未渲染的工具，无法「定位每一行工具」。工具数按上游有界（≤127），
+            // 行内已是轻量填充、无玻璃模糊，全量渲染成本可接受。
+            VStack(spacing: 10) {
                 ForEach(tools) { t in
                     toolRow(t)
                 }
@@ -3247,12 +3478,15 @@ struct UpstreamDetail: View {
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Color.primary.opacity(0.07), in: Capsule())
                         .help(T("tools.upstream_off_help"))
+                        .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name).upstream_off")
+                        .accessibilityLabel(Text(T("tools.upstream_off")))
                 }
                 Text(t.displayName).font(.system(size: 13, weight: .bold, design: .monospaced))
                     .lineLimit(1).truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.leading, 12)
                     .contentShape(Rectangle())
+                    .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name).name")
                 // 并发控件：标签在外、数字胶囊为下拉锚点；与开关拉开 16pt。
                 HStack(spacing: 8) {
                     Text(T("tools.limit_label"))
@@ -3277,6 +3511,9 @@ struct UpstreamDetail: View {
                                                         lineWidth: 0.5))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name).limit")
+                    .accessibilityLabel(Text(T("tools.limit_label") + " " + (configuredLimit == 0
+                        ? T("tools.inherit_value", limit) : "\(limit)")))
                     .help(configuredLimit == 0
                           ? T("tools.inherit_help", limit)
                           : (configuredLimit ?? limit) > limit
@@ -3286,7 +3523,8 @@ struct UpstreamDetail: View {
                         set: { if !$0 { pickerTool = nil } }), arrowEdge: .bottom) {
                         ToolLimitPicker(cap: cap,
                                         current: min(max(0, configuredLimit ?? 0), cap),
-                                        effective: limit) { n in
+                                        effective: limit,
+                                        accessibilityID: "aio.detail.\(up.name).tool.\(t.name).limit") { n in
                             setToolLimit(t.name, n)
                             pickerTool = nil
                         }
@@ -3321,6 +3559,8 @@ struct UpstreamDetail: View {
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .tint(Brand.blue)
+                .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name).toggle")
+                .accessibilityLabel(Text(T("enable") + " " + t.displayName))
                 .padding(.trailing, 8)
                 .help(T("tools.switch_help"))
             }
@@ -3367,6 +3607,17 @@ struct UpstreamDetail: View {
         }
         .onHover { hoveredTool = $0 ? t.name : nil }
         .id(t.name)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name)")
+        .accessibilityLabel(Text(t.displayName))
+        .accessibilityValue(Text([T("tools.limit_label") + " \(limit)",
+                                  enabled ? T("a11y.on") : T("a11y.off"),
+                                  t.isUpstreamReady ? "" : T("tools.upstream_off")]
+                                 .filter { !$0.isEmpty }.joined(separator: " · ")))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            selectedToolName = selectedToolName == t.name ? nil : t.name
+        }
     }
 
     private func setToolLimit(_ tool: String, _ wanted: Int) {
@@ -3544,7 +3795,7 @@ private struct AIOMarkA: Shape {
         p.addLine(to: markPoint(372, 357, in: rect))
         p.closeSubpath()
         return p.applying(CGAffineTransform(scaleX: 0.9483, y: 0.9483))
-            .applying(CGAffineTransform(translationX: 130.77, y: 200.88))
+            .applying(CGAffineTransform(translationX: 130.77, y: 221.38))
             .applying(CGAffineTransform(scaleX: rect.width / 1024,
                                         y: rect.height / 1024))
             .applying(CGAffineTransform(translationX: rect.minX, y: rect.minY))
@@ -3560,7 +3811,7 @@ private struct AIOMarkI: Shape {
         p.addLine(to: markPoint(633, 538, in: rect))
         p.closeSubpath()
         return p.applying(CGAffineTransform(scaleX: 0.9483, y: 0.9483))
-            .applying(CGAffineTransform(translationX: 130.77, y: 200.88))
+            .applying(CGAffineTransform(translationX: 130.77, y: 221.38))
             .applying(CGAffineTransform(scaleX: rect.width / 1024,
                                         y: rect.height / 1024))
             .applying(CGAffineTransform(translationX: rect.minX, y: rect.minY))
@@ -3670,6 +3921,7 @@ private struct AddMCPSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(T("addsheet.title")).font(.title3.weight(.semibold))
+                    .accessibilityIdentifier("aio.addsheet.title")
                 Spacer()
                 Button { copyText(SetupGuide.markdown); copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
@@ -3678,10 +3930,14 @@ private struct AddMCPSheet: View {
                           systemImage: copied ? "checkmark" : "doc.on.doc")
                 }
                 .buttonStyle(.glassProminent)
+                .accessibilityIdentifier("aio.addsheet.copy")
+                .accessibilityLabel(Text(T("copy.fulltext")))
                 Button { dismiss() } label: {
                     Image(systemName: "xmark").font(.system(size: 12, weight: .semibold))
                 }
                 .buttonStyle(.glass)
+                .accessibilityIdentifier("aio.addsheet.close")
+                .accessibilityLabel(Text(T("close")))
             }
             ScrollView {
                 Text(SetupGuide.markdown)
@@ -3705,6 +3961,7 @@ private struct GlassSegmented: View {
     let tags: [String]
     @Binding var selection: String
     var onCommit: ((String) -> Void)? = nil
+    var accessibilityID: String = ""
     // 窗口失焦时选中块跟随系统变灰，不再保持品牌蓝。
     @Environment(\.controlActiveState) private var activeState
 
@@ -3744,6 +4001,9 @@ private struct GlassSegmented: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("\(accessibilityID).\(tag)")
+                        .accessibilityLabel(Text(label))
+                        .accessibilityAddTraits(selection == tag ? AccessibilityTraits.isSelected : AccessibilityTraits())
                     }
                 }
                 // 与轨道同高、垂直居中；胶囊与轨道同心，文字水平/垂直中心一致。
@@ -3751,6 +4011,9 @@ private struct GlassSegmented: View {
             }
         }
         .frame(height: 46)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(accessibilityID)
+        .accessibilityLabel(Text(T("policy.mode")))
     }
 }
 
@@ -3767,6 +4030,7 @@ private struct GlassNumberField: View {
     var unit: String? = nil
     var enabled: Bool = true
     var onCommit: (() -> Void)? = nil
+    var accessibilityID: String = ""
     @State private var editing = false
     @State private var draft = ""
     @State private var selection: TextSelection? = nil
@@ -3789,11 +4053,18 @@ private struct GlassNumberField: View {
                         .multilineTextAlignment(.trailing)
                         .foregroundStyle(Color.primary)
                         .focused($focused)
+                        .accessibilityLabel(Text(label))
+                        .accessibilityIdentifier(accessibilityID + ".input")
                 } else {
                     Text(text)
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .foregroundStyle(Color.primary)
                         .monospacedDigit()
+                        .accessibilityIdentifier(accessibilityID + ".value")
+                        .accessibilityLabel(Text(label))
+                        .accessibilityValue(Text(text + (unit ?? "")))
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { if enabled && !editing { beginEdit() } }
                 }
             }
             // 固定数字槽：三位数（含 3600 四位）+ 光标不挤不裁；两态同宽同位置。
@@ -3817,6 +4088,7 @@ private struct GlassNumberField: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(Brand.blue)
                     .accessibilityLabel(Text(T("detail.number_save")))
+                    .accessibilityIdentifier(accessibilityID + ".save")
                 } else {
                     VStack(spacing: 2) {
                         Button { step(1) } label: {
@@ -3824,11 +4096,15 @@ private struct GlassNumberField: View {
                                 .frame(width: 20, height: 14)
                                 .contentShape(Rectangle())
                         }
+                        .accessibilityIdentifier(accessibilityID + ".inc")
+                        .accessibilityLabel(Text(T("a11y.increase") + " " + label))
                         Button { step(-1) } label: {
                             Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold))
                                 .frame(width: 20, height: 14)
                                 .contentShape(Rectangle())
                         }
+                        .accessibilityIdentifier(accessibilityID + ".dec")
+                        .accessibilityLabel(Text(T("a11y.decrease") + " " + label))
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
@@ -3849,6 +4125,9 @@ private struct GlassNumberField: View {
         .help(helpText ?? "")
         .opacity(enabled ? 1 : 0.45)
         .allowsHitTesting(enabled)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(accessibilityID)
+        .accessibilityLabel(Text(label))
         // 点击其他区域导致输入框失焦时提交保存。
         .onChange(of: focused) { _, f in
             if !f && editing { commit() }
@@ -3901,6 +4180,7 @@ private struct ToolLimitPicker: View {
     let current: Int
     /// 实际上限，用于在“继承”项右侧显示当前生效数字。
     let effective: Int
+    var accessibilityID: String = "tool.limit"
     let pick: (Int) -> Void
 
     private var values: [Int] { [0] + Array(1...max(1, cap)) }
@@ -3930,12 +4210,16 @@ private struct ToolLimitPicker: View {
                                     in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("limit-\(n)")
+                    .accessibilityIdentifier("\(accessibilityID).option.\(n)")
+                    .accessibilityLabel(Text(n == 0 ? T("tools.inherit") : "\(n)"))
+                    .accessibilityAddTraits(n == current ? AccessibilityTraits.isSelected : AccessibilityTraits())
                 }
             }
             .padding(6)
         }
         .frame(width: 112)
         .frame(maxHeight: 260)
+        .accessibilityIdentifier(accessibilityID)
+        .accessibilityLabel(Text(T("tools.limit_label")))
     }
 }
