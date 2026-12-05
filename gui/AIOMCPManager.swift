@@ -1175,24 +1175,6 @@ struct ContentView: View {
     @State private var statusTimer: Timer?
     @State private var logTimer: Timer?
     @State private var ideTimer: Timer?
-    // 系统侧栏按钮直接写此绑定。关闭/展开时禁用事务动画，
-    // 不再叠加第二条 SwiftUI 过渡曲线。
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
-        Binding(
-            get: { columnVisibility },
-            set: { setSidebarVisibility($0) }
-        )
-    }
-
-    /// 所有侧栏可见性更新都走这一个入口：统一禁用过渡动画。
-    private func setSidebarVisibility(_ value: NavigationSplitViewVisibility) {
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            columnVisibility = value
-        }
-    }
 
     /// 本机设备图标：优先 system_profiler 的 machine_name（新 Mac 标识符不含 MacBook 字样，
     /// hw.model 不可靠）；未加载完时回退 hw.model 启发式。按机型显示对应 SF Symbol。
@@ -1308,7 +1290,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
 
     var body: some View {
         ZStack {
-            NavigationSplitView(columnVisibility: sidebarVisibility) {
+            // 侧栏固定展开，不再提供收起入口。
+            NavigationSplitView(columnVisibility: .constant(.all)) {
                 sidebar
             } detail: {
                 detail
@@ -1327,6 +1310,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                minHeight: 760, idealHeight: 760, maxHeight: .infinity)
         // 分屏/全屏拉出后回落到最小尺寸，避免留着一个超大空窗。
         .background(WindowSizeNormalizer())
+        // 去掉系统侧栏开关：侧栏固定展开，不再提供收起入口。
+        .background(SidebarToggleRemover())
         .onAppear {
             selected = HomeKey.id
             refresh()
@@ -1972,6 +1957,43 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
         return view
     }
 
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+/// 去掉系统侧栏开关：侧栏固定展开，不提供收起入口。SwiftUI 的
+/// `.toolbar(removing: .sidebarToggle)` 在 hiddenTitleBar 下不生效，
+/// 这里只在窗口层移除系统 item，不绘制、不接管坐标与全屏行为。
+private struct SidebarToggleRemover: NSViewRepresentable {
+    final class Coordinator: NSObject {
+        weak var window: NSWindow?
+        private var timer: Timer?
+        func bind(_ window: NSWindow) {
+            guard self.window !== window else { return }
+            self.window = window
+            timer?.invalidate()
+            let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+                self?.removeIfNeeded()
+            }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+            removeIfNeeded()
+        }
+        func removeIfNeeded() {
+            guard let tb = window?.toolbar else { return }
+            let sid = NSToolbarItem.Identifier("com.apple.SwiftUI.navigationSplitView.toggleSidebar")
+            if tb.items.contains(where: { $0.itemIdentifier == sid }) {
+                tb.removeItem(identifier: sid)
+            }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        let proxy = WindowBindingProxy()
+        proxy.onWindowChange = { context.coordinator.bind($0) }
+        view.addSubview(proxy)
+        return view
+    }
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 

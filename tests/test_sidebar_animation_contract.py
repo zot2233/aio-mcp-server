@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Regression contract: sidebar visibility changes must not animate.
+"""Regression contract: sidebar is fixed visible, no collapse toggle.
 
-The system split-view transition reflows the dashboard during its animation;
-previous attempts to override its curve produced a second competing transition.
-Use a transaction with animations disabled when AppKit writes the binding.
+2026-12-05: 收起侧栏功能移除——侧栏固定展开，顶部只保留返回/主页两颗原生
+toolbar 项；系统 sidebar toggle 在窗口层隐藏，不参与布局与全屏逻辑。
 """
 from pathlib import Path
 import unittest
@@ -12,28 +11,26 @@ ROOT = Path(__file__).resolve().parents[1]
 SWIFT = ROOT / "gui" / "AIOMCPManager.swift"
 
 
-class SidebarAnimationContractTests(unittest.TestCase):
+class SidebarContractTests(unittest.TestCase):
     def setUp(self):
         self.text = SWIFT.read_text(encoding="utf-8")
 
-    def test_visibility_binding_disables_animations(self):
-        self.assertIn("private var sidebarVisibility", self.text)
-        self.assertIn("transaction.disablesAnimations = true", self.text)
-        self.assertIn("withTransaction(transaction)", self.text)
-        self.assertIn("NavigationSplitView(columnVisibility: sidebarVisibility)", self.text)
+    def test_sidebar_is_always_visible(self):
+        self.assertIn("NavigationSplitView(columnVisibility: .constant(.all))", self.text)
+        self.assertNotIn("private var sidebarVisibility", self.text)
 
-    def test_no_competing_curve_is_added(self):
-        self.assertNotIn(".animation(.easeOut(duration: 0.18), value: columnVisibility)", self.text)
-        self.assertNotIn(".animation(nil, value: columnVisibility)", self.text)
+    def test_sidebar_toggle_is_removed(self):
+        self.assertIn("SidebarToggleRemover", self.text)
+        self.assertIn("com.apple.SwiftUI.navigationSplitView.toggleSidebar", self.text)
+        self.assertNotIn("aio.toolbar.sidebar", self.text)
 
-    def test_native_toolbar_toggle(self):
-        # 2026-12-05：改回系统原生工具栏。侧栏钮用 NavigationSplitView 自带按钮，
-        # 返回/主页用原生 ToolbarItem；不再自绘、不自己算坐标、不移除系统 item。
-        self.assertNotIn("SidebarOverlayToggle", self.text)
-        self.assertNotIn("aioToggleSidebar", self.text)
-        self.assertNotIn("com.apple.SwiftUI.navigationSplitView.toggleSidebar", self.text)
-        self.assertNotIn(".toolbar(removing: .sidebarToggle)", self.text)
+    def test_back_home_are_native_toolbar_items(self):
         self.assertIn("ToolbarItem(placement: .navigation)", self.text)
+        self.assertNotIn("SidebarOverlayToggle", self.text)
+        self.assertNotIn(".sharedBackgroundVisibility(.hidden)", self.text)
+
+    def test_sidebar_width_remains_resizable(self):
+        self.assertIn(".navigationSplitViewColumnWidth(min: 240, ideal: 264, max: 360)", self.text)
 
 
 if __name__ == "__main__":
