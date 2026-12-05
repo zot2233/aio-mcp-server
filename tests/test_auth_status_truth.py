@@ -42,6 +42,7 @@ class _Up:
 
     def retry_async(self):
         self.retry_calls += 1
+        return True
 
 
 class _Log:
@@ -56,6 +57,7 @@ class _Hub:
         self.upstreams = [up] if up else []
         self.auth_intent = {}
         self.auth_failures = {}
+        self.auth_recovery_generations = {}
         self.oauth = _FakeOAuth()
         self.logger = _Log()
         self.saved = 0
@@ -65,6 +67,9 @@ class _Hub:
 
     def _enable_after_auth(self, provider):
         return srv.AioServer._enable_after_auth(self, provider)
+
+    def _clear_auth_failure_after_recovery(self, provider):
+        return srv.AioServer._clear_auth_failure_after_recovery(self, provider)
 
 
 class AuthTruthTest(unittest.TestCase):
@@ -130,8 +135,9 @@ class AuthTruthTest(unittest.TestCase):
             def _error(self, send, mid, message, **fields):
                 self.errors.append(fields)
 
-            def _note_confirmed_auth_failure(self, upstream, error):
-                return srv.AioServer._note_confirmed_auth_failure(self, upstream, error)
+            def _note_confirmed_auth_failure(self, upstream, error, generation=None):
+                return srv.AioServer._note_confirmed_auth_failure(
+                    self, upstream, error, generation)
 
         hub = _CallHub()
         srv.AioServer._upstream_call(
@@ -140,6 +146,20 @@ class AuthTruthTest(unittest.TestCase):
         self.assertIn("github", hub.auth_failures)
         self.assertEqual(hub.errors[0]["code"], "AUTH_INVALID")
         self.assertFalse(hub.errors[0]["retryable"])
+
+    def test_stale_request_generation_cannot_poison_recovered_auth(self):
+        hub = _Hub()
+        up = _Up()
+        self.assertTrue(srv.AioServer._note_confirmed_auth_failure(
+            hub, up, "HTTP 401 Unauthorized", recovery_generation=0))
+        srv.AioServer._clear_auth_failure_after_recovery(hub, "github")
+        self.assertNotIn("github", hub.auth_failures)
+        self.assertFalse(srv.AioServer._note_confirmed_auth_failure(
+            hub, up, "HTTP 401 Unauthorized", recovery_generation=0))
+        self.assertNotIn("github", hub.auth_failures)
+        self.assertTrue(srv.AioServer._note_confirmed_auth_failure(
+            hub, up, "HTTP 401 Unauthorized", recovery_generation=1))
+        self.assertIn("github", hub.auth_failures)
 
     def test_reload_failure_schedules_retry_without_oauth_failure(self):
         up = _Up()

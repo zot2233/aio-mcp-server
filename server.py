@@ -165,7 +165,7 @@ def _is_confirmed_auth_failure(text):
     low = str(text or "").lower()
     patterns = (
         r"\bunauthorized\b", r"\bbad credentials\b",
-        r"\b(?:http(?: status)?|status(?: code)?|response code)\s*[:=]?\s*401\b",
+        r"\b(?:http(?: status)?|status[_ ](?:code)?|response code)\s*[:=]?\s*401\b",
         r"\b401\s+(?:unauthorized|bad credentials)\b",
         r"authentication (?:failed|invalid|required)",
         r"\bauth (?:failed|invalid|required)\b",
@@ -1195,6 +1195,7 @@ class Upstream:
                     self.restarting = False
 
     def retry_async(self):
+        """请求异步重试；返回 False 表示 stopping/restarting 守卫未接受任务。"""
         # 2026-12-04：与 restart_async 共用 restart_lock / restarting 标志，
         # 否则两个 _restart_loop 并行跑，子进程会被拉起两份而泄漏。
         # 2026-12-04 终审 N-1：存活守卫必须按代次判定。
@@ -1204,9 +1205,9 @@ class Upstream:
         with self.restart_lock:
             if (self.retry_thread is not None and self.retry_thread.is_alive()
                     and self.retry_thread_gen == self.restart_gen):
-                return
+                return True
             if self.restarting or self.stopping:
-                return
+                return False
             self.restarting = True
             self.restart_gen += 1
             gen = self.restart_gen
@@ -1214,6 +1215,7 @@ class Upstream:
             self.retry_thread = threading.Thread(target=self._restart_loop, args=(gen,),
                                                  daemon=True)
         self.retry_thread.start()
+        return True
 
     def watchdog_loop(self):
         # 2026-12-04：stopping 只表示"正在停机"，watchdog 不能就此退出线程；
@@ -1461,6 +1463,7 @@ class AioServer:
         self.oauth = auth.OAuthManager(self.cred_store)
         self.auth_intent = {}      # provider -> {"since": epoch}
         self.auth_failures = {}    # provider -> {"reason": str, "at": epoch}
+        self.auth_recovery_generations = {}  # provider -> 最新授权/恢复代次
         for _u in self.upstreams:
             if _u.spec.get("oauth"):
                 _u.token_provider = (lambda n=_u.raw_name:
@@ -2260,6 +2263,7 @@ class AioServer:
                        client_name=None, client_version=None,
                        client_verified=False, job_sink=None):
         up, native = route
+        auth_generation = self.auth_recovery_generations.get(up.raw_name, 0)
         try:
             job = up.submit(
                 name, native, args, notify, client_name=client_name,
@@ -2337,7 +2341,7 @@ class AioServer:
                 return
             elif job.error:
                 is_auth = _is_confirmed_auth_failure(job.error)
-                self._note_confirmed_auth_failure(up, job.error)
+                self._note_confirmed_auth_failure(up, job.error, auth_generation)
                 self._error(send, mid, f"{name} 执行失败：{job.error}",
                             code="AUTH_INVALID" if is_auth else "UPSTREAM_ERROR",
                             tool=name, upstream=up.name, raw=str(job.error),
@@ -2361,7 +2365,7 @@ class AioServer:
                 if inner.get("isError"):
                     text = _result_text(inner)
                     is_auth = _is_confirmed_auth_failure(text)
-                    self._note_confirmed_auth_failure(up, text)
+                    self._note_confirmed_auth_failure(up, text, auth_generation)
                     self._error(send, mid, text,
                                 code="AUTH_INVALID" if is_auth else "UPSTREAM_ERROR",
                                 tool=name, upstream=up.name,
@@ -2374,8 +2378,9 @@ class AioServer:
                                 client_name=client_name,
                                 client_version=client_version)
                     return
-            # 2026-12-05：真实调用成功 = 真实探测通过，清除该上游鉴权失败标记。
-            if up.spec.get("oauth"):
+            # 只有同一恢复代次的真实成功才能清除失败；旧代次响应不得覆盖新状态。
+            if (up.spec.get("oauth")
+                    and auth_generation == self.auth_recovery_generations.get(up.raw_name, 0)):
                 self.auth_failures.pop(up.raw_name, None)
             resp["id"] = mid
             # 2026-12-04：上游 env 由中枢静态注入（如 HUB_CLIENT_ID=minimax），
@@ -2853,14 +2858,27 @@ class AioServer:
     # ---------- 鉴权与工具上限 ----------
     AUTH_INTENT_TIMEOUT = 600
 
-    def _note_confirmed_auth_failure(self, up, error):
-        """记录可阻断 OAuth 调用的强证据；普通工具/参数错误不改变授权状态。"""
+    def _note_confirmed_auth_failure(self, up, error, recovery_generation=None):
+        """记录可阻断 OAuth 调用的强证据；普通工具/参数错误不改变授权状态。
+
+        recovery_generation 来自请求入队时的授权代次。授权/重载完成后，
+        恢复前发出的旧请求即使迟到 401，也不能污染新一代的可用状态。
+        """
         if not up.spec.get("oauth") or not _is_confirmed_auth_failure(error):
+            return False
+        current_generation = self.auth_recovery_generations.get(up.raw_name, 0)
+        if (recovery_generation is not None
+                and recovery_generation != current_generation):
             return False
         self.auth_failures[up.raw_name] = {
             "reason": f"真实调用鉴权失败：{str(error)[:200]}",
             "at": time.time()}
         return True
+
+    def _clear_auth_failure_after_recovery(self, provider):
+        self.auth_failures.pop(provider, None)
+        self.auth_recovery_generations[provider] = (
+            self.auth_recovery_generations.get(provider, 0) + 1)
 
     def _auth_snapshot(self, up):
         cfg = up.spec.get("oauth") or {}
@@ -2934,27 +2952,25 @@ class AioServer:
         enabled；进程启动失败不写成 OAuth 失效，避免恢复后仍被鉴权门锁住。
         """
         if provider in self.auth_intent:
-            # 新令牌已经由 oauth.finish 保存；先清除旧的鉴权失败证据。
-            self.auth_failures.pop(provider, None)
+            # 新令牌已经由 oauth.finish 保存；推进恢复代次，隔离旧在途响应。
+            self._clear_auth_failure_after_recovery(provider)
             ok = self._enable_after_auth(provider)
             # 启动失败时 _enable_after_auth 已按既有语义回滚为停用并 stop，
             # 不能再调用会被 stopping 拒绝的 retry_async，也不能假称会自动重试。
             return {"enable_requested": True, "ok": ok, "retry_scheduled": False}
         up = next((u for u in self.upstreams if u.raw_name == provider), None)
         if up is not None and up.enabled:
-            self.auth_failures.pop(provider, None)
+            self._clear_auth_failure_after_recovery(provider)
             # start_once() 内部会先杀旧进程，再用最新钥匙串重建 env。
             up.resume()
             ok = up.start_once()
             retry_scheduled = False
             if not ok:
                 # 进程启动失败不是 OAuth 失效；ready=false 已独立反映不可用。
-                # retry_async 与 resume 后的 stopping=false 状态相容。
-                up.retry_async()
-                retry_scheduled = True
+                retry_scheduled = bool(up.retry_async())
             return {"enable_requested": False, "ok": ok,
                     "retry_scheduled": retry_scheduled}
-        self.auth_failures.pop(provider, None)
+        self._clear_auth_failure_after_recovery(provider)
         return {"enable_requested": False, "ok": True, "retry_scheduled": False}
 
     def _error_policy(self):
@@ -3539,11 +3555,20 @@ class AioServer:
                         msg = "授权成功，新令牌已加载，可以关闭此页面。"
                 except Exception as e:
                     hub.auth_intent.pop(provider, None)
-                    hub.auth_failures[provider] = {
-                        "reason": f"授权失败：{type(e).__name__}", "at": time.time()}
+                    # state 已消费后的重复回调、浏览器重放或 token 端点临时网络
+                    # 异常，不能覆盖当前有效授权并把上游锁死。保留已有 failure；
+                    # 只有 OAuth manager 明确拒绝授权时才记录新的鉴权失败。
+                    if _is_confirmed_auth_failure(str(e)):
+                        hub.auth_failures[provider] = {
+                            "reason": f"授权失败：{type(e).__name__}", "at": time.time()}
                     hub.logger.log(f"oauth callback fail provider={provider} "
                                    f"error={type(e).__name__}")
-                    msg = f"授权失败：{type(e).__name__}，开关保持关闭。"
+                    currently_enabled = any(
+                        u.raw_name == provider and u.enabled for u in hub.upstreams)
+                    msg = (f"授权回调未完成：{type(e).__name__}；"
+                           + ("上游保持原启用状态，请稍后重试或查看日志。"
+                              if currently_enabled else
+                              "上游当前为停用状态，可重新发起授权。"))
                 body = ("<html><meta charset='utf-8'><body>" + msg + "</body></html>").encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
