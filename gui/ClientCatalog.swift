@@ -38,6 +38,8 @@ enum ClientCatalog {
         .init(key: "copilot", label: "Copilot", needles: ["copilot"]),
         .init(key: "doubao", label: "Doubao", needles: ["doubao"]),
         .init(key: "lingma", label: "Lingma", needles: ["lingma"]),
+        .init(key: "qwen", label: "Qwen", needles: ["qwen"]),
+        .init(key: "xcode", label: "Xcode", needles: ["xcode"]),
     ]
 
     static func match(_ clientName: String) -> ClientCatalogEntry? {
@@ -99,12 +101,25 @@ enum ClientCatalog {
         return false
     }
 
+    /// 传输/代理层与终端宿主都不是终端客户端。
+    static func isInfrastructureClient(_ name: String) -> Bool {
+        let n = name.lowercased()
+        let exact: Set<String> = ["warp", "hyper", "console", "tmux", "screen"]
+        if exact.contains(n) { return true }
+        return ["adaptor", "adapter", "proxy", "bridge", "relay", "router",
+                "gateway", "shim", "hook", "executor", "terminal", "iterm",
+                "wezterm", "alacritty", "kitty"].contains { n.contains($0) }
+    }
+
     static func isVisibleDownstream(_ client: String) -> Bool {
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !c.isEmpty, c != "?" else { return false }
         let low = c.lowercased()
-        if low == "unknown" { return true }
-        if isOwnClient(c) || isAutomationClient(c) { return false }
+        // 无身份证据的调用不当作客户端，避免下游面板出现「未知客户端」卡片。
+        if low == "unknown" { return false }
+        if isOwnClient(c) || isAutomationClient(c) || isInfrastructureClient(c) {
+            return false
+        }
         // 测试/探针/压测。不要按品牌（Kimi、MiniMax、Mavis、local-runtime）排除真实客户端。
         if low.contains("test") || low.contains("probe")
             || low.contains("script") || low.contains("smoke")
@@ -119,11 +134,12 @@ enum ClientCatalog {
     }
 
     /// 显示身份选择：MCP clientInfo 优先；缺失/unknown 时才使用对端 App 名。
+    /// 适配器/代理类进程不是客户端：优先用拉起它的宿主 App 身份，无宿主证据则不显示。
     /// 不用父进程 App 覆盖脚本、探针等自报身份，避免把 Trae 里运行的脚本误记成 Trae。
     static func preferredRawName(clientName: String?, appName: String?) -> String? {
         let client = (clientName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !client.isEmpty, client != "?", client.lowercased() != "unknown" {
-            return client
+            if !isInfrastructureClient(client) { return client }
         }
         let app = (appName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !app.isEmpty, app != "?", app.lowercased() != "unknown" else { return nil }

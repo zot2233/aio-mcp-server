@@ -2,6 +2,17 @@ import SwiftUI
 import AppKit
 import Darwin
 
+/// 窗口移动、缩放、系统平铺动画期间暂停后台刷新，避免和窗口动画抢主线程。
+enum RefreshGate {
+    private static var pausedUntil = Date.distantPast
+
+    static func pause(_ seconds: TimeInterval = 0.5) {
+        pausedUntil = max(pausedUntil, Date().addingTimeInterval(seconds))
+    }
+
+    static var isPaused: Bool { Date() < pausedUntil }
+}
+
 // MARK: - Model
 
 struct UpstreamInfo: Identifiable, Decodable {
@@ -759,7 +770,10 @@ private struct IDEIcon: View {
         "qoder": loadBundledPNG("ide-qoder-intl"),
         "minimax": loadBundledPNG("ide-minimax"), "zcode": loadBundledPNG("ide-zcode"),
         "t3code": loadBundledPNG("ide-t3code"), "doubao": loadBundledPNG("ide-doubao"),
+        "qwen": loadBundledPNG("ide-qwen"), "xcode": loadBundledPNG("ide-xcode"),
     ]
+    /// 不识别的进程统一用 App Intents 图标，不再给每个未知名字画随机符号。
+    private static let unidentifiedIcon: NSImage? = loadBundledPNG("appintent")
 
     var body: some View {
         Group {
@@ -769,6 +783,13 @@ private struct IDEIcon: View {
                     .frame(width: size, height: size)
                     .grayscale(online ? 0 : 1)
                     .opacity(online ? 1 : 0.45)
+            } else if key == "unknown" || key.hasPrefix("x-"),
+                      let fallback = Self.unidentifiedIcon {
+                Image(nsImage: fallback)
+                    .resizable().aspectRatio(contentMode: .fit)
+                    .frame(width: size, height: size)
+                    .grayscale(online ? 0 : 1)
+                    .opacity(online ? 1 : 0.55)
             } else {
                 Image(systemName: ideIconSymbol(key))
                     .font(.system(size: size * 0.68, weight: .medium))
@@ -789,6 +810,7 @@ private func upstreamSymbol(_ name: String) -> String? {
     case "github": return "chevron.left.forwardslash.chevron.right"
     case "everything_search": return "magnifyingglass"
     case "title_refresh", "appintent", "app_intent": return "sparkles.square.filled.on.square"
+    case "secretcli": return "key.fill"
     case "kimi_cu_browser": return "globe"
     default: return nil
     }
@@ -800,6 +822,7 @@ private func upstreamSymbolTint(_ name: String) -> Color {
     case "sop_minimal_fix": return .orange
     case "everything_search": return .blue
     case "title_refresh", "appintent", "app_intent": return .blue
+    case "secretcli": return .yellow
     default: return .secondary
     }
 }
@@ -824,7 +847,7 @@ private struct UpstreamIcon: View {
         case "github": return githubIcon
         case "motrix": return motrixIcon
         case "desktop_commander": return desktopCommanderIcon
-        case "title_refresh", "appintent", "app_intent": return appIntentIcon
+        case "title_refresh", "appintent", "app_intent", "secretcli": return appIntentIcon
         default: return nil
         }
     }
@@ -1121,6 +1144,8 @@ struct ContentView: View {
     @State private var lastToolsKey = ""
     // admin/status 或 admin/tools 取数失败的提示（不再静默吞掉，界面显示旧值时用户能分辨）。
     @State private var refreshError: String?
+    // 刷新代次：旧请求的 15 秒超时回调不能把已经恢复的界面重新标成“请求超时”。
+    @State private var refreshSeq = 0
     @State private var selected: String? = HomeKey.id
     // 导航历史：返回键按用户实际访问来源回退（首页/上游详情/日志页），不做固定跳转。
     @State private var navHistory: [String] = []
@@ -1274,7 +1299,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             }
             // 保持系统 balanced 布局；可见性事务已禁用动画。
             .navigationSplitViewStyle(.balanced)
-            .background(Color.clear)
         }
         .id(i18n.lang)
         .containerBackground(Color(nsColor: .windowBackgroundColor), for: .window)
@@ -1579,15 +1603,15 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
     private func startTimers() {
         stopTimers()
         statusTimer = Timer(timeInterval: 2, repeats: true) { _ in
-            guard NSApp.isActive, !Self.windowIsResizing else { return }
+            guard NSApp.isActive, !Self.windowIsResizing, !RefreshGate.isPaused else { return }
             self.refresh()
         }
         logTimer = Timer(timeInterval: 3, repeats: true) { _ in
-            guard NSApp.isActive, !Self.windowIsResizing else { return }
+            guard NSApp.isActive, !Self.windowIsResizing, !RefreshGate.isPaused else { return }
             self.refreshLogs()
         }
         ideTimer = Timer(timeInterval: 1, repeats: true) { _ in
-            guard NSApp.isActive, !Self.windowIsResizing else { return }
+            guard NSApp.isActive, !Self.windowIsResizing, !RefreshGate.isPaused else { return }
             self.ideNow = Date()
             self.refreshClientCalls()
         }
@@ -1795,6 +1819,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
     }
 
     private func refresh(completion: (() -> Void)? = nil) {
+        refreshSeq += 1
+        let seq = refreshSeq
         let group = DispatchGroup()
         group.enter()
         client.call("admin/status") { resp in
@@ -1806,10 +1832,12 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             else {
                 // 取数失败不能静默：否则界面继续显示上一次的 PID / 工具数，
                 // 用户无法分辨「数据是旧的」还是「刚拉到的」。
-                self.refreshError = self.errorText(resp, fallback: T("hub.status_failed"))
+                if seq == self.refreshSeq {
+                    self.refreshError = self.errorText(resp, fallback: T("hub.status_failed"))
+                }
                 return
             }
-            self.refreshError = nil
+            if seq == self.refreshSeq { self.refreshError = nil }
             // sortedKeys 保证同内容同字节；内容不变就不触发视图重算。
             let key = data.base64EncodedString()
             guard key != lastStatusKey else { return }
@@ -1824,9 +1852,12 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                   let data = try? JSONSerialization.data(withJSONObject: result,
                                                          options: [.sortedKeys])
             else {
-                self.refreshError = self.errorText(resp, fallback: T("hub.tools_failed"))
+                if seq == self.refreshSeq {
+                    self.refreshError = self.errorText(resp, fallback: T("hub.tools_failed"))
+                }
                 return
             }
+            if seq == self.refreshSeq { self.refreshError = nil }
             let key = data.base64EncodedString()
             guard key != lastToolsKey else { return }
             lastToolsKey = key
@@ -1914,7 +1945,7 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             guard observing !== window else { return }
             let center = NotificationCenter.default
             if let old = observing {
-                for name in [NSWindow.didExitFullScreenNotification,
+                for name in [NSWindow.didResizeNotification,
                              NSWindow.didMoveNotification,
                              NSWindow.didEndLiveResizeNotification,
                              NSWindow.willEnterFullScreenNotification,
@@ -1926,10 +1957,13 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             }
             self.window = window
             observing = window
-            installMinimumContentConstraints(window)
             wasTiled = isTiled(window)
+            // 已平铺（分屏）时不装 1100 最小宽度约束，否则会和系统平铺动画互相拉扯。
+            setMinimumConstraintsActive(!wasTiled, window: window)
             center.addObserver(self, selector: #selector(windowDidMove(_:)),
                                name: NSWindow.didMoveNotification, object: window)
+            center.addObserver(self, selector: #selector(windowDidResize(_:)),
+                               name: NSWindow.didResizeNotification, object: window)
             center.addObserver(self, selector: #selector(windowDidEndLiveResize(_:)),
                                name: NSWindow.didEndLiveResizeNotification, object: window)
             center.addObserver(self, selector: #selector(windowWillEnterFullScreen(_:)),
@@ -1961,6 +1995,7 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
         @objc private func windowWillEnterFullScreen(_ note: Notification) {
             guard let window else { return }
             pendingReset = false
+            RefreshGate.pause(1.5)
             setMinimumConstraintsActive(false, window: window)
         }
 
@@ -1970,6 +2005,7 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
         }
 
         @objc private func windowDidExitFullScreen(_ note: Notification) {
+            RefreshGate.pause(1.0)
             // 等系统退出动画结束，再恢复最小尺寸约束；不在动画途中 setContentSize。
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                 guard let self, let window = self.window,
@@ -1982,16 +2018,25 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
         @objc private func windowDidMove(_ note: Notification) {
             guard let window else { return }
             if window.styleMask.contains(.fullScreen) { return }
+            RefreshGate.pause(0.45)
             let tiledNow = isTiled(window)
+            setMinimumConstraintsActive(!tiledNow, window: window)
             if wasTiled && !tiledNow {
                 scheduleReset(requireUntiled: true)
             }
             wasTiled = tiledNow
         }
 
+        @objc private func windowDidResize(_ note: Notification) {
+            // 系统平铺吸附动画会连续改 frame；期间抑制后台刷新，避免抢主线程。
+            RefreshGate.pause(0.45)
+        }
+
         @objc private func windowDidEndLiveResize(_ note: Notification) {
             guard let window else { return }
+            RefreshGate.pause(0.45)
             let tiledNow = isTiled(window)
+            setMinimumConstraintsActive(!tiledNow, window: window)
             if wasTiled && !tiledNow { scheduleReset(requireUntiled: true) }
             wasTiled = tiledNow
         }
@@ -2814,15 +2859,11 @@ struct HomeDashboard: View {
                 .lineLimit(1).truncationMode(.middle)
                 .frame(width: columns.tool, alignment: .leading)
             HStack(alignment: .center, spacing: 6) {
-                if let raw = c.clientName, let key = ideKey(raw) {
-                    IDEIcon(key: key, label: clientLabel(c), online: clientOnline(c), size: 16)
-                        .frame(width: 16, height: 16)
-                } else {
-                    Image(systemName: "questionmark.app.dashed")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16, height: 16)
-                }
+                // 未自报/不识别身份的调用统一用 App Intents 图标。
+                let iconKey = c.clientName.flatMap { ideKey($0) } ?? "unknown"
+                IDEIcon(key: iconKey, label: clientLabel(c),
+                        online: c.clientName != nil && clientOnline(c), size: 16)
+                    .frame(width: 16, height: 16)
                 Text(clientLabel(c))
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
@@ -3678,7 +3719,7 @@ struct UpstreamDetail: View {
                 .padding(.trailing, 8)
                 .help(T("tools.switch_help"))
             }
-            // 描述固定在第二行；箭头放在描述行右侧，点描述或箭头直接展开/收起全文。
+            // 描述固定在第二行并占满整行；点击描述本身展开/收起，不再放右侧箭头占位。
             if !t.flatDescription.isEmpty {
                 Button {
                     if expandedToolDescriptions.contains(t.name) {
@@ -3687,20 +3728,12 @@ struct UpstreamDetail: View {
                         expandedToolDescriptions.insert(t.name)
                     }
                 } label: {
-                    HStack(alignment: .top, spacing: 8) {
-                        Text(t.flatDescription)
-                            .font(.caption).foregroundStyle(.secondary)
-                            .lineLimit(expandedToolDescriptions.contains(t.name) ? nil : 2)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Image(systemName: expandedToolDescriptions.contains(t.name)
-                              ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 16, height: 16)
-                            .accessibilityHidden(true)
-                    }
-                    .contentShape(Rectangle())
+                    Text(t.flatDescription)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(expandedToolDescriptions.contains(t.name) ? nil : 2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .padding(.leading, 12)
@@ -3900,18 +3933,24 @@ struct UpstreamDetail: View {
 /// 实心 A（三角孔与横杠）+ 右侧斜 I + 蓝色正圆 O。几何坐标与 SVG 同源。
 struct AIOMMark: View {
     var size: CGFloat = 24
+    /// 单色模板：去掉深色底与品牌蓝，A/I/O 全部画黑，供菜单栏按明暗自动反色。
+    var monochrome: Bool = false
+
+    private var ink: Color { monochrome ? .black : Brand.blue }
 
     var body: some View {
         ZStack {
-            // 与 AIOMCP-AIO.icon/icon.json 的背景色一致，保证白色 A 在浅色侧栏也清晰。
+            if !monochrome {
+                // 与 AIOMCP-AIO.icon/icon.json 的背景色一致，保证白色 A 在浅色侧栏也清晰。
+                Circle()
+                    .fill(Color(red: 0.03922, green: 0.08235, blue: 0.14118))
+                    .frame(width: size * 810 / 1024, height: size * 810 / 1024)
+            }
             Circle()
-                .fill(Color(red: 0.03922, green: 0.08235, blue: 0.14118))
+                .stroke(ink, lineWidth: size * 56 / 1024)
                 .frame(width: size * 810 / 1024, height: size * 810 / 1024)
-            Circle()
-                .stroke(Brand.blue, lineWidth: size * 56 / 1024)
-                .frame(width: size * 810 / 1024, height: size * 810 / 1024)
-            AIOMarkI().fill(Brand.blue)
-            AIOMarkA().fill(Color(red: 0.949, green: 0.969, blue: 1.0),
+            AIOMarkI().fill(ink)
+            AIOMarkA().fill(monochrome ? Color.black : Color(red: 0.949, green: 0.969, blue: 1.0),
                             style: FillStyle(eoFill: true))
         }
         .frame(width: size, height: size)
@@ -4097,52 +4136,58 @@ private struct AddMCPSheet: View {
 
 // MARK: - Liquid Glass 分段滑块（模式选择）
 
-/// iPad App Store 式玻璃分段：外层一整条玻璃轨道，选中段是独立的玻璃胶囊。
-/// 材质、高光、折射和段间变形全部使用官方 GlassEffect / glassEffectID。
+/// iPad App Store 式玻璃分段：外层整条玻璃轨道，选中段是滑动胶囊。
+/// 胶囊用 matchedGeometryEffect 做位移/宽度过渡；窗口失焦时从品牌蓝退成灰色。
 private struct GlassSegmented: View {
     let labels: [String]
     let tags: [String]
     @Binding var selection: String
     var onCommit: ((String) -> Void)? = nil
     var accessibilityID: String = ""
+    @Environment(\.controlActiveState) private var activeState
     @Namespace private var selectionGlass
 
     var body: some View {
-        GlassEffectContainer(spacing: 4) {
-            HStack(spacing: 2) {
-                ForEach(Array(zip(tags, labels)), id: \.0) { tag, label in
-                    let selected = selection == tag
-                    Button {
-                        guard !selected else { return }
-                        withAnimation(.snappy(duration: 0.28)) { selection = tag }
-                        onCommit?(tag)
-                    } label: {
-                        Text(label)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(selected ? Color.white : Color.primary.opacity(0.9))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(Capsule(style: .continuous))
+        HStack(spacing: 2) {
+            ForEach(Array(zip(tags, labels)), id: \.0) { tag, label in
+                let selected = selection == tag
+                Button {
+                    guard !selected else { return }
+                    withAnimation(.snappy(duration: 0.3, extraBounce: 0.06)) {
+                        selection = tag
                     }
-                    .buttonStyle(.plain)
-                    .background {
-                        if selected {
-                            Capsule(style: .continuous)
-                                .fill(Brand.blue)
-                                .glassEffect(.regular.tint(Brand.blue).interactive(),
-                                             in: Capsule(style: .continuous))
-                                .glassEffectID("selected-segment", in: selectionGlass)
-                        }
-                    }
-                    .accessibilityIdentifier("\(accessibilityID).\(tag)")
-                    .accessibilityLabel(Text(label))
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    onCommit?(tag)
+                } label: {
+                    Text(label)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(selected ? Color.white : Color.primary.opacity(0.9))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Capsule(style: .continuous))
                 }
+                .buttonStyle(.plain)
+                .background {
+                    if selected {
+                        Capsule(style: .continuous)
+                            .fill(activeState == .key ? Brand.blue : Color.gray.opacity(0.55))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.25), lineWidth: 0.5)
+                            )
+                            .shadow(color: Color.black.opacity(0.12), radius: 2, y: 1)
+                            .matchedGeometryEffect(id: "mode-selection", in: selectionGlass)
+                    }
+                }
+                .accessibilityIdentifier("\(accessibilityID).\(tag)")
+                .accessibilityLabel(Text(label))
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            .padding(4)
-            .glassEffect(.regular.interactive(), in: Capsule(style: .continuous))
         }
+        .padding(4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .glassEffect(.regular.interactive(), in: Capsule(style: .continuous))
+        .animation(.easeInOut(duration: 0.15), value: activeState)
         .frame(height: 46)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(accessibilityID)
@@ -4329,7 +4374,7 @@ private struct ToolLimitPicker: View {
                             if n == 0 {
                                 Spacer(minLength: 2)
                                 Text("\(effective)")
-                                    .font(.system(size: 10, design: .monospaced))
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
                                     .foregroundStyle(current == 0 ? Color.white.opacity(0.8) : Color.secondary)
                             }
                         }
@@ -4350,7 +4395,7 @@ private struct ToolLimitPicker: View {
             }
             .padding(6)
         }
-        .frame(width: 112)
+        .frame(width: 92)
         .frame(maxHeight: 260)
         .accessibilityIdentifier(accessibilityID)
         .accessibilityLabel(Text(T("tools.limit_label")))

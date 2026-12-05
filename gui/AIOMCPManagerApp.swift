@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
 
@@ -11,8 +12,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.setContentSize(NSSize(width: 1100, height: 760))
             w.center()
         }
-        w.isOpaque = false
-        w.backgroundColor = .clear
+        // 不透明窗口：半透明窗口在分屏/全屏动画时每帧都要整窗重合成，明显掉帧。
+        w.isOpaque = true
+        w.backgroundColor = .windowBackgroundColor
         w.titlebarAppearsTransparent = true
         // 全尺寸内容 + 透明标题栏：工具栏回到详情列；内容再用顶部内距避开红绿灯区。
         w.styleMask.insert(.fullSizeContentView)
@@ -39,44 +41,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installMenuBarIcon() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            let size = NSSize(width: 20, height: 20)
-            let image = NSImage(size: size, flipped: false) { rect in
-                NSColor.black.setStroke()
-                NSColor.black.setFill()
-                let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 0.9, dy: 0.9))
-                ring.lineWidth = 1.4
-                ring.stroke()
-
-                // 与 App 图标同源的 A/I 轮廓；A 的内孔用 even-odd 真正镂空。
-                let a = NSBezierPath()
-                a.windingRule = .evenOdd
-                a.move(to: NSPoint(x: 4.1, y: 3.5))
-                a.line(to: NSPoint(x: 7.1, y: 15.4))
-                a.line(to: NSPoint(x: 9.0, y: 15.4))
-                a.line(to: NSPoint(x: 12.0, y: 3.5))
-                a.line(to: NSPoint(x: 10.1, y: 3.5))
-                a.line(to: NSPoint(x: 9.35, y: 6.8))
-                a.line(to: NSPoint(x: 6.75, y: 6.8))
-                a.line(to: NSPoint(x: 6.0, y: 3.5))
-                a.close()
-                a.move(to: NSPoint(x: 8.05, y: 12.5))
-                a.line(to: NSPoint(x: 7.25, y: 9.25))
-                a.line(to: NSPoint(x: 8.85, y: 9.25))
-                a.close()
-                a.fill()
-
-                let i = NSBezierPath()
-                i.move(to: NSPoint(x: 11.2, y: 15.4))
-                i.line(to: NSPoint(x: 13.1, y: 15.4))
-                i.line(to: NSPoint(x: 15.9, y: 3.5))
-                i.line(to: NSPoint(x: 14.0, y: 3.5))
-                i.close()
-                i.fill()
-                return true
+            // 与 App 图标同源的 A/I/O 矢量轮廓渲染成单色模板：系统按菜单栏明暗自动反色。
+            let renderer = ImageRenderer(content: AIOMMark(size: 18, monochrome: true))
+            renderer.scale = NSScreen.main?.backingScaleFactor ?? 2
+            if let image = renderer.nsImage {
+                image.isTemplate = true
+                image.size = NSSize(width: 18, height: 18)
+                button.image = image
             }
-            image.isTemplate = true
-            image.size = size
-            button.image = image
             button.imagePosition = .imageOnly
             button.imageScaling = .scaleProportionallyDown
             button.toolTip = "AIO MCP"

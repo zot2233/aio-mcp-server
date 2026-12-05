@@ -20,9 +20,21 @@ SOCK = os.environ.get("AIO_MCP_SOCK", DEFAULT_SOCK)
 LABEL = "com.aisandbox.aio-mcp"
 
 
+_last_kick = 0.0
+_kick_lock = threading.Lock()
+
+
 def kickstart():
+    global _last_kick
     if SOCK != DEFAULT_SOCK:
         return
+    # 自动重连会把失败放大成风暴：同一 shim 每分钟最多 kickstart 一次，
+    # 且不带 -k，避免多个客户端互相触发“启动→被杀”的循环。
+    now = time.time()
+    with _kick_lock:
+        if now - _last_kick < 60:
+            return
+        _last_kick = now
     try:
         subprocess.run(
             # 2026-12-04：禁止 -k。hub 可能正处于上游串行初始化阶段，
@@ -158,7 +170,10 @@ class Bridge:
             if s is None:
                 buf = b""
                 seen_generation = generation
-                time.sleep(0.2)
+                # 中枢重启后自动重连：空闲 IDE 也能重新出现在下游在线列表。
+                if not self.stop:
+                    self.connect(3)
+                time.sleep(0.5)
                 continue
             if generation != seen_generation:
                 buf = b""
@@ -173,6 +188,9 @@ class Bridge:
                 self.close(s)
                 buf = b""
                 self.fail_pending("server connection closed", s)
+                # 服务端重启导致的断连：立即静默重连，不向 IDE 写任何数据。
+                if not self.stop:
+                    self.connect(5)
                 time.sleep(0.3)
                 continue
             buf += data

@@ -18,8 +18,9 @@ cp gui/Resources/desktop-commander-color.png "$OUT/Contents/Resources/desktop-co
 cp gui/Resources/github-color.png "$OUT/Contents/Resources/github-color.png"
 cp gui/Resources/appintent.png "$OUT/Contents/Resources/appintent.png"
 # 下游 IDE 真实 logo（本机 .app 图标提取）；在线彩色 / 离线灰度。
-for ide in kimi qoder qodercn qoder-intl trae workbuddy minimax zcode t3code doubao; do
-    cp "gui/Resources/ide-$ide.png" "$OUT/Contents/Resources/ide-$ide.png"
+# 用通配符复制，新增客户端的 ide-*.png 不再需要手工改清单。
+for f in gui/Resources/ide-*.png; do
+    cp "$f" "$OUT/Contents/Resources/"
 done
 swiftc -sdk "$SDK" -target arm64-apple-macos27.0 -O -disable-sandbox \
     gui/AIOMCPManagerApp.swift gui/AIOMCPManager.swift gui/L10n.swift \

@@ -3707,6 +3707,9 @@ class AioServer:
         conn_ctx = {"client_name": "unknown", "client_version": "",
                     "peer_uid": peer_uid, "peer_pid": peer_pid,
                     "connection_id": uuid.uuid4().hex, "transport": "unix"}
+        # 连接建立即登记：IDE 的 shim 空闲时不会发请求，只靠 initialize/tools
+        # 登记会让“已连接但未调用”的 IDE 从下游面板消失。
+        self._register_active_client(conn_ctx)
 
         def send(obj):
             data = json.dumps(obj, ensure_ascii=False) + "\n"

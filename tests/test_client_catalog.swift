@@ -32,6 +32,8 @@ enum ClientCatalogTestMain {
             ("Kilo Code", "kilo"),
             ("kimi-code", "kimi"),
             ("local-runtime", "x-local-runtime"),
+            ("QwenWorkCN", "qwen"),
+            ("Xcode", "xcode"),
         ]
         for (raw, key) in visibleCases {
             check(ClientCatalog.isVisibleDownstream(raw), "visible: \(raw)")
@@ -41,10 +43,18 @@ enum ClientCatalogTestMain {
 
         let hidden = ["kc-via-aio", "kc-via-aio:session-1", "KimiCU", "kimi-cu-browser",
                       "kimi_cu_js", "Kimi Computer Use", "Kimi 浏览器", "kimi-browser",
-                      "aio-mcp-manager", "verify-client"]
+                      "aio-mcp-manager", "verify-client",
+                      "quest-mcp-adaptor", "mcp-proxy", "claude-code-bridge",
+                      "qoder-title-hook", "executor-mcp", "unknown",
+                      "Terminal", "iTerm2", "Warp", "wezterm"]
         for raw in hidden {
             check(!ClientCatalog.isVisibleDownstream(raw), "hidden: \(raw)")
         }
+
+        check(ClientCatalog.isInfrastructureClient("quest-mcp-adaptor"),
+              "adaptor is infrastructure")
+        check(!ClientCatalog.isInfrastructureClient("Trae CN"),
+              "real client is not infrastructure")
 
         check(ClientCatalog.displayName(for: "qoderclicn", unknownLabel: "Unknown") == "Qoder CN",
               "qoder cn label")
@@ -65,6 +75,12 @@ enum ClientCatalogTestMain {
               "app fallback for missing clientInfo")
         check(ClientCatalog.preferredRawName(clientName: "unknown", appName: nil) == nil,
               "no identity evidence stays nil")
+        check(ClientCatalog.preferredRawName(clientName: "quest-mcp-adaptor",
+                                             appName: "Trae CN") == "Trae CN",
+              "infrastructure client falls back to host app")
+        check(ClientCatalog.preferredRawName(clientName: "quest-mcp-adaptor",
+                                             appName: nil) == nil,
+              "infrastructure without host app is hidden")
 
         let now = 10_000.0
         func ide(_ key: String, _ last: Double, present: Bool = false) -> DownstreamIDE {

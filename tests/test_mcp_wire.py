@@ -369,6 +369,39 @@ class WireTest(unittest.TestCase):
             time.sleep(0.2)
         self.assertTrue(gone, "disconnected client remained in active_clients")
 
+    def test_idle_connection_registers_active_client(self):
+        # 空闲 shim 不发任何请求也要出现在 active_clients，否则下游面板看不到
+        # “已连接但未调用”的 IDE。
+        import socket as socket_mod
+
+        idle = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        idle.settimeout(5)
+        idle.connect(self.sock)
+        try:
+            deadline = time.time() + 5
+            row = None
+            while time.time() < deadline:
+                status = self.rpc(93, "admin/status", timeout=5)
+                row = next((r for r in status["result"]["active_clients"]
+                            if r.get("peer_pid") == os.getpid()), None)
+                if row:
+                    break
+                time.sleep(0.2)
+            self.assertIsNotNone(row, "idle connection was not registered")
+        finally:
+            idle.close()
+
+        deadline = time.time() + 5
+        gone = False
+        while time.time() < deadline:
+            status = self.rpc(94, "admin/status", timeout=5)
+            if not any(r.get("peer_pid") == os.getpid()
+                       for r in status["result"]["active_clients"]):
+                gone = True
+                break
+            time.sleep(0.2)
+        self.assertTrue(gone, "closed idle connection stayed registered")
+
     def test_initialize_negotiates_supported_protocol_versions(self):
         # 2026-12-04 审查 A2：此前 initialize 原样回客户端声称的 protocolVersion，
         # 中枢对未知未来版本默认"全支持"导致行为漂移。协商规则改为：白名单内回显，
