@@ -1140,21 +1140,14 @@ struct ContentView: View {
     /// 系统按钮与自绘 AppKit 按钮共用唯一更新入口，避免一条路径禁用动画、
     /// 另一条路径又走默认动画。
     private func setSidebarVisibility(_ value: NavigationSplitViewVisibility) {
-        let win = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first
-        let before = win?.frame
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             columnVisibility = value
         }
-        // NavigationSplitView 展开侧栏时可能把窗口撑大；保持切换前后外框一致。
-        if let win, let before {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                if win.frame.size != before.size {
-                    win.setFrame(before, display: true)
-                }
-            }
-        }
+        // 不在延迟回调里恢复整个 window.frame：最小宽重复叠加已由
+        // contentMinSize + detail minWidth 修复，延迟恢复反而可能覆盖用户
+        // 在切换后立即进行的移动或缩放。
     }
 
     private func toggleSidebar() {
@@ -1937,9 +1930,10 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             }
             self.window = window
             observing = window
-            // 窗口总最小尺寸只设一次；不要同时在 SwiftUI split 根视图声明
-            // 同一个 minWidth，否则会被当作详情列下限重复叠加。
-            window.contentMinSize = WindowLayout.minimumContentSize
+            // Auto Layout 下 NSWindow.contentMinSize 会被内容约束覆盖（实测
+            // 1100 仍能被拖到 1068）。直接约束整个 contentView，而不是 split
+            // 根 SwiftUI 视图；后者的 minWidth 会被当成详情列下限重复叠加。
+            installMinimumContentConstraints(window)
             wasTiled = isTiled(window)
             center.addObserver(self, selector: #selector(windowDidMove(_:)),
                                name: NSWindow.didMoveNotification, object: window)
@@ -1947,6 +1941,16 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
                                name: NSWindow.didEndLiveResizeNotification, object: window)
             center.addObserver(self, selector: #selector(windowDidExitFullScreen(_:)),
                                name: NSWindow.didExitFullScreenNotification, object: window)
+        }
+
+        private func installMinimumContentConstraints(_ window: NSWindow) {
+            guard let content = window.contentView else { return }
+            let width = content.widthAnchor.constraint(greaterThanOrEqualToConstant: WindowLayout.minimumContentSize.width)
+            let height = content.heightAnchor.constraint(greaterThanOrEqualToConstant: WindowLayout.minimumContentSize.height)
+            width.identifier = "aio.window.minWidth"
+            height.identifier = "aio.window.minHeight"
+            width.isActive = true
+            height.isActive = true
         }
 
         private func isTiled(_ window: NSWindow) -> Bool {
@@ -2035,11 +2039,12 @@ private struct SidebarOverlayToggle: NSViewRepresentable {
         private var observers: [NSObjectProtocol] = []
         private var lastSidebarWidth: CGFloat = 264
         private var lastToolbarHeight: CGFloat = 52
+        private var pollsRemaining = 0
         private let side = CGFloat(28)
 
         func bind(_ window: NSWindow) {
             guard self.window !== window else { return }
-            unbind()
+            detach()
             self.window = window
             let host = window.contentView?.superview ?? window.contentView
             let btn = makeButton()
@@ -2047,14 +2052,29 @@ private struct SidebarOverlayToggle: NSViewRepresentable {
             button = btn
             observe()
             reposition()
+            // 工具栏与 split view 的实际层级可能晚于 SwiftUI 首次挂载；
+            // 只做约 6 秒启动补偿，之后由窗口/分栏通知驱动，不永久空转。
+            pollsRemaining = 15
             let t = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
-                self?.reposition()
+                guard let self else { return }
+                self.reposition()
+                self.pollsRemaining -= 1
+                if self.pollsRemaining <= 0 {
+                    self.timer?.invalidate()
+                    self.timer = nil
+                }
             }
             RunLoop.main.add(t, forMode: .common)
             timer = t
         }
 
-        private func unbind() {
+        deinit {
+            timer?.invalidate()
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+            button?.removeFromSuperview()
+        }
+
+        func detach() {
             timer?.invalidate(); timer = nil
             observers.forEach { NotificationCenter.default.removeObserver($0) }
             observers.removeAll()
@@ -2159,6 +2179,10 @@ private struct SidebarOverlayToggle: NSViewRepresentable {
         return view
     }
     func updateNSView(_ nsView: NSView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
 }
 
 extension Notification.Name {

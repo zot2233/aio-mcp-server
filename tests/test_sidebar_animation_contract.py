@@ -39,7 +39,7 @@ class SidebarAnimationContractTests(unittest.TestCase):
         # 真机实测：根 frame(minWidth:1100) 会被当成详情列下限，展开侧栏后
         # 窗口 1100→1368。总最小尺寸改由 NSWindow.contentMinSize 承担。
         self.assertNotIn(".frame(minWidth: 1100, idealWidth: 1100", self.text)
-        self.assertIn("window.contentMinSize = WindowLayout.minimumContentSize", self.text)
+        self.assertIn("installMinimumContentConstraints(window)", self.text)
         self.assertIn(".frame(minWidth: 800, maxWidth: .infinity)", self.text)
 
 
