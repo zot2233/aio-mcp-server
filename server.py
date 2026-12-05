@@ -1464,6 +1464,7 @@ class AioServer:
         self.auth_intent = {}      # provider -> {"since": epoch}
         self.auth_failures = {}    # provider -> {"reason": str, "at": epoch}
         self.auth_recovery_generations = {}  # provider -> 最新授权/恢复代次
+        self.auth_state_lock = threading.RLock()
         for _u in self.upstreams:
             if _u.spec.get("oauth"):
                 _u.token_provider = (lambda n=_u.raw_name:
@@ -2378,10 +2379,9 @@ class AioServer:
                                 client_name=client_name,
                                 client_version=client_version)
                     return
-            # 只有同一恢复代次的真实成功才能清除失败；旧代次响应不得覆盖新状态。
-            if (up.spec.get("oauth")
-                    and auth_generation == self.auth_recovery_generations.get(up.raw_name, 0)):
-                self.auth_failures.pop(up.raw_name, None)
+            # 只有同一恢复代次的真实成功才能在锁内清除失败；旧响应不得覆盖新状态。
+            if up.spec.get("oauth"):
+                self._clear_auth_failure_if_current(up.raw_name, auth_generation)
             resp["id"] = mid
             # 2026-12-04：上游 env 由中枢静态注入（如 HUB_CLIENT_ID=minimax），
             # 上游回包自报的 served_client 会把所有调用方都写成同一个身份；
@@ -2866,19 +2866,28 @@ class AioServer:
         """
         if not up.spec.get("oauth") or not _is_confirmed_auth_failure(error):
             return False
-        current_generation = self.auth_recovery_generations.get(up.raw_name, 0)
-        if (recovery_generation is not None
-                and recovery_generation != current_generation):
-            return False
-        self.auth_failures[up.raw_name] = {
-            "reason": f"真实调用鉴权失败：{str(error)[:200]}",
-            "at": time.time()}
-        return True
+        with self.auth_state_lock:
+            current_generation = self.auth_recovery_generations.get(up.raw_name, 0)
+            if (recovery_generation is not None
+                    and recovery_generation != current_generation):
+                return False
+            self.auth_failures[up.raw_name] = {
+                "reason": f"真实调用鉴权失败：{str(error)[:200]}",
+                "at": time.time()}
+            return True
 
     def _clear_auth_failure_after_recovery(self, provider):
-        self.auth_failures.pop(provider, None)
-        self.auth_recovery_generations[provider] = (
-            self.auth_recovery_generations.get(provider, 0) + 1)
+        with self.auth_state_lock:
+            self.auth_failures.pop(provider, None)
+            self.auth_recovery_generations[provider] = (
+                self.auth_recovery_generations.get(provider, 0) + 1)
+
+    def _clear_auth_failure_if_current(self, provider, generation):
+        with self.auth_state_lock:
+            if generation != self.auth_recovery_generations.get(provider, 0):
+                return False
+            self.auth_failures.pop(provider, None)
+            return True
 
     def _auth_snapshot(self, up):
         cfg = up.spec.get("oauth") or {}
@@ -3543,9 +3552,14 @@ class AioServer:
                     # 再以最新钥匙串重建 env。
                     reload_result = hub._finish_oauth_reload(provider)
                     if not reload_result["ok"]:
-                        msg = ("授权成功，但上游重载失败，已安排自动重试；请稍后查看状态。"
-                               if reload_result["retry_scheduled"] else
-                               "授权成功，但上游启动失败，开关已回落到关闭；请查看状态后重新启用。")
+                        if reload_result["retry_scheduled"]:
+                            msg = "授权成功，但上游重载失败，后台重试已接续；请稍后查看状态。"
+                        elif reload_result["enable_requested"]:
+                            msg = "授权成功，但上游启动失败，开关已回落到关闭；请查看状态后重新启用。"
+                        elif any(u.raw_name == provider and u.enabled for u in hub.upstreams):
+                            msg = "授权已更新，但运行进程重载失败且未能启动新的后台重试；请手动关闭再打开上游开关。"
+                        else:
+                            msg = "授权已更新，上游保持停用。"
                     elif reload_result["enable_requested"]:
                         msg = "授权成功，开关已自动打开，可以关闭此页面。"
                     elif not next((u for u in hub.upstreams
@@ -3554,10 +3568,9 @@ class AioServer:
                     else:
                         msg = "授权成功，新令牌已加载，可以关闭此页面。"
                 except Exception as e:
-                    hub.auth_intent.pop(provider, None)
-                    # state 已消费后的重复回调、浏览器重放或 token 端点临时网络
-                    # 异常，不能覆盖当前有效授权并把上游锁死。保留已有 failure；
-                    # 只有 OAuth manager 明确拒绝授权时才记录新的鉴权失败。
+                    # 不在异常分支删除 auth_intent：另一个并发回调可能仍在完成
+                    # 同一个启用流程。意图由成功路径、超时或用户取消负责清理。
+                    # state 重放/临时网络异常也不能覆盖当前有效授权。
                     if _is_confirmed_auth_failure(str(e)):
                         hub.auth_failures[provider] = {
                             "reason": f"授权失败：{type(e).__name__}", "at": time.time()}

@@ -58,6 +58,7 @@ class _Hub:
         self.auth_intent = {}
         self.auth_failures = {}
         self.auth_recovery_generations = {}
+        self.auth_state_lock = threading.RLock()
         self.oauth = _FakeOAuth()
         self.logger = _Log()
         self.saved = 0
