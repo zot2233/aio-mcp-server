@@ -31,9 +31,16 @@ class SidebarAnimationContractTests(unittest.TestCase):
         # toolbarCircleButton 自绘；窗口层移除系统 item，避免两套侧栏控制入口。
         # SwiftUI 的 .toolbar(removing: .sidebarToggle) 在 hiddenTitleBar 下不生效，
         # 因此用 AppKit 的 removeItem(withItemIdentifier: .toggleSidebar) 兜底。
-        self.assertIn("SystemSidebarToggleStyler", self.text)
+        self.assertIn("SidebarOverlayToggle", self.text)
         self.assertIn("aioToggleSidebar", self.text)
         self.assertIn("com.apple.SwiftUI.navigationSplitView.toggleSidebar", self.text)
+
+    def test_window_min_width_is_not_counted_twice_by_split_view(self):
+        # 真机实测：根 frame(minWidth:1100) 会被当成详情列下限，展开侧栏后
+        # 窗口 1100→1368。总最小尺寸改由 NSWindow.contentMinSize 承担。
+        self.assertNotIn(".frame(minWidth: 1100, idealWidth: 1100", self.text)
+        self.assertIn("window.contentMinSize = WindowLayout.minimumContentSize", self.text)
+        self.assertIn(".frame(minWidth: 800, maxWidth: .infinity)", self.text)
 
 
 if __name__ == "__main__":

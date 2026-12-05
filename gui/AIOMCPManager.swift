@@ -1140,10 +1140,20 @@ struct ContentView: View {
     /// 系统按钮与自绘 AppKit 按钮共用唯一更新入口，避免一条路径禁用动画、
     /// 另一条路径又走默认动画。
     private func setSidebarVisibility(_ value: NavigationSplitViewVisibility) {
+        let win = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first
+        let before = win?.frame
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             columnVisibility = value
+        }
+        // NavigationSplitView 展开侧栏时可能把窗口撑大；保持切换前后外框一致。
+        if let win, let before {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                if win.frame.size != before.size {
+                    win.setFrame(before, display: true)
+                }
+            }
         }
     }
 
@@ -1280,12 +1290,16 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("aio.window.root")
         .accessibilityLabel(Text(appDisplayName))
-        .frame(minWidth: 1100, idealWidth: 1100, maxWidth: .infinity,
+        // 不要在 split view 根视图同时声明 minWidth=1100：AppKit 会把它当成
+        // 详情列最小宽，展开侧栏后再叠加侧栏宽，实测 1100→1368。
+        // 详情列自己的下限是 800；整个窗口的 contentMinSize 在窗口绑定后设为
+        // 1100×760，避免最小宽被重复叠加。这里只保留理想尺寸和高度下限。
+        .frame(idealWidth: 1100, maxWidth: .infinity,
                minHeight: 760, idealHeight: 760, maxHeight: .infinity)
         // 分屏/全屏拉出后回落到最小尺寸，避免留着一个超大空窗。
         .background(WindowSizeNormalizer())
         // 隐藏系统侧栏钮（改为自绘，保证与返回/主页同规格）。
-        .background(SystemSidebarToggleStyler())
+        .background(SidebarOverlayToggle())
         .onAppear {
             selected = HomeKey.id
             refresh()
@@ -1674,6 +1688,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                     }
                 }
         }
+        // 根视图的 1100 最小宽会被 split view 计入详情列，展开侧栏时再叠加 264，
+        // 实测窗口从 1100 被撑到 1364。详情列允许收缩到 800；窗口总最小宽仍由根
+        // ContentView 的 1100 保证，默认侧栏下详情约 836，可容纳现有控制行。
+        .frame(minWidth: 800, maxWidth: .infinity)
         // 系统 NavigationStack 会再塞一个返回键；全局返回键已固定提供，这里统一隐藏系统键。
         .navigationBarBackButtonHidden(true)
     }
@@ -1919,6 +1937,9 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             }
             self.window = window
             observing = window
+            // 窗口总最小尺寸只设一次；不要同时在 SwiftUI split 根视图声明
+            // 同一个 minWidth，否则会被当作详情列下限重复叠加。
+            window.contentMinSize = WindowLayout.minimumContentSize
             wasTiled = isTiled(window)
             center.addObserver(self, selector: #selector(windowDidMove(_:)),
                                name: NSWindow.didMoveNotification, object: window)
@@ -2003,61 +2024,128 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-/// 统一系统侧栏钮外观。实测 SwiftUI 无法把这个系统 item 移到自绘位置，且其玻璃圆
-/// 比自绘返回/主页更大更低；这里保留它的侧栏槽位（分隔线左侧），把 item 视图换成
-/// 与 toolbarCircleButton 相同的 28pt 圆钮，三颗圆径、图标大小与中线随之统一。
-private struct SystemSidebarToggleStyler: NSViewRepresentable {
+/// 顶部侧栏圆钮：不再受系统工具栏槽位限制。移除系统 item，在窗口标题栏层按
+/// 侧栏列宽度水平居中自绘一颗 28pt 圆钮；圆径、图标视觉大小与中线跟右侧
+/// 「返回 / 主页」共用同一套参数。侧栏收起时锁定最后居中位置，避免跳动。
+private struct SidebarOverlayToggle: NSViewRepresentable {
     final class Coordinator: NSObject {
         weak var window: NSWindow?
+        private var button: NSButton?
         private var timer: Timer?
-        private var installed = false
+        private var observers: [NSObjectProtocol] = []
+        private var lastSidebarWidth: CGFloat = 264
+        private var lastToolbarHeight: CGFloat = 52
+        private let side = CGFloat(28)
+
         func bind(_ window: NSWindow) {
             guard self.window !== window else { return }
+            unbind()
             self.window = window
-            installed = false
-            timer?.invalidate()
-            let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-                self?.installIfNeeded()
+            let host = window.contentView?.superview ?? window.contentView
+            let btn = makeButton()
+            host?.addSubview(btn, positioned: .above, relativeTo: nil)
+            button = btn
+            observe()
+            reposition()
+            let t = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
+                self?.reposition()
             }
             RunLoop.main.add(t, forMode: .common)
             timer = t
-            installIfNeeded()
         }
-        deinit {
-            timer?.invalidate()
+
+        private func unbind() {
+            timer?.invalidate(); timer = nil
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+            observers.removeAll()
+            button?.removeFromSuperview(); button = nil
         }
-        func installIfNeeded() {
-            guard !installed, let tb = window?.toolbar,
-                  let item = tb.items.first(where: {
-                      $0.itemIdentifier.rawValue == "com.apple.SwiftUI.navigationSplitView.toggleSidebar"
-                  }) else { return }
-            let btn = NSButton()
+
+        private func makeButton() -> NSButton {
+            let btn = NSButton(frame: NSRect(x: 0, y: 0, width: side, height: side))
             btn.isBordered = false
             btn.bezelStyle = .regularSquare
             btn.imagePosition = .imageOnly
+            btn.imageScaling = .scaleProportionallyDown
             let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
             btn.image = NSImage(systemSymbolName: "sidebar.left",
                                 accessibilityDescription: T("sidebar.toggle"))?
                 .withSymbolConfiguration(cfg)
             btn.contentTintColor = .labelColor
             btn.wantsLayer = true
-            btn.layer?.cornerRadius = 14
+            btn.layer?.cornerRadius = side / 2
             btn.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
-            btn.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                btn.widthAnchor.constraint(equalToConstant: 28),
-                btn.heightAnchor.constraint(equalToConstant: 28),
-            ])
+            btn.focusRingType = .none
+            if let cell = btn.cell as? NSButtonCell { cell.highlightsBy = [] }
             btn.target = self
             btn.action = #selector(toggleSidebarAction)
             btn.setAccessibilityIdentifier("aio.toolbar.sidebar")
             btn.setAccessibilityLabel(T("sidebar.toggle"))
             btn.toolTip = T("sidebar.toggle")
-            item.view = btn
-            installed = true
-            timer?.invalidate()
-            timer = nil
+            return btn
         }
+
+        private func observe() {
+            let names: [Notification.Name] = [
+                NSWindow.didResizeNotification,
+                NSWindow.didEnterFullScreenNotification,
+                NSWindow.didExitFullScreenNotification,
+                NSWindow.didChangeOcclusionStateNotification,
+                NSSplitView.didResizeSubviewsNotification,
+            ]
+            for name in names {
+                observers.append(NotificationCenter.default.addObserver(
+                    forName: name, object: nil, queue: .main) { [weak self] _ in
+                        self?.reposition()
+                    })
+            }
+        }
+
+        private func findSplitView(_ v: NSView) -> NSSplitView? {
+            if let s = v as? NSSplitView { return s }
+            for sub in v.subviews { if let s = findSplitView(sub) { return s } }
+            return nil
+        }
+
+        private func findToolbarView(_ v: NSView) -> NSView? {
+            if String(describing: type(of: v)).contains("Toolbar") { return v }
+            for sub in v.subviews { if let t = findToolbarView(sub) { return t } }
+            return nil
+        }
+
+        private func reposition() {
+            guard let window, let btn = button else { return }
+            // 全屏进出时窗口的主题视图可能被替换；每轮都挂到当前主题视图上。
+            guard let host = window.contentView?.superview ?? window.contentView else { return }
+            if btn.superview !== host {
+                btn.removeFromSuperview()
+                host.addSubview(btn, positioned: .above, relativeTo: nil)
+            }
+            // 系统 item 仍可能被 SwiftUI 补回；持续移除，保证只有自绘一颗。
+            let sid = NSToolbarItem.Identifier("com.apple.SwiftUI.navigationSplitView.toggleSidebar")
+            if let tb = window.toolbar, tb.items.contains(where: { $0.itemIdentifier == sid }) {
+                tb.removeItem(identifier: sid)
+            }
+            // 全屏时工具栏挂在独立层里，class 搜索拿不到；沿用窗口态的实测高度，
+            // 钮始终显示并用同一中线，避免全屏进出后消失或跳动。
+            let tv = findToolbarView(host)
+            if let tv, !window.styleMask.contains(.fullScreen) {
+                lastToolbarHeight = tv.convert(tv.bounds, to: host).height
+            }
+            btn.isHidden = false
+
+            if let content = window.contentView,
+               let split = findSplitView(content),
+               let first = split.arrangedSubviews.first {
+                let w = first.convert(first.bounds, to: host).width
+                if w >= side { lastSidebarWidth = w }
+            }
+            let x = max(0, lastSidebarWidth / 2 - side / 2)
+            let y = host.bounds.height - lastToolbarHeight / 2 - side / 2
+            btn.frame = NSRect(x: x, y: y, width: side, height: side)
+            host.addSubview(btn, positioned: .above, relativeTo: nil)
+        }
+
         @objc func toggleSidebarAction() {
             NotificationCenter.default.post(name: .aioToggleSidebar, object: nil)
         }
