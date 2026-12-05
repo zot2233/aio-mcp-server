@@ -39,36 +39,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installMenuBarIcon() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
-                let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 1.2, dy: 1.2))
-                ring.lineWidth = 1.5
+            let size = NSSize(width: 20, height: 20)
+            let image = NSImage(size: size, flipped: false) { rect in
                 NSColor.black.setStroke()
-                ring.stroke()
-                // 简化 A/I：菜单栏 18pt 下只保留两个字形，不画底板。
-                let a = NSBezierPath()
-                a.move(to: NSPoint(x: 4.2, y: 3.4))
-                a.line(to: NSPoint(x: 7.0, y: 14.4))
-                a.line(to: NSPoint(x: 9.0, y: 14.4))
-                a.line(to: NSPoint(x: 11.8, y: 3.4))
-                a.line(to: NSPoint(x: 9.8, y: 3.4))
-                a.line(to: NSPoint(x: 9.1, y: 6.5))
-                a.line(to: NSPoint(x: 6.8, y: 6.5))
-                a.line(to: NSPoint(x: 6.1, y: 3.4))
-                a.close()
                 NSColor.black.setFill()
+                let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 0.9, dy: 0.9))
+                ring.lineWidth = 1.4
+                ring.stroke()
+
+                // 与 App 图标同源的 A/I 轮廓；A 的内孔用 even-odd 真正镂空。
+                let a = NSBezierPath()
+                a.windingRule = .evenOdd
+                a.move(to: NSPoint(x: 4.1, y: 3.5))
+                a.line(to: NSPoint(x: 7.1, y: 15.4))
+                a.line(to: NSPoint(x: 9.0, y: 15.4))
+                a.line(to: NSPoint(x: 12.0, y: 3.5))
+                a.line(to: NSPoint(x: 10.1, y: 3.5))
+                a.line(to: NSPoint(x: 9.35, y: 6.8))
+                a.line(to: NSPoint(x: 6.75, y: 6.8))
+                a.line(to: NSPoint(x: 6.0, y: 3.5))
+                a.close()
+                a.move(to: NSPoint(x: 8.05, y: 12.5))
+                a.line(to: NSPoint(x: 7.25, y: 9.25))
+                a.line(to: NSPoint(x: 8.85, y: 9.25))
+                a.close()
                 a.fill()
+
                 let i = NSBezierPath()
-                i.move(to: NSPoint(x: 11.0, y: 14.4))
-                i.line(to: NSPoint(x: 12.9, y: 14.4))
-                i.line(to: NSPoint(x: 15.0, y: 3.4))
-                i.line(to: NSPoint(x: 13.1, y: 3.4))
+                i.move(to: NSPoint(x: 11.2, y: 15.4))
+                i.line(to: NSPoint(x: 13.1, y: 15.4))
+                i.line(to: NSPoint(x: 15.9, y: 3.5))
+                i.line(to: NSPoint(x: 14.0, y: 3.5))
                 i.close()
                 i.fill()
                 return true
             }
             image.isTemplate = true
-            image.size = NSSize(width: 18, height: 18)
+            image.size = size
             button.image = image
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleProportionallyDown
             button.toolTip = "AIO MCP"
         }
         let menu = NSMenu()

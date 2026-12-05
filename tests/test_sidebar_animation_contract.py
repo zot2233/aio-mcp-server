@@ -23,7 +23,7 @@ class SidebarContractTests(unittest.TestCase):
         self.assertIn("SidebarToggleRemover", self.text)
         self.assertIn("com.apple.SwiftUI.navigationSplitView.toggleSidebar", self.text)
         self.assertIn("NSToolbar.willAddItemNotification", self.text)
-        self.assertIn("DispatchQueue.main.asyncAfter(deadline: .now() + 0.1)", self.text)
+        self.assertIn("DispatchQueue.main.async { self?.removeIfNeeded() }", self.text)
         self.assertNotIn("aio.toolbar.sidebar", self.text)
 
     def test_back_home_are_native_toolbar_items(self):
@@ -41,14 +41,21 @@ class SidebarContractTests(unittest.TestCase):
         self.assertIn("installMinimumContentConstraints(window)", self.text)
         self.assertIn(".frame(minWidth: 800, maxWidth: .infinity)", self.text)
 
-    def test_mode_uses_native_segmented_control(self):
+    def test_mode_uses_official_liquid_glass_effect(self):
         self.assertIn("private struct GlassSegmented: View", self.text)
-        self.assertIn("Picker(T(\"policy.mode\"), selection: userSelection)", self.text)
-        self.assertIn(".pickerStyle(.segmented)", self.text)
-        self.assertIn(".controlSize(.extraLarge)", self.text)
-        self.assertIn(".tint(Brand.blue)", self.text)
-        self.assertNotIn("Liquid glass segmented slider", self.text)
+        self.assertIn("GlassEffectContainer(spacing: 4)", self.text)
+        self.assertIn(".glassEffect(.regular.tint(Brand.blue).interactive()", self.text)
+        self.assertIn(".glassEffectID(\"selected-segment\", in: selectionGlass)", self.text)
+        self.assertIn(".glassEffect(.regular.interactive(), in: Capsule(style: .continuous))", self.text)
+        self.assertNotIn("Picker(T(\"policy.mode\"), selection: userSelection)", self.text)
         self.assertNotIn("NSSegmentedControl(labels:", self.text)
+
+    def test_fullscreen_constraints_are_deferred_until_animation_ends(self):
+        self.assertIn("windowWillEnterFullScreen", self.text)
+        self.assertIn("setMinimumConstraintsActive(false, window: window)", self.text)
+        self.assertIn("NSWindow.willEnterFullScreenNotification", self.text)
+        self.assertIn("DispatchQueue.main.asyncAfter(deadline: .now() + 0.45)", self.text)
+        self.assertIn("!Self.windowIsResizing", self.text)
 
     def test_call_table_header_and_rows_share_columns(self):
         self.assertIn("let ratios: [CGFloat] = [0.29, 0.22, 0.09, 0.10, 0.18, 0.12]", self.text)
@@ -66,6 +73,14 @@ class SidebarContractTests(unittest.TestCase):
         build = (ROOT / "build_gui.sh").read_text(encoding="utf-8")
         self.assertIn("qodercn", build)
         self.assertIn("qoder-intl", build)
+
+    def test_menubar_icon_is_template_and_has_menu(self):
+        app = (ROOT / "gui" / "AIOMCPManagerApp.swift").read_text(encoding="utf-8")
+        self.assertIn("NSStatusBar.system.statusItem", app)
+        self.assertIn("image.isTemplate = true", app)
+        self.assertIn("a.windingRule = .evenOdd", app)
+        self.assertIn("item.menu = menu", app)
+        self.assertIn("打开 AIO MCP", app)
 
     def test_oauth_waiting_and_activation_refresh_exist(self):
         self.assertIn("@State private var awaitingOAuth = false", self.text)

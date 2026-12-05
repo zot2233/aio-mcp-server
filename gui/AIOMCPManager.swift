@@ -1579,15 +1579,15 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
     private func startTimers() {
         stopTimers()
         statusTimer = Timer(timeInterval: 2, repeats: true) { _ in
-            guard NSApp.isActive else { return }
+            guard NSApp.isActive, !Self.windowIsResizing else { return }
             self.refresh()
         }
         logTimer = Timer(timeInterval: 3, repeats: true) { _ in
-            guard NSApp.isActive else { return }
+            guard NSApp.isActive, !Self.windowIsResizing else { return }
             self.refreshLogs()
         }
         ideTimer = Timer(timeInterval: 1, repeats: true) { _ in
-            guard NSApp.isActive else { return }
+            guard NSApp.isActive, !Self.windowIsResizing else { return }
             self.ideNow = Date()
             self.refreshClientCalls()
         }
@@ -1595,6 +1595,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         for timer in [statusTimer, logTimer, ideTimer].compactMap({ $0 }) {
             RunLoop.main.add(timer, forMode: .common)
         }
+    }
+
+    private static var windowIsResizing: Bool {
+        NSApp.windows.contains { $0.inLiveResize || $0.styleMask.contains(.fullScreen) }
     }
 
     private func stopTimers() {
@@ -1903,6 +1907,7 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
         private var wasTiled = false
         private var pendingReset = false
         private var resetRequiresUntiled = true
+        private var minimumConstraints: [NSLayoutConstraint] = []
 
         /// 绑定到具体窗口（幂等）。
         func bind(_ window: NSWindow) {
@@ -1911,33 +1916,52 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             if let old = observing {
                 for name in [NSWindow.didExitFullScreenNotification,
                              NSWindow.didMoveNotification,
-                             NSWindow.didEndLiveResizeNotification] {
+                             NSWindow.didEndLiveResizeNotification,
+                             NSWindow.willEnterFullScreenNotification,
+                             NSWindow.didExitFullScreenNotification] {
                     center.removeObserver(self, name: name, object: old)
                 }
+                NSLayoutConstraint.deactivate(minimumConstraints)
+                minimumConstraints = []
             }
             self.window = window
             observing = window
-            // Auto Layout 下 NSWindow.contentMinSize 会被内容约束覆盖（实测
-            // 1100 仍能被拖到 1068）。直接约束整个 contentView，而不是 split
-            // 根 SwiftUI 视图；后者的 minWidth 会被当成详情列下限重复叠加。
             installMinimumContentConstraints(window)
             wasTiled = isTiled(window)
             center.addObserver(self, selector: #selector(windowDidMove(_:)),
                                name: NSWindow.didMoveNotification, object: window)
             center.addObserver(self, selector: #selector(windowDidEndLiveResize(_:)),
                                name: NSWindow.didEndLiveResizeNotification, object: window)
+            center.addObserver(self, selector: #selector(windowWillEnterFullScreen(_:)),
+                               name: NSWindow.willEnterFullScreenNotification, object: window)
             center.addObserver(self, selector: #selector(windowDidExitFullScreen(_:)),
                                name: NSWindow.didExitFullScreenNotification, object: window)
         }
 
         private func installMinimumContentConstraints(_ window: NSWindow) {
-            guard let content = window.contentView else { return }
+            guard let content = window.contentView, minimumConstraints.isEmpty else { return }
             let width = content.widthAnchor.constraint(greaterThanOrEqualToConstant: WindowLayout.minimumContentSize.width)
             let height = content.heightAnchor.constraint(greaterThanOrEqualToConstant: WindowLayout.minimumContentSize.height)
             width.identifier = "aio.window.minWidth"
             height.identifier = "aio.window.minHeight"
-            width.isActive = true
-            height.isActive = true
+            minimumConstraints = [width, height]
+            NSLayoutConstraint.activate(minimumConstraints)
+        }
+
+        private func setMinimumConstraintsActive(_ active: Bool, window: NSWindow) {
+            if active {
+                installMinimumContentConstraints(window)
+            } else if !minimumConstraints.isEmpty {
+                // 分屏进入/退出动画期间不能强制 1100 宽；否则窗口动画与约束互相拉扯。
+                NSLayoutConstraint.deactivate(minimumConstraints)
+                minimumConstraints = []
+            }
+        }
+
+        @objc private func windowWillEnterFullScreen(_ note: Notification) {
+            guard let window else { return }
+            pendingReset = false
+            setMinimumConstraintsActive(false, window: window)
         }
 
         private func isTiled(_ window: NSWindow) -> Bool {
@@ -1946,7 +1970,13 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
         }
 
         @objc private func windowDidExitFullScreen(_ note: Notification) {
-            scheduleReset(requireUntiled: false)
+            // 等系统退出动画结束，再恢复最小尺寸约束；不在动画途中 setContentSize。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                guard let self, let window = self.window,
+                      !window.styleMask.contains(.fullScreen) else { return }
+                self.setMinimumConstraintsActive(true, window: window)
+                self.scheduleReset(requireUntiled: false)
+            }
         }
 
         @objc private func windowDidMove(_ note: Notification) {
@@ -2030,13 +2060,10 @@ private struct SidebarToggleRemover: NSViewRepresentable {
             removeIfNeeded()
             // 进入/退出详情页时 SwiftUI 可能重新插入系统 toggle；不能只轮询启动后 5 秒。
             observer = NotificationCenter.default.addObserver(
-                forName: NSToolbar.willAddItemNotification, object: nil,
+                forName: NSToolbar.willAddItemNotification, object: window.toolbar,
                 queue: .main) { [weak self] _ in
-                // willAdd 回调时 item 尚未插入 items；延后到本轮 toolbar 更新结束。
+                // willAdd 回调时 item 尚未插入；下一轮主队列再移除，避免持续轮询。
                 DispatchQueue.main.async { self?.removeIfNeeded() }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    self?.removeIfNeeded()
-                }
             }
         }
 
@@ -4068,39 +4095,56 @@ private struct AddMCPSheet: View {
     }
 }
 
-// MARK: - 原生分段选择器（模式选择）
+// MARK: - Liquid Glass 分段滑块（模式选择）
 
-/// 系统 SwiftUI Picker + segmented style；不绘制滑块、不计算段宽。
-/// 蓝色只作用于选中段，文字颜色和按下反馈由系统自动处理。
+/// iPad App Store 式玻璃分段：外层一整条玻璃轨道，选中段是独立的玻璃胶囊。
+/// 材质、高光、折射和段间变形全部使用官方 GlassEffect / glassEffectID。
 private struct GlassSegmented: View {
     let labels: [String]
     let tags: [String]
     @Binding var selection: String
     var onCommit: ((String) -> Void)? = nil
     var accessibilityID: String = ""
-
-    private var userSelection: Binding<String> {
-        Binding(get: { selection }, set: { newValue in
-            guard newValue != selection else { return }
-            selection = newValue
-            onCommit?(newValue)
-        })
-    }
+    @Namespace private var selectionGlass
 
     var body: some View {
-        Picker(T("policy.mode"), selection: userSelection) {
-            ForEach(Array(zip(tags, labels)), id: \.0) { tag, label in
-                Text(label)
-                    .font(.system(size: 13, weight: .semibold))
-                    .tag(tag)
+        GlassEffectContainer(spacing: 4) {
+            HStack(spacing: 2) {
+                ForEach(Array(zip(tags, labels)), id: \.0) { tag, label in
+                    let selected = selection == tag
+                    Button {
+                        guard !selected else { return }
+                        withAnimation(.snappy(duration: 0.28)) { selection = tag }
+                        onCommit?(tag)
+                    } label: {
+                        Text(label)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(selected ? Color.white : Color.primary.opacity(0.9))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .background {
+                        if selected {
+                            Capsule(style: .continuous)
+                                .fill(Brand.blue)
+                                .glassEffect(.regular.tint(Brand.blue).interactive(),
+                                             in: Capsule(style: .continuous))
+                                .glassEffectID("selected-segment", in: selectionGlass)
+                        }
+                    }
                     .accessibilityIdentifier("\(accessibilityID).\(tag)")
+                    .accessibilityLabel(Text(label))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
             }
+            .padding(4)
+            .glassEffect(.regular.interactive(), in: Capsule(style: .continuous))
         }
-        .pickerStyle(.segmented)
-        .controlSize(.extraLarge)
-        .tint(Brand.blue)
-        .labelsHidden()
-        .frame(maxWidth: .infinity)
+        .frame(height: 46)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier(accessibilityID)
         .accessibilityLabel(Text(T("policy.mode")))
     }
