@@ -748,6 +748,8 @@ private struct IDEIcon: View {
         "trae": loadBundledPNG("ide-trae"), "workbuddy": loadBundledPNG("ide-workbuddy"),
         "kimi": loadBundledPNG("ide-kimi"), "qodercn": loadBundledPNG("ide-qoder"),
         "qoder": loadBundledPNG("ide-qoder-intl"),
+        "minimax": loadBundledPNG("ide-minimax"), "zcode": loadBundledPNG("ide-zcode"),
+        "t3code": loadBundledPNG("ide-t3code"), "doubao": loadBundledPNG("ide-doubao"),
     ]
 
     var body: some View {

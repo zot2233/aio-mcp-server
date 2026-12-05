@@ -19,7 +19,7 @@ cp gui/Resources/github-color.png "$OUT/Contents/Resources/github-color.png"
 cp gui/Resources/appintent.png "$OUT/Contents/Resources/appintent.png"
 cp gui/Resources/ide-qoder-intl.png "$OUT/Contents/Resources/ide-qoder-intl.png"
 # 下游 IDE 真实 logo（本机 .app 图标提取）；在线彩色 / 离线灰度。
-for ide in kimi qoder trae workbuddy; do
+for ide in kimi qoder trae workbuddy minimax zcode t3code doubao; do
     cp "gui/Resources/ide-$ide.png" "$OUT/Contents/Resources/ide-$ide.png"
 done
 swiftc -sdk "$SDK" -target arm64-apple-macos27.0 -O -disable-sandbox \
