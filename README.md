@@ -46,6 +46,8 @@ python3 server.py --config ~/.config/aisandbox/aio-mcp/upstreams.json \
 
 `deploy.sh` backs up the previous deployed files to `~/.Trash`, copies the hub modules and configuration, and restarts `com.aisandbox.aio-mcp`. The launch agent keeps the server alive across crashes and logins.
 
+GitHub is the first example upstream in `upstreams.json`. Its default command is `github-mcp-server` on `PATH`; install the official GitHub MCP server binary before starting it. The config contains no token. On a new machine, open GitHub in the AIO manager and authorize it, or set `GITHUB_PERSONAL_ACCESS_TOKEN` in the upstream environment. If the binary is installed outside `PATH`, change `command` to its absolute path. Other upstreams are optional local examples; disable or remove the ones whose programs and paths do not exist.
+
 The default socket is `~/.config/aisandbox/aio-mcp/server.sock`. The directory is created with mode `700`, the socket with mode `600`.
 
 ### Connect an MCP client (recommended)
@@ -140,7 +142,7 @@ Upstreams that support OAuth declare:
 
 The hub generates a PKCE verifier and state, opens the authorization URL, receives the code on the loopback callback, and stores access/refresh tokens in the Keychain. Expiring tokens are refreshed automatically. The GUI shows `authorized`, `expiring` or `needs_reauth`, plus remaining lifetime, and never displays token values.
 
-The local GitHub upstream in this repository uses the `gh` CLI and does not need OAuth. A hosted GitHub MCP upstream can use the generic OAuth flow above once a GitHub OAuth app `client_id` is registered.
+The default GitHub example uses the official `github-mcp-server` stdio binary and the OAuth block shown in `upstreams.json`. Replace the example OAuth app credentials with your own GitHub OAuth app if you distribute the config to other users. A personal access token can be supplied through `GITHUB_PERSONAL_ACCESS_TOKEN` instead. The separate `gh_run` process tool uses the local `gh` CLI and its own login.
 
 ## Trust boundary and lifecycle decisions
 

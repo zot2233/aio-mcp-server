@@ -120,6 +120,18 @@ class LifecycleGenerationTest(unittest.TestCase):
         self.assertNotIn("new-proc", killed)
 
 
+class CommandPathResolutionTest(unittest.TestCase):
+    def test_local_bin_is_added_and_bare_command_resolved(self):
+        up = object.__new__(server.Upstream)
+        up.env_spec = {}
+        up.spec = {}
+        up.token_provider = None
+        env = up._env()
+        self.assertIn(os.path.expanduser("~/.local/bin"), env["PATH"].split(":"))
+        resolved = server.shutil.which("github-mcp-server", path=env["PATH"])
+        self.assertTrue(resolved and os.path.isabs(resolved), resolved)
+
+
 class ActiveClientIdentityTest(unittest.TestCase):
     def test_register_rows_and_disconnect(self):
         hub = object.__new__(server.AioServer)

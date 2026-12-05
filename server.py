@@ -18,6 +18,7 @@ import os
 import queue
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -927,7 +928,7 @@ class Upstream:
     def _env(self):
         env = os.environ.copy()
         path = env.get("PATH", "")
-        for p in ("~/.local/node/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
+        for p in ("~/.local/bin", "~/.local/node/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
             q = expand(p)
             if q not in path.split(":"):
                 path = q + ":" + path
@@ -989,10 +990,18 @@ class Upstream:
         self.proc_gen += 1
         proc_gen = self.proc_gen
         stderr_log = self.spec.get("stderr_log")
+        env = self._env()
+        cmd = list(self.cmd)
+        # Popen 在 execvp 时按当前进程 PATH 解析裸命令，不用子进程 env。
+        # 先按注入后的 PATH 解析成绝对路径，launchd 下的 ~/.local/bin 才可靠。
+        if cmd and not os.path.isabs(cmd[0]):
+            resolved = shutil.which(cmd[0], path=env.get("PATH"))
+            if resolved:
+                cmd[0] = resolved
         self.proc = subprocess.Popen(
-            self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if stderr_log else subprocess.DEVNULL,
-            text=True, bufsize=1, env=self._env(), start_new_session=True,
+            text=True, bufsize=1, env=env, start_new_session=True,
         )
         if stderr_log:
             threading.Thread(target=self._stderr_loop,
@@ -1652,7 +1661,7 @@ class AioServer:
     def _env_for_process(self):
         env = os.environ.copy()
         path = env.get("PATH", "")
-        for p in ("~/.local/node/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
+        for p in ("~/.local/bin", "~/.local/node/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
             q = expand(p)
             if q not in path.split(":"):
                 path = q + ":" + path

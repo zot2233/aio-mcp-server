@@ -123,6 +123,38 @@
   },
   "upstreams": [
     {
+      "name": "github",
+      "display_name": "GitHub",
+      "prefix": "github_",
+      "command": "github-mcp-server",
+      "args": [
+        "stdio"
+      ],
+      "timeout_sec": 180,
+      "enabled": true,
+      "oauth": {
+        "authorize_url": "https://github.com/login/oauth/authorize",
+        "token_url": "https://github.com/login/oauth/access_token",
+        "client_id": "Ov23liN5OqGwBCp1YkiB",
+        "client_secret_ref": "keychain://aio-mcp/github-client-secret",
+        "redirect_uri": "http://127.0.0.1:8765/callback",
+        "scopes": [
+          "repo",
+          "read:org",
+          "read:user",
+          "user:email",
+          "workflow"
+        ],
+        "token_env": "GITHUB_PERSONAL_ACCESS_TOKEN"
+      },
+      "queue": {
+        "mode": "fifo",
+        "max_concurrency": 1,
+        "timeout_sec": 90,
+        "priority": 40
+      }
+    },
+    {
       "name": "desktop-commander",
       "display_name": "桌面管家",
       "prefix": "desktop_commander_",
@@ -171,38 +203,6 @@
         "max_concurrency": 1,
         "timeout_sec": 60,
         "priority": 70
-      }
-    },
-    {
-      "name": "github",
-      "display_name": "GitHub",
-      "prefix": "github_",
-      "command": "~/.local/bin/github-mcp-server",
-      "args": [
-        "stdio"
-      ],
-      "timeout_sec": 180,
-      "enabled": true,
-      "oauth": {
-        "authorize_url": "https://github.com/login/oauth/authorize",
-        "token_url": "https://github.com/login/oauth/access_token",
-        "client_id": "Ov23liN5OqGwBCp1YkiB",
-        "client_secret_ref": "keychain://aio-mcp/github-client-secret",
-        "redirect_uri": "http://127.0.0.1:8765/callback",
-        "scopes": [
-          "repo",
-          "read:org",
-          "read:user",
-          "user:email",
-          "workflow"
-        ],
-        "token_env": "GITHUB_PERSONAL_ACCESS_TOKEN"
-      },
-      "queue": {
-        "mode": "fifo",
-        "max_concurrency": 1,
-        "timeout_sec": 90,
-        "priority": 40
       }
     },
     {
