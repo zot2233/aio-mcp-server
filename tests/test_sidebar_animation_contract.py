@@ -26,14 +26,14 @@ class SidebarAnimationContractTests(unittest.TestCase):
         self.assertNotIn(".animation(.easeOut(duration: 0.18), value: columnVisibility)", self.text)
         self.assertNotIn(".animation(nil, value: columnVisibility)", self.text)
 
-    def test_single_custom_sidebar_toggle(self):
-        # 2026-12-05：系统侧栏钮与自绘返回/主页圆径和中线不一致，改为同一套
-        # toolbarCircleButton 自绘；窗口层移除系统 item，避免两套侧栏控制入口。
-        # SwiftUI 的 .toolbar(removing: .sidebarToggle) 在 hiddenTitleBar 下不生效，
-        # 因此用 AppKit 的 removeItem(withItemIdentifier: .toggleSidebar) 兜底。
-        self.assertIn("SystemSidebarToggleStyler", self.text)
-        self.assertIn("aioToggleSidebar", self.text)
-        self.assertIn("com.apple.SwiftUI.navigationSplitView.toggleSidebar", self.text)
+    def test_native_toolbar_toggle(self):
+        # 2026-12-05：改回系统原生工具栏。侧栏钮用 NavigationSplitView 自带按钮，
+        # 返回/主页用原生 ToolbarItem；不再自绘、不自己算坐标、不移除系统 item。
+        self.assertNotIn("SidebarOverlayToggle", self.text)
+        self.assertNotIn("aioToggleSidebar", self.text)
+        self.assertNotIn("com.apple.SwiftUI.navigationSplitView.toggleSidebar", self.text)
+        self.assertNotIn(".toolbar(removing: .sidebarToggle)", self.text)
+        self.assertIn("ToolbarItem(placement: .navigation)", self.text)
 
 
 if __name__ == "__main__":

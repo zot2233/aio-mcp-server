@@ -1181,14 +1181,17 @@ struct ContentView: View {
     private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
             get: { columnVisibility },
-            set: { newValue in
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    columnVisibility = newValue
-                }
-            }
+            set: { setSidebarVisibility($0) }
         )
+    }
+
+    /// 所有侧栏可见性更新都走这一个入口：统一禁用过渡动画。
+    private func setSidebarVisibility(_ value: NavigationSplitViewVisibility) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            columnVisibility = value
+        }
     }
 
     /// 本机设备图标：优先 system_profiler 的 machine_name（新 Mac 标识符不含 MacBook 字样，
@@ -1324,8 +1327,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                minHeight: 760, idealHeight: 760, maxHeight: .infinity)
         // 分屏/全屏拉出后回落到最小尺寸，避免留着一个超大空窗。
         .background(WindowSizeNormalizer())
-        // 隐藏系统侧栏钮（改为自绘，保证与返回/主页同规格）。
-        .background(SystemSidebarToggleStyler())
         .onAppear {
             selected = HomeKey.id
             refresh()
@@ -1333,23 +1334,19 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             startTimers()
         }
         .onDisappear { stopTimers() }
-        .onReceive(NotificationCenter.default.publisher(for: .aioToggleSidebar)) { _ in
-            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
-        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             ideNow = Date()
             refreshClientCalls()
             refreshLogs()
             refresh()
         }
-        // 三颗圆钮（侧栏 / 返回 / 主页）走同一个 toolbarCircleButton：
-        // 直径、图标视觉大小、上下留白与水平中线全部一致。
+        // 返回 / 主页用原生 toolbar 项；侧栏开关用 NavigationSplitView 自带按钮。
+        // 尺寸、位置、全屏显隐全部交给系统，不再自绘或自己算坐标。
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 toolbarCircleButton(symbol: "chevron.left", help: T("back"),
                                      identifier: "aio.toolbar.back") { goBack() }
             }
-            .sharedBackgroundVisibility(.hidden)
             ToolbarItem(placement: .automatic) {
                 toolbarCircleButton(symbol: "house", help: T("home"),
                                      identifier: "aio.toolbar.home",
@@ -1359,7 +1356,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 }
                 .disabled(selected == HomeKey.id)
             }
-            .sharedBackgroundVisibility(.hidden)
         }
         .sheet(isPresented: $showAddMCP) { AddMCPSheet() }
     }
@@ -1603,13 +1599,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.primary)
-                .frame(width: 28, height: 28)
-                .background(Color.primary.opacity(0.08), in: .circle)
                 .opacity(dimmed ? 0.35 : 1)
         }
-        .buttonStyle(.plain)
         .help(help)
         // 三颗钮的 SF Symbol 默认辅助名都叫 Back，逐一改成语义名（返回/首页/日志）。
         .accessibilityLabel(Text(help))
@@ -1982,73 +1973,6 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {}
-}
-
-/// 统一系统侧栏钮外观。实测 SwiftUI 无法把这个系统 item 移到自绘位置，且其玻璃圆
-/// 比自绘返回/主页更大更低；这里保留它的侧栏槽位（分隔线左侧），把 item 视图换成
-/// 与 toolbarCircleButton 相同的 28pt 圆钮，三颗圆径、图标大小与中线随之统一。
-private struct SystemSidebarToggleStyler: NSViewRepresentable {
-    final class Coordinator: NSObject {
-        weak var window: NSWindow?
-        private var timer: Timer?
-        private var installed = false
-        func bind(_ window: NSWindow) {
-            guard self.window !== window else { return }
-            self.window = window
-            installed = false
-            timer?.invalidate()
-            let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-                self?.installIfNeeded()
-            }
-            RunLoop.main.add(t, forMode: .common)
-            timer = t
-            installIfNeeded()
-        }
-        func installIfNeeded() {
-            guard !installed, let tb = window?.toolbar,
-                  let item = tb.items.first(where: {
-                      $0.itemIdentifier.rawValue == "com.apple.SwiftUI.navigationSplitView.toggleSidebar"
-                  }) else { return }
-            let btn = NSButton()
-            btn.isBordered = false
-            btn.bezelStyle = .regularSquare
-            btn.imagePosition = .imageOnly
-            let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-            btn.image = NSImage(systemSymbolName: "sidebar.left",
-                                accessibilityDescription: T("sidebar.toggle"))?
-                .withSymbolConfiguration(cfg)
-            btn.contentTintColor = .labelColor
-            btn.wantsLayer = true
-            btn.layer?.cornerRadius = 14
-            btn.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
-            btn.frame = NSRect(x: 0, y: 0, width: 28, height: 28)
-            btn.target = self
-            btn.action = #selector(toggleSidebarAction)
-            btn.setAccessibilityIdentifier("aio.toolbar.sidebar")
-            btn.setAccessibilityLabel(T("sidebar.toggle"))
-            btn.toolTip = T("sidebar.toggle")
-            item.view = btn
-            item.minSize = NSSize(width: 28, height: 28)
-            item.maxSize = NSSize(width: 28, height: 28)
-            installed = true
-        }
-        @objc func toggleSidebarAction() {
-            NotificationCenter.default.post(name: .aioToggleSidebar, object: nil)
-        }
-    }
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        let proxy = WindowBindingProxy()
-        proxy.onWindowChange = { context.coordinator.bind($0) }
-        view.addSubview(proxy)
-        return view
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {}
-}
-
-extension Notification.Name {
-    static let aioToggleSidebar = Notification.Name("aioToggleSidebar")
 }
 
 // MARK: - 全局路由键与输入框判定
