@@ -1465,6 +1465,8 @@ class AioServer:
         self.auth_failures = {}    # provider -> {"reason": str, "at": epoch}
         self.auth_recovery_generations = {}  # provider -> 最新授权/恢复代次
         self.auth_state_lock = threading.RLock()
+        self.active_clients = {}     # connection id -> 已 initialize 的下游
+        self.active_clients_lock = threading.RLock()
         for _u in self.upstreams:
             if _u.spec.get("oauth"):
                 _u.token_provider = (lambda n=_u.raw_name:
@@ -2754,13 +2756,27 @@ class AioServer:
             emit({"jsonrpc": "2.0", "id": mid,
                   "error": {"code": -32600, "message": "invalid request method"}})
             return
+        if method in ("tools/list", "tools/call", "ping") and conn_ctx is not None:
+            # shim 重连后可能不再发 initialize；首次真实 MCP 请求也证明连接活跃。
+            # 协议名仍未知时才用对端 App 兜底；已自报的脚本/探针身份绝不覆盖。
+            if conn_ctx.get("client_name") in (None, "", "unknown"):
+                app_name = self._client_app_name(conn_ctx.get("peer_pid"))
+                if app_name:
+                    conn_ctx["client_name"] = app_name
+                    conn_ctx["identity_source"] = "process"
+            conn_ctx.setdefault("initialized_at", time.time())
+            self._register_active_client(conn_ctx)
         if method == "initialize":
             info = params.get("clientInfo") or {}
             if not isinstance(info, dict):
                 info = {}
             if conn_ctx is not None:
-                conn_ctx["client_name"] = str(info.get("name") or "").strip() or "unknown"
+                raw_name = str(info.get("name") or "").strip()
+                conn_ctx["client_name"] = raw_name or "unknown"
                 conn_ctx["client_version"] = str(info.get("version") or "")
+                conn_ctx["identity_source"] = "clientInfo" if raw_name else "unknown"
+                conn_ctx["initialized_at"] = time.time()
+                self._register_active_client(conn_ctx)
             pv = params.get("protocolVersion")
             # 2026-12-04 审查 A2：不再无脑回显——见 SUPPORTED_PROTOCOL_VERSIONS 注释。
             # 用 max() 取兜底版而非下标，元组顺序调整不影响语义。
@@ -3183,6 +3199,69 @@ class AioServer:
                                 if clamped else f"已生效：{effective}")})
         return out
 
+    def _register_active_client(self, conn_ctx):
+        conn_ctx.setdefault("initialized_at", time.time())
+        with self.active_clients_lock:
+            self.active_clients[conn_ctx["connection_id"]] = dict(conn_ctx)
+
+    def _client_app_name(self, pid):
+        """从 peer 进程及其父链提取 .app 名；不返回完整命令行。"""
+        if not pid:
+            return None
+        if not hasattr(self, "_client_app_cache"):
+            self._client_app_cache = {}
+        now = time.time()
+        cached = self._client_app_cache.get(pid)
+        if cached and now - cached[0] < 120:
+            return cached[1]
+        current = pid
+        result = None
+        try:
+            for _ in range(5):
+                proc = subprocess.run(
+                    ["/bin/ps", "-p", str(current), "-o", "ppid=,command="],
+                    capture_output=True, text=True, timeout=1)
+                line = proc.stdout.strip()
+                if not line:
+                    break
+                m = re.search(r"(/.*?\.app)/Contents/", line)
+                if m:
+                    result = os.path.splitext(os.path.basename(m.group(1)))[0]
+                    break
+                parts = line.split(None, 1)
+                if not parts or not parts[0].isdigit():
+                    break
+                ppid = int(parts[0])
+                if ppid <= 1 or ppid == current:
+                    break
+                current = ppid
+        except Exception:
+            result = None
+        self._client_app_cache[pid] = (now, result)
+        return result
+
+    def _active_client_rows(self):
+        rows = []
+        with self.active_clients_lock:
+            items = list(self.active_clients.values())
+        for ctx in items:
+            raw = ctx.get("client_name") or "unknown"
+            app = self._client_app_name(ctx.get("peer_pid"))
+            source = ctx.get("identity_source") or (
+                "clientInfo" if raw != "unknown" else "unknown")
+            rows.append({
+                "client_name": raw,
+                "client_version": ctx.get("client_version") or "",
+                "peer_pid": ctx.get("peer_pid"),
+                "app_name": app,
+                # clientInfo=协议自报；process=协议名缺失时的 App 进程兜底。
+                # app_name 始终可用于交叉核对，但不覆盖更可信的自报身份。
+                "identity_source": source,
+                "transport": ctx.get("transport") or "unix",
+                "initialized_at": ctx.get("initialized_at"),
+            })
+        return rows
+
     # ---------- GUI 管理接口 ----------
     def _admin(self, method, params, conn_ctx=None):
         actor = AioServer._admin_actor(conn_ctx)
@@ -3217,6 +3296,7 @@ class AioServer:
                 "global_max_concurrency": self.limits.global_max,
                 "process_qlen": len(self.process_pool.waiting),
                 "process_active": len(self.process_pool.active_jobs),
+                "active_clients": self._active_client_rows(),
                 "mutex_groups": {g: {"tools": s["tools"], "basis": s["basis"]}
                                  for g, s in self.limits.mutex_groups.items()},
             }
@@ -3609,8 +3689,15 @@ class AioServer:
             return
         f = conn.makefile("rw", buffering=1, encoding="utf-8")
         send_lock = threading.Lock()
+        try:
+            # macOS: LOCAL_PEERPID=0x002, SOL_LOCAL=0。仅用于本机显示名校正。
+            peer_pid = conn.getsockopt(0, 0x002, 4)
+            peer_pid = int.from_bytes(peer_pid, "little")
+        except Exception:
+            peer_pid = None
         conn_ctx = {"client_name": "unknown", "client_version": "",
-                    "peer_uid": peer_uid, "transport": "unix"}
+                    "peer_uid": peer_uid, "peer_pid": peer_pid,
+                    "connection_id": uuid.uuid4().hex, "transport": "unix"}
 
         def send(obj):
             data = json.dumps(obj, ensure_ascii=False) + "\n"
@@ -3649,6 +3736,9 @@ class AioServer:
         except Exception:
             pass
         finally:
+            if conn_ctx.get("connection_id"):
+                with self.active_clients_lock:
+                    self.active_clients.pop(conn_ctx["connection_id"], None)
             try:
                 conn.close()
             except Exception:

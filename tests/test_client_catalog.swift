@@ -55,8 +55,43 @@ enum ClientCatalogTestMain {
         check(ClientCatalog.displayName(for: "some-new-client", unknownLabel: "Unknown") == "some-new-client",
               "fallback label")
 
+        check(ClientCatalog.preferredRawName(clientName: "Trae CN", appName: "Trae CN") == "Trae CN",
+              "clientInfo wins over matching app")
+        check(ClientCatalog.preferredRawName(clientName: "deploy-verify", appName: "Trae CN") == "deploy-verify",
+              "script identity must not be overwritten by parent app")
+        check(ClientCatalog.preferredRawName(clientName: "unknown", appName: "Trae CN") == "Trae CN",
+              "app fallback for unknown client")
+        check(ClientCatalog.preferredRawName(clientName: nil, appName: "WorkBuddy") == "WorkBuddy",
+              "app fallback for missing clientInfo")
+        check(ClientCatalog.preferredRawName(clientName: "unknown", appName: nil) == nil,
+              "no identity evidence stays nil")
+
+        let now = 10_000.0
+        func ide(_ key: String, _ last: Double, present: Bool = false) -> DownstreamIDE {
+            DownstreamIDE(key: key, name: key, upstreams: [], lastCall: last, present: present)
+        }
+        let history = [ide("doubao", now - 60), ide("t3code", now - 120),
+                       ide("zcode", now - 180), ide("minimax", now - 240),
+                       ide("old", now - 10_000)]
+        let onlyRecent = DownstreamVisibility.topThree(
+            history: history, presence: [], now: now,
+            onlineWindow: 300, hideWindow: 1800)
+        check(onlyRecent.count == 3, "top three history count")
+        check(onlyRecent.map(\.key) == ["doubao", "t3code", "zcode"],
+              "top three order: \(onlyRecent.map(\.key))")
+
+        let withTrae = DownstreamVisibility.topThree(
+            history: history,
+            presence: [DownstreamPresence(key: "trae", name: "Trae", initializedAt: now - 7200)],
+            now: now, onlineWindow: 300, hideWindow: 1800)
+        check(withTrae.count == 3, "presence also capped at three")
+        check(withTrae.first?.key == "trae" && withTrae.first?.present == true,
+              "current Trae connection stays first despite old handshake")
+        check(!withTrae.contains(where: { $0.key == "minimax" }),
+              "fourth recent history item hidden when current connection occupies slot")
+
         if failures == 0 {
-            print("PASS client catalog: \(visibleCases.count) visible cases, \(hidden.count) hidden cases")
+            print("PASS client catalog: \(visibleCases.count) visible cases, \(hidden.count) hidden cases, identity/top3 cases")
         }
         exit(failures == 0 ? 0 : 1)
     }

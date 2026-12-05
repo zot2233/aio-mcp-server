@@ -120,6 +120,71 @@ class LifecycleGenerationTest(unittest.TestCase):
         self.assertNotIn("new-proc", killed)
 
 
+class ActiveClientIdentityTest(unittest.TestCase):
+    def test_register_rows_and_disconnect(self):
+        hub = object.__new__(server.AioServer)
+        hub.active_clients = {}
+        hub.active_clients_lock = threading.RLock()
+        hub._client_app_cache = {4242: (time.time(), "Trae CN")}
+        ctx = {"connection_id": "c1", "client_name": "Trae CN",
+               "client_version": "3.4.28", "peer_pid": 4242,
+               "transport": "unix"}
+        hub._register_active_client(ctx)
+        rows = server.AioServer._active_client_rows(hub)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["client_name"], "Trae CN")
+        self.assertEqual(rows[0]["app_name"], "Trae CN")
+        self.assertEqual(rows[0]["identity_source"], "clientInfo")
+        self.assertIn("initialized_at", rows[0])
+        with hub.active_clients_lock:
+            hub.active_clients.pop("c1", None)
+        self.assertEqual(hub._active_client_rows(), [])
+
+    def test_missing_app_name_is_explicit_not_fabricated(self):
+        hub = object.__new__(server.AioServer)
+        hub.active_clients = {}
+        hub.active_clients_lock = threading.RLock()
+        hub._client_app_cache = {42: (time.time(), None)}
+        ctx = {"connection_id": "c2", "client_name": "unknown",
+               "client_version": "", "peer_pid": 42, "transport": "unix"}
+        hub._register_active_client(ctx)
+        row = hub._active_client_rows()[0]
+        self.assertIsNone(row["app_name"])
+        self.assertEqual(row["identity_source"], "unknown")
+
+    def test_process_fallback_only_for_unknown_protocol_identity(self):
+        hub = object.__new__(server.AioServer)
+        hub.active_clients = {}
+        hub.active_clients_lock = threading.RLock()
+        hub._client_app_name = lambda pid: "Trae CN"
+        sent = []
+
+        unknown = {"connection_id": "c3", "client_name": "unknown",
+                   "client_version": "", "peer_pid": 42}
+        server.AioServer.process_message(
+            hub, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            sent.append, unknown)
+        self.assertEqual(unknown["client_name"], "Trae CN")
+        self.assertEqual(unknown["identity_source"], "process")
+
+        reported = {"connection_id": "c4", "client_name": "deploy-verify",
+                    "client_version": "1", "peer_pid": 42}
+        server.AioServer.process_message(
+            hub, {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            sent.append, reported)
+        self.assertEqual(reported["client_name"], "deploy-verify")
+        self.assertNotEqual(reported.get("identity_source"), "process")
+
+    def test_process_app_name_from_real_shim_pid(self):
+        # 只验证当前测试进程的祖先进程链可安全读取；不依赖生产 socket。
+        hub = object.__new__(server.AioServer)
+        name = hub._client_app_name(os.getpid())
+        self.assertTrue(name is None or isinstance(name, str))
+        if name is not None:
+            self.assertNotIn("/Users/", name)
+            self.assertNotIn("python", name.lower())
+
+
 class LateErrorAndAuditTest(unittest.TestCase):
     def test_late_error_at_execute_timeout_is_terminal(self):
         import server

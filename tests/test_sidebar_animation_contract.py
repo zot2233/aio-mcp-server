@@ -22,6 +22,8 @@ class SidebarContractTests(unittest.TestCase):
     def test_sidebar_toggle_is_removed(self):
         self.assertIn("SidebarToggleRemover", self.text)
         self.assertIn("com.apple.SwiftUI.navigationSplitView.toggleSidebar", self.text)
+        self.assertIn("NSToolbar.willAddItemNotification", self.text)
+        self.assertIn("DispatchQueue.main.asyncAfter(deadline: .now() + 0.1)", self.text)
         self.assertNotIn("aio.toolbar.sidebar", self.text)
 
     def test_back_home_are_native_toolbar_items(self):
@@ -38,6 +40,39 @@ class SidebarContractTests(unittest.TestCase):
         self.assertNotIn(".frame(minWidth: 1100, idealWidth: 1100", self.text)
         self.assertIn("installMinimumContentConstraints(window)", self.text)
         self.assertIn(".frame(minWidth: 800, maxWidth: .infinity)", self.text)
+
+    def test_mode_uses_native_segmented_control(self):
+        self.assertIn("private struct GlassSegmented: View", self.text)
+        self.assertIn("Picker(T(\"policy.mode\"), selection: userSelection)", self.text)
+        self.assertIn(".pickerStyle(.segmented)", self.text)
+        self.assertIn(".controlSize(.extraLarge)", self.text)
+        self.assertIn(".tint(Brand.blue)", self.text)
+        self.assertNotIn("Liquid glass segmented slider", self.text)
+        self.assertNotIn("NSSegmentedControl(labels:", self.text)
+
+    def test_call_table_header_and_rows_share_columns(self):
+        self.assertIn("let ratios: [CGFloat] = [0.29, 0.22, 0.09, 0.10, 0.18, 0.12]", self.text)
+        self.assertIn("Text(T(\"col.result\")).frame(width: cols.result, alignment: .leading)", self.text)
+        self.assertIn("Text(T(\"col.time\")).frame(width: cols.time, alignment: .leading)", self.text)
+        self.assertIn(".frame(width: columns.client, alignment: .leading)", self.text)
+
+    def test_ide_icon_keys_are_registered_and_bundled(self):
+        for key in ("trae", "workbuddy", "kimi", "qodercn", "qoder",
+                    "minimax", "zcode", "t3code", "doubao"):
+            self.assertTrue((ROOT / "gui" / "Resources" / f"ide-{key}.png").is_file(),
+                            f"missing ide-{key}.png")
+        self.assertIn('"qodercn": loadBundledPNG("ide-qodercn")', self.text)
+        self.assertIn('"qoder": loadBundledPNG("ide-qoder-intl")', self.text)
+        build = (ROOT / "build_gui.sh").read_text(encoding="utf-8")
+        self.assertIn("qodercn", build)
+        self.assertIn("qoder-intl", build)
+
+    def test_oauth_waiting_and_activation_refresh_exist(self):
+        self.assertIn("@State private var awaitingOAuth = false", self.text)
+        self.assertIn("NSWorkspace.shared.open(url)", self.text)
+        self.assertIn("oauth?.state", self.text)
+        self.assertIn("NSApplication.didBecomeActiveNotification", self.text)
+        self.assertIn("if awaitingOAuth {\n                awaitingOAuth = false\n                onChanged()\n            }", self.text)
 
 
 if __name__ == "__main__":

@@ -320,6 +320,55 @@ class WireTest(unittest.TestCase):
         self.assertEqual(sent[0]["method"], "notifications/cancelled")
         self.assertEqual(sent[0]["params"], {"requestId": 42, "reason": "timeout"})
 
+    def test_active_client_status_tracks_initialize_and_disconnect(self):
+        import socket as socket_mod
+
+        direct = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        direct.settimeout(5)
+        direct.connect(self.sock)
+        stream = direct.makefile("rw", encoding="utf-8", buffering=1)
+        try:
+            init = {"jsonrpc": "2.0", "id": 90, "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18",
+                                "clientInfo": {"name": "active-wire-client",
+                                               "version": "7.8.9"}}}
+            stream.write(json.dumps(init) + "\n")
+            stream.flush()
+            deadline = time.time() + 5
+            init_response = None
+            while time.time() < deadline:
+                line = stream.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                if msg.get("id") == 90:
+                    init_response = msg
+                    break
+            self.assertIsNotNone(init_response)
+
+            status = self.rpc(91, "admin/status", timeout=5)
+            self.assert_envelope(status)
+            rows = status["result"]["active_clients"]
+            row = next(r for r in rows if r["client_name"] == "active-wire-client")
+            self.assertEqual(row["client_version"], "7.8.9")
+            self.assertEqual(row["transport"], "unix")
+            self.assertIsInstance(row["peer_pid"], int)
+            self.assertIn(row["identity_source"], ("clientInfo", "process"))
+        finally:
+            stream.close()
+            direct.close()
+
+        deadline = time.time() + 5
+        gone = False
+        while time.time() < deadline:
+            status = self.rpc(92, "admin/status", timeout=5)
+            if not any(r["client_name"] == "active-wire-client"
+                       for r in status["result"]["active_clients"]):
+                gone = True
+                break
+            time.sleep(0.2)
+        self.assertTrue(gone, "disconnected client remained in active_clients")
+
     def test_initialize_negotiates_supported_protocol_versions(self):
         # 2026-12-04 审查 A2：此前 initialize 原样回客户端声称的 protocolVersion，
         # 中枢对未知未来版本默认"全支持"导致行为漂移。协商规则改为：白名单内回显，

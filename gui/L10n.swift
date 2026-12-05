@@ -115,6 +115,7 @@ enum L10n {
             "oauth.needs_reauth": "需重授权", "oauth.none": "未授权",
             "oauth.valid": "令牌有效期：%d 小时 %d 分",
             "oauth.begin": "授权 / 重新授权", "oauth.revoke": "撤销",
+            "oauth.waiting": "等待授权完成…", "oauth.begin_failed": "无法打开授权页",
 
             "downstream.red_dot_help": "红点：近 5 分钟内有下游 IDE 活跃", "downstream.device": "本机：%@",
             "hub.socket_failed": "socket 连接失败",
@@ -239,6 +240,7 @@ enum L10n {
             "oauth.none": "Not authorized",
             "oauth.valid": "Token valid: %d h %d min",
             "oauth.begin": "Authorize", "oauth.revoke": "Revoke",
+            "oauth.waiting": "Waiting for authorization…", "oauth.begin_failed": "Could not open authorization page",
 
             "downstream.red_dot_help": "Red dot: a downstream IDE was active within the last 5 min",
             "downstream.device": "This Mac: %@",

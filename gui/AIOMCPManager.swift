@@ -41,6 +41,14 @@ struct ServerHealthSnapshot: Decodable {
     let reasons: [ServerHealthReason]?
 }
 
+struct ActiveClientInfo: Decodable {
+    let client_name: String
+    let client_version: String?
+    let app_name: String?
+    let identity_source: String?
+    let initialized_at: Double?
+}
+
 struct HubStatus: Decodable {
     let pid: Int
     let http: String?
@@ -51,6 +59,7 @@ struct HubStatus: Decodable {
     let global_max_concurrency: Int?
     let process_qlen: Int?
     let process_active: Int?
+    let active_clients: [ActiveClientInfo]?
     let health: ServerHealthSnapshot?
 }
 
@@ -746,7 +755,7 @@ private struct IDEIcon: View {
 
     private static let imgs: [String: NSImage?] = [
         "trae": loadBundledPNG("ide-trae"), "workbuddy": loadBundledPNG("ide-workbuddy"),
-        "kimi": loadBundledPNG("ide-kimi"), "qodercn": loadBundledPNG("ide-qoder"),
+        "kimi": loadBundledPNG("ide-kimi"), "qodercn": loadBundledPNG("ide-qodercn"),
         "qoder": loadBundledPNG("ide-qoder-intl"),
         "minimax": loadBundledPNG("ide-minimax"), "zcode": loadBundledPNG("ide-zcode"),
         "t3code": loadBundledPNG("ide-t3code"), "doubao": loadBundledPNG("ide-doubao"),
@@ -1178,14 +1187,6 @@ struct ContentView: View {
 let ideOnlineWindow: Double = 300
 let ideHideWindow: Double = 1800
 
-private struct DownstreamIDE: Identifiable {
-    let key: String
-    let name: String
-    let upstreams: [String]
-    let lastCall: Double
-    var id: String { key }
-}
-
 /// 按下游 IDE 聚合其调用过的上游。IDE 身份来自 MCP initialize 自报的 clientInfo.name
 /// （hub 已记为 client_name）；Trae 与 Trae CN 归一为同一 key 合并，未知客户端回退通用 key。
 /// 2026-12-04 审查 P2-6：同一份聚合在一次渲染里被引用 5 处（空态判断、ForEach、每枚图标的
@@ -1205,6 +1206,27 @@ private var downstreamIDEs: [DownstreamIDE] {
                                              hideWindow: ideHideWindow)
     Self.downstreamCache = (key, value)
     return value
+}
+
+/// clientInfo 是 MCP 协议内的首选身份；App 进程名只在客户端未自报时兜底。
+private var activeDownstreamPresence: [DownstreamPresence] {
+    (status?.active_clients ?? []).compactMap { item in
+        guard let raw = ClientCatalog.preferredRawName(clientName: item.client_name,
+                                                       appName: item.app_name),
+              isDownstreamClient(raw), let key = ideKey(raw) else { return nil }
+        return DownstreamPresence(key: key, name: ideDisplayName(raw),
+                                  initializedAt: item.initialized_at
+                                    ?? Date().timeIntervalSince1970)
+    }
+}
+
+/// 侧栏图标只显示最近 3 个：当前连接优先，其余按最近调用时间补齐。
+private var visibleDownstreamIDEs: [DownstreamIDE] {
+    DownstreamVisibility.topThree(history: downstreamIDEs,
+                                  presence: activeDownstreamPresence,
+                                  now: ideNow.timeIntervalSince1970,
+                                  onlineWindow: ideOnlineWindow,
+                                  hideWindow: ideHideWindow)
 }
 
 /// 纯聚合：不读视图状态，便于缓存键与结果一一对应。
@@ -1323,7 +1345,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             }
             .padding(.leading, 8).padding(.trailing, 8)
 
-            if downstreamIDEs.isEmpty {
+            if visibleDownstreamIDEs.isEmpty {
                 Text(T("downstream.empty"))
                     .font(.caption2).foregroundStyle(.secondary)
                     .padding(.leading, SidebarGrid.rowInset + SidebarGrid.dotSlot
@@ -1333,7 +1355,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 // 用户点选其它图标即切换（前一个自动收起），再点当前显示项整组收起。
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        ForEach(downstreamIDEs) { d in
+                        ForEach(visibleDownstreamIDEs) { d in
                             let online = ideIsOnline(d)
                             let showing = displayedIDE?.key == d.key
                             Button {
@@ -1423,7 +1445,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
 
     /// 单个下游 IDE 是否处于 5 分钟在线窗。
     private func ideIsOnline(_ d: DownstreamIDE) -> Bool {
-        d.lastCall > 0 && ideNow.timeIntervalSince1970 - d.lastCall <= ideOnlineWindow
+        d.present || (d.lastCall > 0 && ideNow.timeIntervalSince1970 - d.lastCall <= ideOnlineWindow)
     }
 
     /// 当前应展示信息的下游 IDE：手动选中优先；默认跟随正在亮的第一个（无在线则取最靠前）。
@@ -1432,10 +1454,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
     /// 回落到默认口径（在线第一个 → 列表第一个），只在用户主动收起时才整块隐藏。
     private var displayedIDE: DownstreamIDE? {
         if ideInfoCollapsed { return nil }
-        if let key = expandedIDE, let picked = downstreamIDEs.first(where: { $0.key == key }) {
+        if let key = expandedIDE, let picked = visibleDownstreamIDEs.first(where: { $0.key == key }) {
             return picked
         }
-        return downstreamIDEs.first(where: { ideIsOnline($0) }) ?? downstreamIDEs.first
+        return visibleDownstreamIDEs.first(where: { ideIsOnline($0) }) ?? visibleDownstreamIDEs.first
     }
 
     private var sidebar: some View {
@@ -1999,35 +2021,32 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
 private struct SidebarToggleRemover: NSViewRepresentable {
     final class Coordinator: NSObject {
         weak var window: NSWindow?
-        private var timer: Timer?
-        private var pollsRemaining = 0
+        private var observer: NSObjectProtocol?
 
         func bind(_ window: NSWindow) {
             guard self.window !== window else { return }
-            timer?.invalidate()
+            detach()
             self.window = window
             removeIfNeeded()
-            // SwiftUI 可能晚于首次挂载补回 item；只做约 5 秒补偿，不永久轮询。
-            pollsRemaining = 10
-            let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                self.removeIfNeeded()
-                self.pollsRemaining -= 1
-                if self.pollsRemaining <= 0 {
-                    self.timer?.invalidate()
-                    self.timer = nil
+            // 进入/退出详情页时 SwiftUI 可能重新插入系统 toggle；不能只轮询启动后 5 秒。
+            observer = NotificationCenter.default.addObserver(
+                forName: NSToolbar.willAddItemNotification, object: nil,
+                queue: .main) { [weak self] _ in
+                // willAdd 回调时 item 尚未插入 items；延后到本轮 toolbar 更新结束。
+                DispatchQueue.main.async { self?.removeIfNeeded() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    self?.removeIfNeeded()
                 }
             }
-            RunLoop.main.add(t, forMode: .common)
-            timer = t
         }
 
-        deinit { timer?.invalidate() }
+        deinit { detach() }
 
         func detach() {
-            timer?.invalidate()
-            timer = nil
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
         }
+
         func removeIfNeeded() {
             guard let tb = window?.toolbar else { return }
             let sid = NSToolbarItem.Identifier("com.apple.SwiftUI.navigationSplitView.toggleSidebar")
@@ -2102,7 +2121,7 @@ struct HomeDashboard: View {
     @State private var spinStart = Date()
     // 刷新代次：旧一轮的兜底计时不会停掉新一轮动画。
     @State private var refreshGeneration = 0
-    // 六列共用同一把尺子：窗口变宽变窄都按 32/19/9/10/18/12 分配，
+    // 六列共用同一把尺子：窗口变宽变窄都按 29/22/9/10/18/12 分配，
     // 表头与数据行使用完全相同的宽度、间距和水平内距，避免上下错位。
     private struct CallColumns {
         let tool: CGFloat
@@ -2116,7 +2135,7 @@ struct HomeDashboard: View {
     }
 
     private func callColumns(_ width: CGFloat) -> CallColumns {
-        let ratios: [CGFloat] = [0.32, 0.19, 0.09, 0.10, 0.18, 0.12]
+        let ratios: [CGFloat] = [0.29, 0.22, 0.09, 0.10, 0.18, 0.12]
         let available = max(0, width - 5 * 8 - 2 * 4)
         let widths = ratios.map { floor(available * $0) }
         return CallColumns(tool: widths[0], client: widths[1], result: widths[2],
@@ -2135,6 +2154,21 @@ struct HomeDashboard: View {
         guard let v = call.clientVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
               !v.isEmpty else { return base }
         return "\(base) · \(v)"
+    }
+
+    /// 日志行图标：当前仍连接的 key 直接在线；否则看最近真实调用是否在 5 分钟内。
+    private func clientOnline(_ call: LogEvent) -> Bool {
+        guard let raw = call.clientName, let key = ideKey(raw) else { return false }
+        if (status?.active_clients ?? []).contains(where: { item in
+            guard let activeRaw = ClientCatalog.preferredRawName(
+                clientName: item.client_name, appName: item.app_name),
+                isDownstreamClient(activeRaw) else { return false }
+            return ideKey(activeRaw) == key
+        }) { return true }
+        let now = Date().timeIntervalSince1970
+        return clientCalls.contains { item in
+            ideKey(item.client) == key && now - item.epoch <= 300
+        }
     }
 
     private var selectedClientLabel: String {
@@ -2599,8 +2633,8 @@ struct HomeDashboard: View {
                     HStack(spacing: cols.spacing) {
                         Text(T("col.tool")).frame(width: cols.tool, alignment: .leading)
                         Text(T("col.client")).frame(width: cols.client, alignment: .leading)
-                        Text(T("col.result")).frame(width: cols.result, alignment: .center)
-                        Text(T("col.time")).frame(width: cols.time, alignment: .center)
+                        Text(T("col.result")).frame(width: cols.result, alignment: .leading)
+                        Text(T("col.time")).frame(width: cols.time, alignment: .leading)
                         Text(T("col.upstream")).frame(width: cols.upstream, alignment: .leading)
                         Text(T("col.duration")).frame(width: cols.duration, alignment: .trailing)
                     }
@@ -2752,12 +2786,25 @@ struct HomeDashboard: View {
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .lineLimit(1).truncationMode(.middle)
                 .frame(width: columns.tool, alignment: .leading)
-            Text(clientLabel(c))
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle)
-                .frame(width: columns.client, alignment: .leading)
-                .accessibilityLabel(Text(clientLabel(c)))
+            HStack(alignment: .center, spacing: 6) {
+                if let raw = c.clientName, let key = ideKey(raw) {
+                    IDEIcon(key: key, label: clientLabel(c), online: clientOnline(c), size: 16)
+                        .frame(width: 16, height: 16)
+                } else {
+                    Image(systemName: "questionmark.app.dashed")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 16)
+                }
+                Text(clientLabel(c))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(width: columns.client, alignment: .leading)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(clientLabel(c)))
             if callState(c) == .timeout, let ticket = c.ticket {
                 Button { fetchTaskResult(ticket) } label: {
                     Text(T("call.fetch_result"))
@@ -2766,7 +2813,7 @@ struct HomeDashboard: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.orange)
-                .frame(width: columns.result, alignment: .center)
+                .frame(width: columns.result, alignment: .leading)
                 .help(T("call.fetch_result_help", ticket))
                 .accessibilityIdentifier("aio.home.call.fetch.\(ticket)")
                 .accessibilityLabel(Text(T("call.fetch_result")))
@@ -2776,13 +2823,13 @@ struct HomeDashboard: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(callStateColor(c))
                     .lineLimit(1).minimumScaleFactor(0.8)
-                    .frame(width: columns.result, alignment: .center)
+                    .frame(width: columns.result, alignment: .leading)
             }
             Text(clockText(c.epoch))
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(width: columns.time, alignment: .center)
+                .frame(width: columns.time, alignment: .leading)
             Text(c.upstream ?? "native")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
@@ -2900,6 +2947,7 @@ struct UpstreamDetail: View {
     @State private var enabledOverride: Bool?
     // 服务端拒绝启用时的说明（kill switch / 需要 OAuth）。
     @State private var enabledMessage: String = ""
+    @State private var awaitingOAuth = false
 
     /// 服务端队列真值快照。
     /// 放在 struct 里而不是散落的 @State：onChange 需要一个 Equatable 的单一比较对象，
@@ -2995,6 +3043,24 @@ struct UpstreamDetail: View {
         .onChange(of: up.enabled) { _, new in
             if new == enabledOverride { enabledOverride = nil }
         }
+        .onChange(of: oauth?.state) { _, newState in
+            // 授权回调完成后，服务端状态与 enabled 会刷新；结束等待并清理旧拒绝原因。
+            if newState == "authorized" || newState == "expiring" {
+                if awaitingOAuth { enabledMessage = "" }
+                awaitingOAuth = false
+                onChanged()
+                // 回调会重启 stdio 上游；立即拉工具目录，避免开关已亮但工具仍是旧快照。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { onChanged() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            // 从浏览器回到 app 就不再显示“等待”；即使取消授权，按钮也应恢复可点。
+            // 后台 2 秒状态轮询仍会在回调成功后自动刷新授权徽章与启用开关。
+            if awaitingOAuth {
+                awaitingOAuth = false
+                onChanged()
+            }
+        }
         // 服务端队列真值变化（任意一项）时跟随刷新本地输入框。
         // 用 onChange 传入的 new 快照驱动，不依赖闭包里读到的 up。
         .onChange(of: serverQueue) { _, newQueue in
@@ -3083,12 +3149,23 @@ struct UpstreamDetail: View {
                         .accessibilityLabel(Text(label(oauth.state)))
                     } else {
                         // 未授权/将过期/需重授权：只显示授权按钮，点了才授权。
-                        Button(T("oauth.begin")) {
+                        Button(awaitingOAuth ? T("oauth.waiting") : T("oauth.begin")) {
+                            guard !awaitingOAuth else { return }
                             client.call("admin/oauth_begin", ["provider": oauth.provider]) { resp in
                                 if let r = resp["result"] as? [String: Any],
                                    let u = r["authorize_url"] as? String,
                                    let url = URL(string: u) {
+                                    awaitingOAuth = true
                                     NSWorkspace.shared.open(url)
+                                } else {
+                                    if let err = resp["error"] as? [String: Any],
+                                       let message = err["message"] as? String {
+                                        enabledMessage = message
+                                    } else if let message = resp["error"] as? String {
+                                        enabledMessage = message
+                                    } else {
+                                        enabledMessage = T("oauth.begin_failed")
+                                    }
                                 }
                             }
                         }
@@ -3146,6 +3223,14 @@ struct UpstreamDetail: View {
                                 self.enabledOverride = serverEnabled ?? !v
                                 if let msg = result["message"] as? String, !msg.isEmpty {
                                     self.enabledMessage = msg
+                                }
+                                // 启用被 OAuth 拦截时，服务端已生成授权 URL；
+                                // 与详情页授权按钮走同一跳转，不必再点一次。
+                                if result["auth_required"] as? Bool == true,
+                                   let rawURL = result["authorize_url"] as? String,
+                                   let url = URL(string: rawURL) {
+                                    self.awaitingOAuth = true
+                                    NSWorkspace.shared.open(url)
                                 }
                                 return
                             }
@@ -3791,11 +3876,16 @@ struct AIOMMark: View {
 
     var body: some View {
         ZStack {
+            // 与 AIOMCP-AIO.icon/icon.json 的背景色一致，保证白色 A 在浅色侧栏也清晰。
+            Circle()
+                .fill(Color(red: 0.03922, green: 0.08235, blue: 0.14118))
+                .frame(width: size * 810 / 1024, height: size * 810 / 1024)
             Circle()
                 .stroke(Brand.blue, lineWidth: size * 56 / 1024)
                 .frame(width: size * 810 / 1024, height: size * 810 / 1024)
             AIOMarkI().fill(Brand.blue)
-            AIOMarkA().fill(Color.primary, style: FillStyle(eoFill: true))
+            AIOMarkA().fill(Color(red: 0.949, green: 0.969, blue: 1.0),
+                            style: FillStyle(eoFill: true))
         }
         .frame(width: size, height: size)
         .accessibilityLabel("AIO MCP")
@@ -3978,64 +4068,39 @@ private struct AddMCPSheet: View {
     }
 }
 
-// MARK: - Liquid glass segmented slider（模式选择）
+// MARK: - 原生分段选择器（模式选择）
 
+/// 系统 SwiftUI Picker + segmented style；不绘制滑块、不计算段宽。
+/// 蓝色只作用于选中段，文字颜色和按下反馈由系统自动处理。
 private struct GlassSegmented: View {
     let labels: [String]
     let tags: [String]
     @Binding var selection: String
     var onCommit: ((String) -> Void)? = nil
     var accessibilityID: String = ""
-    // 窗口失焦时选中块跟随系统变灰，不再保持品牌蓝。
-    @Environment(\.controlActiveState) private var activeState
+
+    private var userSelection: Binding<String> {
+        Binding(get: { selection }, set: { newValue in
+            guard newValue != selection else { return }
+            selection = newValue
+            onCommit?(newValue)
+        })
+    }
 
     var body: some View {
-        GeometryReader { geo in
-            let n = max(1, labels.count)
-            let segW = geo.size.width / CGFloat(n)
-            let idx = max(0, tags.firstIndex(of: selection) ?? 0)
-            let inset: CGFloat = 4   // 滑块四周等距内缩（上下左右同值）
-            ZStack(alignment: .leading) {
-                // 轨道：与同排数字框同一套 liquid glass——胶囊造型、同高 46、系统玻璃描边/高光；
-                // 不再叠自加灰填充与 0.5 描边（那正是与数字框不一致、显灰的根源）。
-                Capsule(style: .continuous)
-                    .fill(Color.primary.opacity(0.07))
-                // 滑块：实心品牌蓝胶囊 + 深字高对比；偏移 = 段宽×序号 + 内缩，
-                // 三段等宽，左右上下内距恒等、圆角随轨道，切换精确对齐无贴边。
-                Capsule(style: .continuous)
-                    .fill(activeState == .key ? Brand.blue : Color.gray.opacity(0.55))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.25), lineWidth: 0.5)
-                    )
-                    .frame(width: segW - inset * 2, height: geo.size.height - inset * 2)
-                    .offset(x: CGFloat(idx) * segW + inset)
-                    .animation(.spring(response: 0.3, dampingFraction: 0.82), value: selection)
-                HStack(spacing: 0) {
-                    ForEach(Array(zip(tags, labels)), id: \.0) { tag, label in
-                        Button {
-                            selection = tag
-                            onCommit?(tag)
-                        } label: {
-                            Text(label)
-                                // 三段同字重：选中只换颜色，不换字重，切换不抖。
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(selection == tag ? Color.white : Color.primary.opacity(0.9))
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("\(accessibilityID).\(tag)")
-                        .accessibilityLabel(Text(label))
-                        .accessibilityAddTraits(selection == tag ? AccessibilityTraits.isSelected : AccessibilityTraits())
-                    }
-                }
-                // 与轨道同高、垂直居中；胶囊与轨道同心，文字水平/垂直中心一致。
-                .frame(height: geo.size.height)
+        Picker(T("policy.mode"), selection: userSelection) {
+            ForEach(Array(zip(tags, labels)), id: \.0) { tag, label in
+                Text(label)
+                    .font(.system(size: 13, weight: .semibold))
+                    .tag(tag)
+                    .accessibilityIdentifier("\(accessibilityID).\(tag)")
             }
         }
-        .frame(height: 46)
-        .accessibilityElement(children: .contain)
+        .pickerStyle(.segmented)
+        .controlSize(.extraLarge)
+        .tint(Brand.blue)
+        .labelsHidden()
+        .frame(maxWidth: .infinity)
         .accessibilityIdentifier(accessibilityID)
         .accessibilityLabel(Text(T("policy.mode")))
     }

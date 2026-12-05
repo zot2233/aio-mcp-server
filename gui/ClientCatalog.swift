@@ -117,4 +117,65 @@ enum ClientCatalog {
         }
         return true
     }
+
+    /// 显示身份选择：MCP clientInfo 优先；缺失/unknown 时才使用对端 App 名。
+    /// 不用父进程 App 覆盖脚本、探针等自报身份，避免把 Trae 里运行的脚本误记成 Trae。
+    static func preferredRawName(clientName: String?, appName: String?) -> String? {
+        let client = (clientName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !client.isEmpty, client != "?", client.lowercased() != "unknown" {
+            return client
+        }
+        let app = (appName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !app.isEmpty, app != "?", app.lowercased() != "unknown" else { return nil }
+        return app
+    }
+}
+
+struct DownstreamIDE: Identifiable {
+    let key: String
+    let name: String
+    let upstreams: [String]
+    let lastCall: Double
+    /// 当前仍连接在 hub 上；与“最近一次工具调用”分开，空闲连接不会被 30 分钟窗隐藏。
+    var present: Bool = false
+    var id: String { key }
+}
+
+struct DownstreamPresence {
+    let key: String
+    let name: String
+    let initializedAt: Double
+}
+
+enum DownstreamVisibility {
+    /// 当前连接优先，其余按最近调用补齐；最多展示 maxCount 个。
+    static func topThree(history: [DownstreamIDE],
+                         presence: [DownstreamPresence],
+                         now: Double,
+                         onlineWindow: Double,
+                         hideWindow: Double,
+                         maxCount: Int = 3) -> [DownstreamIDE] {
+        var merged: [String: DownstreamIDE] = [:]
+        for item in history { merged[item.key] = item }
+        for item in presence {
+            let old = merged[item.key]
+            merged[item.key] = DownstreamIDE(
+                key: item.key,
+                name: item.name,
+                upstreams: old?.upstreams ?? [],
+                lastCall: max(old?.lastCall ?? 0, item.initializedAt),
+                present: true)
+        }
+        return merged.values
+            .filter { $0.present || ($0.lastCall > 0 && now - $0.lastCall <= hideWindow) }
+            .sorted { a, b in
+                if a.present != b.present { return a.present }
+                let aOnline = a.present || (a.lastCall > 0 && now - a.lastCall <= onlineWindow)
+                let bOnline = b.present || (b.lastCall > 0 && now - b.lastCall <= onlineWindow)
+                if aOnline != bOnline { return aOnline }
+                if a.lastCall != b.lastCall { return a.lastCall > b.lastCall }
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+            .prefix(max(0, maxCount)).map { $0 }
+    }
 }
