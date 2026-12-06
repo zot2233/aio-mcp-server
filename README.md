@@ -4,6 +4,12 @@
 
 AIO MCP is a local-first MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one Unix-socket endpoint, merges their tools (131 with this repo's default upstream set), and exposes them to Claude, Cursor, Trae, Qoder, WorkBuddy and any other MCP client. Unlike cloud MCP gateways or Go-based all-in-one servers, AIO MCP keeps credentials on-device (macOS Keychain), applies per-upstream queue policies and mutex groups, and ships a native SwiftUI MCP manager with liquid-glass UI, OAuth 2.1 + PKCE, structured JSONL logs, and live tool inventory — all in one place.
 
+## Demo
+
+![AIO MCP manager: upstream queue policy, enable switch and per-tool concurrency](docs/screenshots/aio-manager.png)
+
+A 30-second 4K walkthrough (vertical, with burned-in captions) is attached to the [latest release](https://github.com/zot2233/aio-mcp-server/releases/latest).
+
 ## Why
 
 Most MCP clients want their own server entries, their own credentials and their own copy of every tool. AIO MCP replaces that fan-out with a single MCP server. Your IDE talks to one local socket; the hub talks to all upstreams, applies per-upstream queueing, refreshes OAuth tokens, and keeps one failing server from taking down the rest.
@@ -25,7 +31,7 @@ Most MCP clients want their own server entries, their own credentials and their 
 Requirements: macOS 27+, Python 3.11+, Xcode 27 for the GUI.
 
 ```sh
-git clone <repo>
+git clone https://github.com/zot2233/aio-mcp-server.git
 cd aio-mcp-server
 python3 -m venv .venv
 .venv/bin/pip install -e .
