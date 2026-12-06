@@ -8,7 +8,9 @@ AIO MCP is a local-first MCP gateway, MCP proxy, MCP aggregator and MCP hub for 
 
 ![AIO MCP manager: upstream queue policy, enable switch and per-tool concurrency](docs/screenshots/aio-manager.png)
 
-A 30-second 4K walkthrough (vertical, with burned-in captions) is attached to the [latest release](https://github.com/zot2233/aio-mcp-server/releases/latest).
+[![30-second 4K promo](promo/social-preview.png)](https://github.com/zot2233/aio-mcp-server/releases/download/v0.1.0/aio-promo-4k.mp4)
+
+▶ 点击封面观看 30 秒 4K 竖屏宣传片（字幕烧录）；轻版 1080×1920 见 [v0.1.0 release](https://github.com/zot2233/aio-mcp-server/releases/tag/v0.1.0)。
 
 ## Why
 
