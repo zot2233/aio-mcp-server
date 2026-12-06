@@ -1,0 +1,55 @@
+# -*- coding: utf-8 -*-
+"""详情页标题布局与改名落库的契约用例（对 Swift 源码做静态断言）。"""
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = (ROOT / "gui/AIOMCPManager.swift").read_text(encoding="utf-8")
+
+
+class DetailHeaderLayoutContractTest(unittest.TestCase):
+    def _header_block(self):
+        # 详情页的 header：必须锚在 UpstreamDetail 里，
+        # 否则会匹配到首页 HomeDashboard 同名的 header。
+        s = SRC.find("struct UpstreamDetail: View {")
+        self.assertGreater(s, 0, "找不到 UpstreamDetail")
+        i = SRC.find("private var header: some View {", s)
+        self.assertGreater(i, 0, "找不到详情页 header")
+        j = SRC.find("private func cancelNameEdit()", i)
+        self.assertGreater(j, i, "找不到详情页 header 结尾")
+        return SRC[i:j]
+
+    def test_state_and_oauth_tags_sit_at_trailing_side_before_switch(self):
+        block = self._header_block()
+        title = block.find("Text(displayName)")
+        spacer = block.find("Spacer(minLength: 16)", title)
+        state = block.find("Text(state.label)", title)
+        oauth = block.find("if let oauth", title)
+        toggle = block.find('Toggle(T("enable")', title)
+        self.assertTrue(all(i >= 0 for i in (title, spacer, state, oauth, toggle)))
+        self.assertLess(title, spacer)
+        self.assertLess(spacer, state)
+        self.assertLess(state, oauth)
+        self.assertLess(oauth, toggle)
+
+    def test_title_has_max_width(self):
+        self.assertIn("private let detailTitleMaxWidth: CGFloat = 320", SRC)
+        self.assertIn("maxWidth: detailTitleMaxWidth", self._header_block())
+
+    def test_long_title_is_single_line_truncated(self):
+        block = self._header_block()
+        self.assertIn(".lineLimit(1)", block)
+        self.assertIn(".truncationMode(.tail)", block)
+
+    def test_rename_compares_against_server_truth(self):
+        # 回归：输入时 displayNameOverride 已跟着变成新值，拿它比较会永远相等，
+        # 服务端调用被直接跳过（改名不落库）。必须与服务端真值比。
+        i = SRC.find("private func commitName()")
+        self.assertGreater(i, 0)
+        block = SRC[i:i + 1200]
+        self.assertIn("guard value != up.displayLabel else {", block)
+        self.assertNotIn("guard value != displayName else {", block)
+
+
+if __name__ == "__main__":
+    unittest.main()

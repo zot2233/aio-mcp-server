@@ -7,6 +7,8 @@
 - 不打印任何令牌值。
 """
 import base64
+import ctypes
+import ctypes.util
 import hashlib
 import json
 import os
@@ -25,6 +27,74 @@ KEYCHAIN_SERVICE = "aio-mcp"
 
 class CredentialError(Exception):
     pass
+
+
+_SEC = None
+_CF = None
+
+
+def _frameworks():
+    """延迟加载 Security/CoreFoundation；失败时抛 CredentialError。"""
+    global _SEC, _CF
+    if _SEC is None:
+        sec_path = ctypes.util.find_library("Security")
+        cf_path = ctypes.util.find_library("CoreFoundation")
+        if not sec_path or not cf_path:
+            raise CredentialError("Security framework unavailable")
+        sec = ctypes.CDLL(sec_path)
+        cf = ctypes.CDLL(cf_path)
+        c = ctypes
+        sec.SecKeychainFindGenericPassword.argtypes = [
+            c.c_void_p, c.c_uint32, c.c_char_p, c.c_uint32, c.c_char_p,
+            c.POINTER(c.c_uint32), c.POINTER(c.c_void_p), c.POINTER(c.c_void_p)]
+        sec.SecKeychainFindGenericPassword.restype = c.c_int32
+        sec.SecKeychainAddGenericPassword.argtypes = [
+            c.c_void_p, c.c_uint32, c.c_char_p, c.c_uint32, c.c_char_p,
+            c.c_uint32, c.c_char_p, c.POINTER(c.c_void_p)]
+        sec.SecKeychainAddGenericPassword.restype = c.c_int32
+        sec.SecKeychainItemModifyAttributesAndData.argtypes = [
+            c.c_void_p, c.c_void_p, c.c_uint32, c.c_char_p]
+        sec.SecKeychainItemModifyAttributesAndData.restype = c.c_int32
+        sec.SecKeychainItemFreeContent.argtypes = [c.c_void_p, c.c_void_p]
+        sec.SecKeychainItemFreeContent.restype = c.c_int32
+        cf.CFRelease.argtypes = [c.c_void_p]
+        cf.CFRelease.restype = None
+        _SEC, _CF = sec, cf
+    return _SEC, _CF
+
+
+def _keychain_set_native(service, account, value):
+    """直接调用 Security.framework 写钥匙串：明文不进入 argv，ps 不可见。"""
+    sec, cf = _frameworks()
+    c = ctypes
+    svc = service.encode("utf-8")
+    acct = account.encode("utf-8")
+    val = value.encode("utf-8")
+    item = c.c_void_p()
+    pw_len = c.c_uint32()
+    pw_data = c.c_void_p()
+    status = sec.SecKeychainFindGenericPassword(
+        None, len(svc), svc, len(acct), acct,
+        c.byref(pw_len), c.byref(pw_data), c.byref(item))
+    if status == 0:
+        try:
+            rc = sec.SecKeychainItemModifyAttributesAndData(
+                item, None, len(val), val)
+        finally:
+            if pw_data:
+                sec.SecKeychainItemFreeContent(None, pw_data)
+            if item:
+                cf.CFRelease(item)
+        if rc != 0:
+            raise CredentialError(f"keychain update failed ({rc})")
+        return
+    if status == -25300:  # errSecItemNotFound
+        rc = sec.SecKeychainAddGenericPassword(
+            None, len(svc), svc, len(acct), acct, len(val), val, None)
+        if rc != 0:
+            raise CredentialError(f"keychain write failed ({rc})")
+        return
+    raise CredentialError(f"keychain lookup failed ({status})")
 
 
 class CredentialStore:
@@ -71,12 +141,8 @@ class CredentialStore:
         return cp.stdout.rstrip("\n")
 
     def keychain_set(self, service, account, value):
-        cp = subprocess.run(
-            ["security", "add-generic-password", "-U", "-a", account, "-s", service,
-             "-w", value],
-            capture_output=True, text=True, timeout=10)
-        if cp.returncode != 0:
-            raise CredentialError("keychain write failed")
+        # 明文只走 Security.framework，绝不作为 argv 传给 security CLI。
+        _keychain_set_native(service, account, value)
 
     def keychain_delete(self, service, account):
         subprocess.run(

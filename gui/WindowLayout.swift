@@ -1,12 +1,52 @@
 import CoreGraphics
+import Foundation
 
 /// 窗口平铺识别的纯几何规则。
 ///
 /// macOS 没有公开的“当前是否半屏平铺”只读属性；这里用窗口 frame 与屏幕可见区域
 /// 的接近程度识别左/右半屏和接近整屏的平铺。它是状态转变判据，不是系统私有 API。
 enum WindowLayout {
-    static let minimumContentSize = CGSize(width: 1100, height: 760)
+    static let minimumContentSize = CGSize(width: 1100, height: 820)
     static let tolerance: CGFloat = 28
+    /// 导航按钮已移入侧栏。负偏移用于抵消 NavigationStack 隐藏 toolbar 后
+    /// 仍保留的顶部布局间距，让详情卡片顶边与侧栏首行对齐。
+    static let minimumDetailTopInset: CGFloat = -18
+
+    static func detailTopInset(safeAreaTop: CGFloat) -> CGFloat {
+        safeAreaTop - 18
+    }
+
+    static func detailBottomInset(safeAreaBottom: CGFloat) -> CGFloat {
+        max(12, safeAreaBottom + 8)
+    }
+
+    /// 全屏/最大化与最小窗口互切的动画时长区间（2026-12-06 用户指定 150–250ms）。
+    static let frameAnimationMinDuration: TimeInterval = 0.15
+    static let frameAnimationMaxDuration: TimeInterval = 0.25
+
+    /// 按切换距离自适应时长：位移越大时长越长，整体锁定在 150–250ms。
+    /// 取左右、上下、宽、高四项位移的最大值，除以可见区域对角线归一化，
+    /// 使大屏与小屏、宽窗与窄窗的速度感一致（画面每秒位移比例相近）。
+    static func frameAnimationDuration(from start: CGRect,
+                                       to end: CGRect,
+                                       visibleFrame: CGRect) -> TimeInterval {
+        let travel = max(abs(end.minX - start.minX),
+                         abs(end.minY - start.minY),
+                         abs(end.width - start.width),
+                         abs(end.height - start.height))
+        let diagonal = max(1, hypot(visibleFrame.width, visibleFrame.height))
+        let progress = min(1, max(0, travel / diagonal))
+        return frameAnimationMinDuration
+            + (frameAnimationMaxDuration - frameAnimationMinDuration) * progress
+    }
+
+    static func isMaximized(frame: CGRect, visibleFrame: CGRect) -> Bool {
+        guard visibleFrame.width > 0, visibleFrame.height > 0 else { return false }
+        return abs(frame.width - visibleFrame.width) <= tolerance
+            && abs(frame.height - visibleFrame.height) <= tolerance
+            && abs(frame.minX - visibleFrame.minX) <= tolerance
+            && abs(frame.maxY - visibleFrame.maxY) <= tolerance
+    }
 
     static func isTiled(frame: CGRect, visibleFrame: CGRect) -> Bool {
         guard visibleFrame.width > 0, visibleFrame.height > 0 else { return false }
@@ -20,5 +60,55 @@ enum WindowLayout {
         let anchoredTop = abs(frame.maxY - visibleFrame.maxY) <= tolerance
         return nearFullHeight && anchoredTop
             && (nearFullWidth || (nearHalfWidth && (anchoredLeft || anchoredRight)))
+    }
+
+    /// 以当前窗口中心为锚计算目标 frame：四条边使用同一个动画进度，
+    /// 位移更长的边速度更快，最终同时到达。
+    static func shouldScheduleFallback(wasTiled: Bool,
+                                       isTiled: Bool,
+                                       isFullScreen: Bool,
+                                       isAnimating: Bool) -> Bool {
+        wasTiled && !isTiled && !isFullScreen && !isAnimating
+    }
+
+    /// 首选尺寸保持不变；只有屏幕可见区域确实更小时才降级。
+    /// maximum 为 .zero 表示当前拿不到屏幕信息，不猜测着缩小。
+    static func contentSize(preferred: CGSize, maximum: CGSize) -> CGSize {
+        guard maximum.width > 0, maximum.height > 0 else { return preferred }
+        return CGSize(width: min(preferred.width, maximum.width),
+                      height: min(preferred.height, maximum.height))
+    }
+
+    static func centeredFrame(in frame: CGRect, targetSize: CGSize) -> CGRect {
+        CGRect(x: frame.midX - targetSize.width / 2,
+               y: frame.midY - targetSize.height / 2,
+               width: targetSize.width,
+               height: targetSize.height)
+    }
+
+    static func frame(from start: CGRect, to end: CGRect, progress: CGFloat) -> CGRect {
+        let t = min(1, max(0, progress))
+        if t == 0 { return start }
+        if t == 1 { return end }
+        func lerp(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * t }
+        return CGRect(x: lerp(start.minX, end.minX),
+                      y: lerp(start.minY, end.minY),
+                      width: lerp(start.width, end.width),
+                      height: lerp(start.height, end.height))
+    }
+
+    /// 双击标题栏的目标：普通/左右半屏窗口去铺满当前屏幕可见区域；
+    /// 已铺满或宽高均不小于可见区域时，回到以当前中心为锚的最小窗口。
+    /// `minimumFrame` 只用于携带实际窗口 frame 的尺寸（含标题栏等 chrome）。
+    static func toggleTarget(current: CGRect,
+                             minimumFrame: CGRect,
+                             visibleFrame: CGRect) -> CGRect {
+        guard visibleFrame.width > 0, visibleFrame.height > 0 else { return current }
+        let atLeastVisibleSize = current.width >= visibleFrame.width
+            && current.height >= visibleFrame.height
+        if isMaximized(frame: current, visibleFrame: visibleFrame) || atLeastVisibleSize {
+            return centeredFrame(in: current, targetSize: minimumFrame.size)
+        }
+        return visibleFrame
     }
 }

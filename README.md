@@ -93,7 +93,7 @@ Requests without a valid `Authorization: Bearer ...` get `401` with `WWW-Authent
 Each upstream has a `queue` block:
 
 ```json
-"queue": { "mode": "fifo", "max_concurrency": 1, "timeout_sec": 60, "priority": 50 }
+"queue": { "mode": "fifo", "max_concurrency": 1, "timeout_sec": 60, "priority": 3 }
 ```
 
 | Mode | Behavior | Typical use |
@@ -102,9 +102,9 @@ Each upstream has a `queue` block:
 | `fifo` | Strictly serial per upstream | stateful or read/write mixed servers |
 | `limit` | At most N concurrent | stateless queries that tolerate parallelism |
 
-Defaults in this repo: mixed read/write upstreams (`desktop-commander`, `motrix`, `sop-minimal-fix`, `github`) use `fifo`; the exclusive GUI upstreams (`title-refresh`, `kimi-cu-browser`) use `fifo` with `priority: 10`; the pure search upstream (`everything-search`) uses `limit` with `max_concurrency: 4` and `priority: 100`; process tools use `process_concurrency: 4`.
+Defaults in this repo: mixed read/write upstreams (`desktop-commander`, `motrix`, `sop-minimal-fix`, `github`) use `fifo`; the exclusive GUI upstreams (`title-refresh`, `kimi-cu-browser`) use `fifo` with `priority: 1`; the pure search upstream (`everything-search`) uses `limit` with `max_concurrency: 4` and `priority: 5`; process tools use `process_concurrency: 4`.
 
-Priority semantics (2026-12-04, aligned with the implementation): **a smaller `priority` number means higher priority** — the wait list is sorted by `(priority, enqueued)` ascending, so `10` is dispatched before `100`. Priority also applies **across upstreams**, so it overrides global FIFO: among jobs that are already waiting, a later request carrying a smaller priority number is dispatched before an earlier one. The GUI-exclusive upstreams (`title-refresh`, `kimi-cu-browser`, priority 10) therefore run *ahead of* the read-only search upstream (`everything-search`, priority 100), not behind it.
+Priority semantics (2026-12-06, aligned with the implementation): `priority` is a **consecutive integer from 1 to 5** — **a smaller number means higher priority** — the wait list is sorted by `(priority, enqueued)` ascending, so `1` is dispatched before `5`. Legacy `10/20/.../100` configs are mapped proportionally onto `1..5` at load time, preserving their relative order. Priority also applies **across upstreams**, so it overrides global FIFO: among jobs that are already waiting, a later request carrying a smaller priority number is dispatched before an earlier one. The GUI-exclusive upstreams (`title-refresh`, `kimi-cu-browser`, priority 1) therefore run *ahead of* the read-only search upstream (`everything-search`, priority 5), not behind it.
 
 Priority only arbitrates among **queued** jobs. If a free slot is available, a request starts as soon as it arrives, whatever its priority — priority never delays a job that could start right away, and it never reorders requests that never queued together.
 

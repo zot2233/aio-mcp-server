@@ -151,7 +151,7 @@
         "mode": "fifo",
         "max_concurrency": 1,
         "timeout_sec": 90,
-        "priority": 40
+        "priority": 2
       }
     },
     {
@@ -168,7 +168,7 @@
         "mode": "fifo",
         "max_concurrency": 1,
         "timeout_sec": 60,
-        "priority": 60
+        "priority": 3
       }
     },
     {
@@ -185,7 +185,7 @@
         "mode": "fifo",
         "max_concurrency": 1,
         "timeout_sec": 60,
-        "priority": 50
+        "priority": 3
       }
     },
     {
@@ -202,7 +202,7 @@
         "mode": "fifo",
         "max_concurrency": 1,
         "timeout_sec": 60,
-        "priority": 70
+        "priority": 4
       }
     },
     {
@@ -221,7 +221,7 @@
         "mode": "limit",
         "max_concurrency": 4,
         "timeout_sec": 30,
-        "priority": 100
+        "priority": 5
       }
     },
     {
@@ -238,7 +238,7 @@
         "mode": "fifo",
         "max_concurrency": 1,
         "timeout_sec": 45,
-        "priority": 10
+        "priority": 1
       }
     },
     {
@@ -260,7 +260,7 @@
         "mode": "fifo",
         "max_concurrency": 1,
         "timeout_sec": 45,
-        "priority": 10
+        "priority": 1
       }
     },
     {
@@ -281,7 +281,7 @@
         "mode": "fifo",
         "max_concurrency": 1,
         "timeout_sec": 60,
-        "priority": 50
+        "priority": 3
       }
     }
   ]

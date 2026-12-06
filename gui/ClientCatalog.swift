@@ -16,7 +16,7 @@ enum ClientCatalog {
     static let entries: [ClientCatalogEntry] = [
         .init(key: "qoder", label: "Qoder", needles: ["qoder"]),
         .init(key: "trae", label: "Trae", needles: ["trae"]),
-        .init(key: "workbuddy", label: "WorkBuddy", needles: ["workbuddy", "work buddy", "work-buddy"]),
+        .init(key: "workbuddy", label: "WorkBuddy", needles: ["workbuddy", "work buddy", "work-buddy", "work_buddy"]),
         .init(key: "codebuddy", label: "CodeBuddy", needles: ["codebuddy", "code buddy", "code-buddy"]),
         .init(key: "claude", label: "Claude", needles: ["claude"]),
         .init(key: "grok", label: "Grok", needles: ["grok"]),
@@ -42,9 +42,21 @@ enum ClientCatalog {
         .init(key: "xcode", label: "Xcode", needles: ["xcode"]),
     ]
 
+    /// 名称拆词：小写后按非字母数字切分。短品牌词必须整词命中，
+    /// 否则 traefik→Trae、Customized→Zed、Cambridge→bridge 这类子串误判会一直存在。
+    static func tokens(_ s: String) -> [String] {
+        s.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
+    /// 已知子串误判：名字里含这些整词时不做品牌匹配
+    /// （traefik≠Trae、Customized≠Zed、TypeScript≠脚本探针）。
+    private static let denyTokens: Set<String> = ["traefik", "customized", "typescript", "cambridge"]
+
     static func match(_ clientName: String) -> ClientCatalogEntry? {
         let n = clientName.lowercased()
-        // 旧口径“qoder + cn”覆盖所有分隔符和 CLI 组合，避免穷举名称变体漏判。
+        let toks = tokens(clientName)
+        if toks.contains(where: { denyTokens.contains($0) }) { return nil }
+        // 旧口径“qoder + cn”覆盖所有分隔符和 CLI 组合（qodercli-cn / qoderclicn）。
         if n.contains("qoder"), n.contains("cn") {
             return ClientCatalogEntry(key: "qodercn", label: "Qoder CN", needles: [])
         }
@@ -103,12 +115,24 @@ enum ClientCatalog {
 
     /// 传输/代理层与终端宿主都不是终端客户端。
     static func isInfrastructureClient(_ name: String) -> Bool {
-        let n = name.lowercased()
+        let toks = tokens(name)
+        guard !toks.isEmpty else { return false }
         let exact: Set<String> = ["warp", "hyper", "console", "tmux", "screen"]
-        if exact.contains(n) { return true }
-        return ["adaptor", "adapter", "proxy", "bridge", "relay", "router",
-                "gateway", "shim", "hook", "executor", "terminal", "iterm",
-                "wezterm", "alacritty", "kitty"].contains { n.contains($0) }
+        if toks.contains(where: { exact.contains($0) }) { return true }
+        // 终端宿主允许带版本后缀（iterm2 / kitty.app 等）。
+        if toks.contains(where: { $0.hasPrefix("iterm") || $0.hasPrefix("wezterm")
+            || $0.hasPrefix("alacritty") }) { return true }
+        // 代理/传输层词按整词判定：Cambridge 里含 bridge 不代表它是代理。
+        let infra: Set<String> = ["adaptor", "adapter", "proxy", "bridge", "relay",
+                                  "router", "gateway", "shim", "hook", "executor",
+                                  "terminal"]
+        return toks.contains { infra.contains($0) }
+    }
+
+    /// 客户端白名单：自报名称千奇百怪（probe-*、retry2、临时脚本名），
+    /// 黑名单永远补不完。下游面板只放行目录里收录的 AI 编程客户端。
+    static func isWhitelisted(_ client: String) -> Bool {
+        match(client) != nil
     }
 
     static func isVisibleDownstream(_ client: String) -> Bool {
@@ -120,16 +144,18 @@ enum ClientCatalog {
         if isOwnClient(c) || isAutomationClient(c) || isInfrastructureClient(c) {
             return false
         }
-        // 测试/探针/压测。不要按品牌（Kimi、MiniMax、Mavis、local-runtime）排除真实客户端。
-        if low.contains("test") || low.contains("probe")
-            || low.contains("script") || low.contains("smoke")
-            || low.contains("verify") || low.contains("recheck")
-            || low.hasPrefix("qa") || low.contains("qa-")
-            || low.contains("snap") || low.contains("shot")
-            || low.hasPrefix("b2-") || low.contains("benchmark")
-            || low.contains("stress") || low == "cap" || low == "raise" {
+        // 测试/探针/压测按整词判定：此前 contains("script") 会把 TypeScript 一类
+        // 真实客户端误杀。品牌词（Kimi、MiniMax、Mavis）仍不排除。
+        let toks = tokens(c)
+        let banned: Set<String> = ["test", "probe", "script", "smoke", "verify",
+                                   "recheck", "snap", "shot", "benchmark", "stress"]
+        if toks.contains(where: { banned.contains($0) }) { return false }
+        if low.hasPrefix("qa") || low.contains("qa-")
+            || low.hasPrefix("b2-") || low == "cap" || low == "raise" {
             return false
         }
+        // 白名单准入：目录未收录的客户端一律不进下游面板。
+        guard isWhitelisted(c) else { return false }
         return true
     }
 
@@ -152,6 +178,10 @@ struct DownstreamIDE: Identifiable {
     let name: String
     let upstreams: [String]
     let lastCall: Double
+    /// 最近一次真实 tool_call 的工具名；当前连接合并时也必须保留。
+    var latestTool: String? = nil
+    /// 最近两个不同工具，按最后调用时间倒序展示。
+    var recentTools: [String] = []
     /// 当前仍连接在 hub 上；与“最近一次工具调用”分开，空闲连接不会被 30 分钟窗隐藏。
     var present: Bool = false
     var id: String { key }
@@ -163,14 +193,61 @@ struct DownstreamPresence {
     let initializedAt: Double
 }
 
+enum DownstreamToolHistory {
+    /// 跨日补查时，旧日志只用于补 latestTool，不把离线客户端重新带回可见列表。
+    static func mergeLatestTools(_ latest: [String: String],
+                                 older: [String: String]) -> [String: String] {
+        var result = older
+        for (key, value) in latest where !value.isEmpty { result[key] = value }
+        return result
+    }
+
+    /// 从“工具名 → 最后调用时间”取最近两个不同工具，避免视图渲染时重扫日志。
+    static func recentTools(_ lastSeen: [String: Double], limit: Int = 2) -> [String] {
+        lastSeen.sorted { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value > rhs.value }
+            return lhs.key < rhs.key
+        }.prefix(max(0, limit)).map(\.key)
+    }
+}
+
+/// 多工具详情首屏只实例化少量工具行；展开后仍可访问全部工具。
+enum ToolListLimit {
+    static let initialCount = 5
+    /// 每次向下滚动追加的行数；用户看不到加载过程，只看到列表继续延伸。
+    static let pageSize = 10
+
+    static func visible<T>(_ items: [T], count: Int) -> [T] {
+        Array(items.prefix(max(0, count)))
+    }
+
+    static func nextCount(current: Int, total: Int) -> Int {
+        min(max(0, total), max(initialCount, current) + pageSize)
+    }
+}
+
+/// 队列优先级统一刻度：连续整数 1..5，数值越小越先执行。
+/// 旧 10/20/.../100 刻度按区间比例映射，保持排序含义不变。
+enum PriorityScale {
+    static let minValue = 1
+    static let maxValue = 5
+
+    static func normalized(_ raw: Int) -> Int {
+        if raw >= minValue && raw <= maxValue { return raw }
+        if raw < minValue { return minValue }
+        return max(minValue, min(maxValue, 1 + ((raw - 10) * 4 + 45) / 90))
+    }
+}
+
 enum DownstreamVisibility {
-    /// 当前连接优先，其余按最近调用补齐；最多展示 maxCount 个。
-    static func topThree(history: [DownstreamIDE],
-                         presence: [DownstreamPresence],
-                         now: Double,
-                         onlineWindow: Double,
-                         hideWindow: Double,
-                         maxCount: Int = 3) -> [DownstreamIDE] {
+    /// 只保留仍在离线时间阈值内的客户端（或当前已连接），在线优先；
+    /// 最多展示 maxCount 个，默认上限 6。
+    static func topVisible(history: [DownstreamIDE],
+                           presence: [DownstreamPresence],
+                           now: Double,
+                           onlineWindow: Double,
+                           hideWindow: Double,
+                           maxCount: Int = 6) -> [DownstreamIDE] {
         var merged: [String: DownstreamIDE] = [:]
         for item in history { merged[item.key] = item }
         for item in presence {
@@ -180,12 +257,20 @@ enum DownstreamVisibility {
                 name: item.name,
                 upstreams: old?.upstreams ?? [],
                 lastCall: max(old?.lastCall ?? 0, item.initializedAt),
+                latestTool: old?.latestTool,
+                recentTools: old?.recentTools ?? [],
                 present: true)
         }
         return merged.values
             .filter { $0.present || ($0.lastCall > 0 && now - $0.lastCall <= hideWindow) }
             .sorted { a, b in
+                // 连接状态优先：在线始终排在离线之前。
                 if a.present != b.present { return a.present }
+                // 同为在线时，有真实调用记录的排在「只连上、没调用」之前，
+                // 否则空壳客户端会占据首位，看起来像「离线的排在在线前面」。
+                let aHasData = !a.recentTools.isEmpty || a.latestTool != nil
+                let bHasData = !b.recentTools.isEmpty || b.latestTool != nil
+                if aHasData != bHasData { return aHasData }
                 let aOnline = a.present || (a.lastCall > 0 && now - a.lastCall <= onlineWindow)
                 let bOnline = b.present || (b.lastCall > 0 && now - b.lastCall <= onlineWindow)
                 if aOnline != bOnline { return aOnline }

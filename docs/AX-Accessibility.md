@@ -35,7 +35,6 @@
 | `aio.sidebar.upstream.<name>` | `AXButton` | 名称 + `工具数 · 模式 · 就绪/停用 · 排队/执行` |
 | `aio.sidebar.device` | `AXImage` | `本机：<机型>` |
 | `aio.sidebar.downstream.<key>` | `AXButton` | 名称 + `Connected/Disconnected` + 选中态 |
-| `aio.sidebar.downstream.<key>.upstream.<up>` | `AXButton` | 上游显示名 |
 | `aio.lang.zh` / `aio.lang.en` | `AXButton` | 语言名 + `Current` 选中态 |
 
 ### 首页

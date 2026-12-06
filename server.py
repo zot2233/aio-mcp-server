@@ -11,12 +11,15 @@
 import argparse
 import collections
 import datetime as _dt
+import errno
+import fcntl
 import glob
 import hashlib
 import json
 import os
 import queue
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -370,9 +373,27 @@ class Logger:
         return _clip(_redact_text(str(text)), self.error_chars)
 
 
+def _pgid_alive(pgid):
+    """进程组里是否还有活着的进程（强制清理后的残留检查用）。
+
+    os.killpg(pgid, 0) 是存在性探测：成功表示组内还有进程（僵尸也算），
+    ProcessLookupError 表示组已空，PermissionError 表示存在但无权发信号。
+    """
+    if not pgid:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
 class UpstreamError(Exception):
     pass
-
 
 class UpstreamTimeout(UpstreamError):
     pass
@@ -401,7 +422,7 @@ class Job:
         self.eta_p95 = self.eta
         self.estimated = True
         self.mode = "fifo"
-        self.priority = 100
+        self.priority = PRIORITY_MAX
         self.cancellable = True
         self.cancelled = False
         self.event = threading.Event()
@@ -467,6 +488,21 @@ def new_ticket():
         TICKET += 1
         return TICKET
 
+
+def _pending_ticket_for(since, client_name=None):
+    """超时且没收到进度通知时，从任务表里找这次调用对应的票据。
+
+    客户端没给 progressToken 时中枢不会发进度通知，票据无处可取；
+    退回到任务表里找。只有唯一候选才返回：多候选说明这次调用归属不明，
+    宁可不带票据，也不能给一个错的票据（会取到别人的结果）。
+    """
+    with TASKS_LOCK:
+        cands = [tk for tk, job in TASKS.items()
+                 if getattr(job, "enqueued", 0) >= since
+                 and getattr(job, "finished_at", None) is None
+                 and (not client_name
+                      or getattr(job, "client_name", None) == client_name)]
+    return cands[0] if len(cands) == 1 else None
 
 class MutexBusy(Exception):
     """互斥组冲突：同组已有工具在场，直接拒绝并回报占用方，不排队。"""
@@ -550,6 +586,24 @@ class Limits:
         return want
 
 
+PRIORITY_MIN, PRIORITY_MAX = 1, 5
+
+
+def normalize_priority(value, default=PRIORITY_MAX):
+    """队列优先级统一为 1..5 连续整数（数值越小越先执行）。
+    1..5 原样保留；旧的 10/20/.../100 刻度按区间比例映射到 1..5，
+    保持原有排序含义不变；非法输入回落到 default。"""
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return default
+    if PRIORITY_MIN <= v <= PRIORITY_MAX:
+        return v
+    if v < PRIORITY_MIN:
+        return PRIORITY_MIN
+    return max(PRIORITY_MIN, min(PRIORITY_MAX, 1 + ((v - 10) * 4 + 45) // 90))
+
+
 class ProcessPool:
     """进程工具的伪上游：让 process 工具与上游共用同一套三层调度。"""
 
@@ -558,7 +612,7 @@ class ProcessPool:
         self.queue_mode = "limit"
         self.max_concurrency = max(1, int(max_concurrency))
         self.queue_timeout = float(timeout)
-        self.queue_priority = int(priority)
+        self.queue_priority = normalize_priority(priority, default=PRIORITY_MAX)
         self.enabled = True
         self.ready = True
         self.ever_ready = True
@@ -869,6 +923,12 @@ class Upstream:
         self.logger = logger
         self.next_id = 100
         self.proc = None
+        # 进程组 id：start_new_session 让子进程自成组长，pgid == 子进程 pid。
+        # 记住它才能在直接子进程已退出时仍能整组回收（孙进程不会随父进程死）。
+        self.proc_pgid = None
+        # 上游是否支持 ping：部分 stdio 上游没有 ping 方法，
+        # 收到 -32601（方法未找到）后永久停止探测，不再把它当成故障重启。
+        self.ping_supported = True
         self.reader = None
         self.responses = {}
         self.resp_lock = threading.Lock()
@@ -877,8 +937,11 @@ class Upstream:
         # 补取并挂到 job，aio_task_result 可完整取回。代次隔离防跨进程串号。
         self.late_results = {}
         self.late_gen = {}
+        # LRU + TTL：按最后写入时间淘汰，避免大响应长期占内存；过期项补取时丢弃。
+        self.late_ts = {}
         self.proc_gen = 0
         self.rpc_lock = threading.Lock()
+        self.write_lock = threading.Lock()
         self.ready = False
         self.ever_ready = False
         self.stopping = False
@@ -917,7 +980,7 @@ class Upstream:
         else:
             self.max_concurrency = max(1, int(q.get("max_concurrency", 2)))
         self.queue_timeout = float(q.get("timeout_sec", settings.get("wait_limit_sec", 60)))
-        self.queue_priority = int(q.get("priority", 100))
+        self.queue_priority = normalize_priority(q.get("priority"), default=PRIORITY_MAX)
         self.scheduler = None
         self.limits = None
         self.watchdog_thread = threading.Thread(target=self.watchdog_loop, daemon=True)
@@ -1003,6 +1066,16 @@ class Upstream:
             stderr=subprocess.PIPE if stderr_log else subprocess.DEVNULL,
             text=True, bufsize=1, env=env, start_new_session=True,
         )
+        # 记下进程组：直接子进程退出后仍要能整组收尾（孙进程不随父进程死）。
+        try:
+            self.proc_pgid = os.getpgid(self.proc.pid)
+        except Exception:
+            self.proc_pgid = None
+        # stdin 改为非阻塞：_write 用 select 控制 5 秒预算，避免下游不读时卡死工作线程。
+        try:
+            os.set_blocking(self.proc.stdin.fileno(), False)
+        except Exception:
+            pass
         if stderr_log:
             threading.Thread(target=self._stderr_loop,
                              args=(self.proc, expand(stderr_log)), daemon=True).start()
@@ -1011,6 +1084,7 @@ class Upstream:
             # 2026-12-04 交叉审查 R1：新进程代次开始，旧代次迟到结果作废。
             self.late_results = {}
             self.late_gen = {}
+            self.late_ts = {}
         self.reader = threading.Thread(target=self._reader_loop,
                                         args=(self.proc, proc_gen), daemon=True)
         self.reader.start()
@@ -1058,12 +1132,8 @@ class Upstream:
                     elif proc_gen is None or proc_gen == self.proc_gen:
                         # 2026-12-04 交叉审查 R1：等待方已超时离开的迟到响应
                         # 不再静默丢弃，暂存供 execute 补取（仅当前代次）。
-                        self.late_results[msg["id"]] = msg
-                        self.late_gen[msg["id"]] = proc_gen
-                        if len(self.late_results) > 64:
-                            oldest = next(iter(self.late_results))
-                            self.late_results.pop(oldest, None)
-                            self.late_gen.pop(oldest, None)
+                        # 2026-12-05：改为 LRU+TTL，重复响应刷新最近使用时间。
+                        self._remember_late(msg["id"], msg, proc_gen)
         except Exception:
             pass
         finally:
@@ -1084,15 +1154,117 @@ class Upstream:
             if not self.stopping and is_current:
                 self.logger.log(f"upstream {self.name} reader exit rc={proc.poll()}")
 
+    @property
+    def busy(self):
+        """上游当前是否有在途调用（调度器维护 active_jobs）。
+
+        健康检查据此跳过：上游事件循环被长任务占满时 ping 会超时，
+        那不等于上游死了，此时重启会打断正在执行的调用。
+        """
+        return bool(self.active_jobs)
+
     def _write(self, obj):
         p = self.proc
         if not p or p.poll() is not None:
             raise UpstreamDown("process not running")
+        data = (json.dumps(obj) + "\n").encode("utf-8")
+        fd = p.stdin.fileno()
+        deadline = time.time() + 5
+        view = memoryview(data)
+        written = 0
+        with self.write_lock:
+            try:
+                while view:
+                    remain = deadline - time.time()
+                    if remain <= 0:
+                        raise UpstreamDown("stdin write timeout")
+                    _, writable, _ = select.select([], [fd], [], remain)
+                    if not writable:
+                        raise UpstreamDown("stdin write timeout")
+                    try:
+                        n = os.write(fd, view)
+                    except BlockingIOError:
+                        continue
+                    view = view[n:]
+                    written += n
+            except UpstreamDown:
+                self._discard_partial_stdin(written)
+                raise
+            except (BrokenPipeError, OSError) as e:
+                self._discard_partial_stdin(written)
+                raise UpstreamDown(f"write failed: {e}")
+
+    def _discard_partial_stdin(self, written):
+        """stdin 只写进去半条 JSON 就失败 → 这条连接已经不可救。
+
+        上游按行解析 JSON，半行留在 stdin 里，下一条请求会接在它后面，
+        变成 `{"jsonrpc"...{"jsonrpc"...` 这种坏行，之后所有请求都解析失败并超时。
+        已写入的部分无法撤回，只能丢掉整条连接：杀掉进程，
+        再排一次重启拉起一条干净的。
+        """
+        if not written:
+            return
+        self.logger.log(f"upstream {self.name} stdin partial write {written}B, "
+                        "discarding connection")
+        self.ready = False
         try:
-            p.stdin.write(json.dumps(obj) + "\n")
-            p.stdin.flush()
-        except Exception as e:
-            raise UpstreamDown(f"write failed: {e}")
+            self._kill_proc()
+        except Exception:
+            pass
+        # _kill_proc 把 self.proc 置空，而 watchdog 只在「进程已退出」时才重启，
+        # 看到 proc 为 None 不会拉起 → 必须显式排一次重启，
+        # 否则这个上游会被永久打成不可用。
+        try:
+            self.restart_async("stdin corrupted")
+        except Exception:
+            pass
+
+    LATE_TTL = 900
+
+    def _remember_late(self, rid, msg, proc_gen):
+        """LRU+TTL 暂存迟到响应；重复写入同一 rid 视为最近使用。"""
+        now = time.time()
+        self.late_results.pop(rid, None)
+        self.late_gen.pop(rid, None)
+        self.late_ts.pop(rid, None)
+        for k in [k for k, ts in self.late_ts.items() if now - ts > self.LATE_TTL]:
+            self.late_results.pop(k, None)
+            self.late_gen.pop(k, None)
+            self.late_ts.pop(k, None)
+        self.late_results[rid] = msg
+        self.late_gen[rid] = proc_gen
+        self.late_ts[rid] = now
+        while len(self.late_results) > 64:
+            oldest = next(iter(self.late_results))
+            self.late_results.pop(oldest, None)
+            self.late_gen.pop(oldest, None)
+            self.late_ts.pop(oldest, None)
+
+    def _take_late(self, rid):
+        """取迟到响应；过期或代次不符返回 None。调用方必须持 resp_lock。"""
+        if rid is None:
+            return None
+        ts_map = getattr(self, "late_ts", None)
+        if ts_map is None:
+            # 兼容只构造了 late_results/late_gen 的旧实例（测试与旧快照）。
+            if self.late_gen.get(rid) in (None, self.proc_gen):
+                msg = self.late_results.pop(rid, None)
+                self.late_gen.pop(rid, None)
+                return msg
+            return None
+        ts = ts_map.get(rid)
+        if ts is None:
+            return None
+        if (time.time() - ts > self.LATE_TTL
+                or self.late_gen.get(rid) not in (None, self.proc_gen)):
+            self.late_results.pop(rid, None)
+            self.late_gen.pop(rid, None)
+            ts_map.pop(rid, None)
+            return None
+        msg = self.late_results.pop(rid, None)
+        self.late_gen.pop(rid, None)
+        ts_map.pop(rid, None)
+        return msg
 
     def _rpc(self, method, params, timeout=None):
         timeout = self.timeout if timeout is None else timeout
@@ -1144,7 +1316,12 @@ class Upstream:
         if msg is None:
             raise UpstreamDown("process died during request")
         if "error" in msg:
-            raise UpstreamError(f"{method} error: {json.dumps(msg['error'], ensure_ascii=False)}")
+            err = msg["error"] if isinstance(msg["error"], dict) else {}
+            e = UpstreamError(f"{method} error: {json.dumps(msg['error'], ensure_ascii=False)}")
+            # 带上 JSON-RPC 错误码：调用方要靠它区分「方法不存在」(-32601) 与真故障。
+            e.code = err.get("code")
+            e.data = err.get("data")
+            raise e
         return msg
 
     def _cancel_rpc(self, rid, reason):
@@ -1161,12 +1338,45 @@ class Upstream:
 
     def _kill_proc(self):
         p = self.proc
+        pgid = self.proc_pgid
         self.proc = None
+        self.proc_pgid = None
         if not p:
             return
+        if pgid is None and p.poll() is None:
+            try:
+                pgid = os.getpgid(p.pid)
+            except Exception:
+                pgid = None
         try:
-            if p.poll() is None:
-                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            if pgid is not None:
+                # 先礼后兵：SIGTERM 让整个进程组自行收尾。
+                # 直接子进程可能已经退出，但同组的孙进程还活着——
+                # 只看 p.poll() 会整组漏杀，留下孤儿进程和没关的管道。
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                deadline = time.time() + 1.0
+                while time.time() < deadline and _pgid_alive(pgid):
+                    try:
+                        p.wait(timeout=0.1)
+                    except Exception:
+                        pass
+                # 残留检查：组里还有人（可能忽略了 SIGTERM）就整组 SIGKILL。
+                if _pgid_alive(pgid):
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    deadline = time.time() + 0.5
+                    while time.time() < deadline and _pgid_alive(pgid):
+                        try:
+                            p.wait(timeout=0.1)
+                        except Exception:
+                            pass
+            elif p.poll() is None:
+                p.kill()
         except Exception:
             try:
                 p.kill()
@@ -1342,9 +1552,7 @@ class Upstream:
             late = None
             if rid is not None:
                 with self.resp_lock:
-                    if self.late_gen.get(rid) in (None, self.proc_gen):
-                        late = self.late_results.pop(rid, None)
-                        self.late_gen.pop(rid, None)
+                    late = self._take_late(rid)
             if late is not None:
                 # 迟到响应在收尾前已到：result 按成功收尾，error 必须按失败收尾。
                 # 旧代码只接受无 error 的响应，导致明确的上游错误仍被挂成
@@ -1435,6 +1643,7 @@ class AioServer:
         self.settings = settings
         self.logger = Logger(settings)
         self.sock_path = sock_path
+        self._instance_lock_fd = None
         self.wait_limit = float(settings.get("wait_limit_sec", 60))
         self.process_concurrency = int(settings.get("process_concurrency", 4))
         self.limits = Limits(cfg, settings, self.logger)
@@ -1461,7 +1670,7 @@ class AioServer:
                     self.kill_switch_snapshot[_up.name] = bool(s.get("enabled", True))
                 _up.enabled = False
             self.upstreams.append(_up)
-        self.process_pool = ProcessPool(self.process_concurrency, self.wait_limit, 100)
+        self.process_pool = ProcessPool(self.process_concurrency, self.wait_limit, PRIORITY_MAX)
         self.scheduler = Scheduler(self, self.limits,
                                    self.upstreams + [self.process_pool], self.logger)
         for _u in self.upstreams:
@@ -1620,15 +1829,28 @@ class AioServer:
             timeout = float(spec.get("timeoutSeconds", 60))
             limit = int(spec.get("outputByteLimit", 2 * 1024 * 1024))
             stdin_data = args.get("stdin") if isinstance(args, dict) else None
-            kwargs = dict(capture_output=True, text=True, timeout=timeout,
-                          cwd=HOME, env=self._env_for_process())
-            if stdin_data is not None:
-                cp = subprocess.run(argv, input=stdin_data, **kwargs)
-            else:
-                cp = subprocess.run(argv, stdin=subprocess.DEVNULL, **kwargs)
-            out = (cp.stdout or "")
-            if cp.stderr:
-                out += "\n[stderr]\n" + cp.stderr
+            kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          cwd=HOME, env=self._env_for_process(), start_new_session=True)
+            cp = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+                **kwargs)
+            try:
+                out_s, err_s = cp.communicate(input=stdin_data, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                # 超时只杀直接子进程会留下孙进程；按进程组整组回收。
+                try:
+                    os.killpg(os.getpgid(cp.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        cp.kill()
+                    except Exception:
+                        pass
+                cp.communicate()
+                raise
+            out = (out_s or "")
+            if err_s:
+                out += "\n[stderr]\n" + err_s
             if not out.strip():
                 out = "(no output)"
             out = self._truncate(out, limit) + f"\n[exit_code={cp.returncode}]"
@@ -2621,9 +2843,7 @@ class AioServer:
             late = None
             if rid is not None:
                 with up.resp_lock:
-                    if up.late_gen.get(rid) in (None, up.proc_gen):
-                        late = up.late_results.pop(rid, None)
-                        up.late_gen.pop(rid, None)
+                    late = up._take_late(rid)
             if late is not None:
                 if "error" in late:
                     j.error = f"UpstreamError: {json.dumps(late['error'], ensure_ascii=False)}"
@@ -2855,6 +3075,7 @@ class AioServer:
             return None
         out = queue.Queue(maxsize=1)
         done = threading.Event()
+        last_ticket = {"v": None}
 
         def send(obj):
             if not isinstance(obj, dict):
@@ -2864,6 +3085,18 @@ class AioServer:
                     done.set()
                     out.put(obj)
             elif "method" in obj:
+                params = obj.get("params")
+                if isinstance(params, dict):
+                    # 票据在 params._meta.ticket（与 make_notify 发出的结构一致），
+                    # 顶层 params.ticket 只当旧格式兼容。
+                    tk = None
+                    meta = params.get("_meta")
+                    if isinstance(meta, dict):
+                        tk = meta.get("ticket")
+                    if not isinstance(tk, int):
+                        tk = params.get("ticket")
+                    if isinstance(tk, int):
+                        last_ticket["v"] = tk
                 if on_notification is not None:
                     try:
                         on_notification(obj)
@@ -2873,12 +3106,25 @@ class AioServer:
                         self.logger.log(f"notification send failed: "
                                         f"{type(e).__name__}: {e}")
 
+        started_at = time.time()
         self.process_message(req, send, conn_ctx)
         try:
             return out.get(timeout=self.wait_limit + 10)
         except queue.Empty:
-            return {"jsonrpc": "2.0", "id": mid,
-                    "error": {"code": -32000, "message": "timeout"}}
+            err = {"code": -32000, "message": "timeout"}
+            # F9：HTTP 超时不能丢 ticket；带上它，调用方仍可用 aio_task_result 补取。
+            tk = last_ticket["v"]
+            if tk is None:
+                # 客户端没给 progressToken 时中枢不发进度通知，票据无处可取；
+                # 退回到任务表里找这次调用（唯一候选才认）。
+                tk = _pending_ticket_for(started_at,
+                                        (conn_ctx or {}).get("client_name"))
+            if tk is not None:
+                err["data"] = {
+                    "ticket": tk,
+                    "hint": "调用仍在执行；可用 aio_task_result 按 ticket 取回完整结果",
+                }
+            return {"jsonrpc": "2.0", "id": mid, "error": err}
 
     # ---------- 鉴权与工具上限 ----------
     AUTH_INTENT_TIMEOUT = 600
@@ -3204,8 +3450,10 @@ class AioServer:
         out = self._tool_limit_info(name)
         out.update({"requested": requested, "clamped": clamped,
                     "clamped_to": up_limit if clamped else None,
+                    # 成功不返回提示文案：GUI 只在被钳制时展示说明，
+                    # 否则每次改并发都会在工具行下留一行「已生效：N」。
                     "message": (f"请求 {requested}，已被钳到 {up_limit}（上游上限）"
-                                if clamped else f"已生效：{effective}")})
+                                if clamped else "")})
         return out
 
     def _register_active_client(self, conn_ctx):
@@ -3358,7 +3606,7 @@ class AioServer:
             if "timeout_sec" in q:
                 up.queue_timeout = float(q["timeout_sec"])
             if "priority" in q:
-                up.queue_priority = int(q["priority"])
+                up.queue_priority = normalize_priority(q["priority"], default=up.queue_priority)
             self.scheduler.refresh()
             up.spec["queue"] = {
                 "mode": up.queue_mode,
@@ -3784,11 +4032,122 @@ class AioServer:
                 conn, _ = srv.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                break
+            except OSError as e:
+                # accept 瞬时失败（EMFILE/ECONNABORTED）不能让监听线程退出，
+                # 否则进程活着却不再接客，只能等 launchd 重启。
+                if srv.fileno() < 0:
+                    break
+                self.logger.log(f"accept failed: {type(e).__name__}: {e}")
+                time.sleep(0.5)
+                continue
             threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
 
+    def _acquire_instance_lock(self):
+        """单实例锁：两个 hub 同时 bind 会互删 socket，必须只允许一个。"""
+        path = self.sock_path + ".lock"
+        self._lock_failure = ""
+        # 锁文件与 socket 同目录：自定义 socket 目录不存在时先建目录。
+        # 否则 os.open 抛 ENOENT，会被当成「另一个实例在跑」，
+        # 报出一句完全误导的错，实际只是目录没建。
+        parent = os.path.dirname(os.path.abspath(path))
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError as e:
+            self._lock_failure = f"cannot create socket dir {parent}: {e}"
+            return False
+        fd = None
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as e:
+            self._lock_failure = f"cannot open instance lock {path}: {e}"
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            if e.errno in (errno.EACCES, errno.EAGAIN):
+                self._lock_failure = "another instance holds the lock"
+            else:
+                self._lock_failure = f"cannot lock {path}: {e}"
+            return False
+        self._instance_lock_fd = fd
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, str(os.getpid()).encode())
+        except Exception:
+            pass
+        return True
+
+    def _health_loop(self):
+        """stdio 上游每 30 秒 ping 一次；失败交给 restart_async，不阻塞工具调用。"""
+        while True:
+            time.sleep(30)
+            for u in list(self.upstreams):
+                self._health_check_upstream(u)
+
+    def _health_check_upstream(self, u):
+        """对单个 stdio 上游做一轮健康探测。
+
+        两条硬约束（2026-12-05 审查）：
+        - 上游正在跑长任务时事件循环可能被占满，ping 超时不代表上游死了；
+          这种轮次直接跳过，绝不重启（重启会打断在途调用）。
+        - 有些上游没有 ping 方法（JSON-RPC -32601 方法未找到）。_rpc 把任何
+          error 响应都抛成异常，所以旧实现里「忽略不支持 ping」的分支写在
+          异常之后根本不可达，不支持 ping 的上游会被反复重启。
+          现在按错误码区分：-32601 标记后永久不再探测。
+        """
+        if not u.enabled or not u.ready or u.remote_rpc is not None:
+            return
+        if not getattr(u, "ping_supported", True):
+            return
+        if u.proc is None or u.proc.poll() is not None:
+            u.ready = False
+            u.restart_async("process exited")
+            return
+        if u.busy:
+            return
+        try:
+            u._rpc("ping", {}, timeout=10)
+        except UpstreamError as e:
+            if getattr(e, "code", None) == -32601:
+                u.ping_supported = False
+                self.logger.log(f"upstream {u.name} does not support ping; "
+                                "health check disabled for it")
+                return
+            self.logger.log(f"upstream {u.name} ping failed: {type(e).__name__}")
+            if u.busy:
+                self.logger.log(f"upstream {u.name} ping failed while busy; "
+                                "not restarting")
+                return
+            u.ready = False
+            u.restart_async("ping failed")
+            return
+        except Exception as e:
+            self.logger.log(f"upstream {u.name} ping failed: {type(e).__name__}")
+            if u.busy:
+                self.logger.log(f"upstream {u.name} ping failed while busy; "
+                                "not restarting")
+                return
+            u.ready = False
+            u.restart_async("ping failed")
+
     def start(self):
+        if not self._acquire_instance_lock():
+            reason = (getattr(self, "_lock_failure", "")
+                      or "another instance holds the lock")
+            self.logger.log(f"instance lock {self.sock_path}.lock not acquired: "
+                            f"{reason}; exiting")
+            if reason.startswith("another instance"):
+                print(f"another hub instance is running for {self.sock_path}",
+                      file=sys.stderr)
+            else:
+                print(f"cannot start hub for {self.sock_path}: {reason}",
+                      file=sys.stderr)
+            sys.exit(1)
         self.logger.log(f"server start pid={os.getpid()} socket={self.sock_path} version={VERSION} "
                         f"upstreams={len(self.upstreams)} process_tools="
                         f"{'on' if self.proc_routes else 'off'}")
@@ -3814,6 +4173,7 @@ class AioServer:
         total = len(self.tools_list())
         ready = sum(1 for u in self.upstreams if u.ready)
         self.logger.log(f"server ready upstreams={ready}/{len(self.upstreams)} tools={total}")
+        threading.Thread(target=self._health_loop, daemon=True).start()
         try:
             while True:
                 time.sleep(3600)

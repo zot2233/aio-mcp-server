@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Regression contract: sidebar is fixed visible, no collapse toggle.
 
-2026-12-05: 收起侧栏功能移除——侧栏固定展开，顶部只保留返回/主页两颗原生
-toolbar 项；系统 sidebar toggle 在窗口层隐藏，不参与布局与全屏逻辑。
+2026-12-05: 收起侧栏功能移除——侧栏固定展开，系统 sidebar toggle 在窗口层隐藏。
+2026-12-06: 返回/主页移到侧栏顶部，详情列不再用全局 toolbar 占位。
 """
 from pathlib import Path
 import unittest
@@ -20,14 +20,28 @@ class SidebarContractTests(unittest.TestCase):
         self.assertNotIn("private var sidebarVisibility", self.text)
 
     def test_sidebar_toggle_is_removed(self):
-        self.assertIn("SidebarToggleRemover", self.text)
-        self.assertIn("com.apple.SwiftUI.navigationSplitView.toggleSidebar", self.text)
-        self.assertIn("NSToolbar.willAddItemNotification", self.text)
-        self.assertIn("DispatchQueue.main.async { self?.removeIfNeeded() }", self.text)
+        # 2026-12-06：改用纯 SwiftUI 的 toolbar(removing:) 去掉系统侧栏开关。
+        self.assertIn(".toolbar(removing: .sidebarToggle)", self.text)
+        self.assertNotIn("SidebarToggleRemover", self.text)
+        self.assertNotIn("com.apple.SwiftUI.navigationSplitView.toggleSidebar", self.text)
         self.assertNotIn("aio.toolbar.sidebar", self.text)
 
-    def test_back_home_are_native_toolbar_items(self):
-        self.assertIn("ToolbarItem(placement: .navigation)", self.text)
+    def test_back_home_live_in_sidebar_not_detail_toolbar(self):
+        start = self.text.index("private var sidebar: some View {")
+        end = self.text.index("/// 侧栏导航圆钮", start)
+        sidebar = self.text[start:end]
+        self.assertIn('identifier: "aio.toolbar.back"', sidebar)
+        self.assertIn('identifier: "aio.toolbar.home"', sidebar)
+        self.assertIn("{ goBack() }", sidebar)
+        self.assertIn("navHistory.removeAll()", sidebar)
+        self.assertNotIn(".toolbar {", self.text)
+        # 2026-12-06：取消 NavigationStack 的 push/pop，MCP→首页与 MCP↔MCP 同款（瞬时复原）。
+        self.assertNotIn("NavigationStack {", self.text)
+        self.assertNotIn("navigationDestination(isPresented:", self.text)
+        self.assertIn("let isHome = (selected ?? HomeKey.id) == HomeKey.id", self.text)
+        self.assertIn(".allowsHitTesting(isHome)", self.text)
+        self.assertNotIn(".toolbar(.hidden)", self.text)
+        self.assertNotIn("for: .navigationBar", self.text)
         self.assertNotIn("SidebarOverlayToggle", self.text)
         self.assertNotIn(".sharedBackgroundVisibility(.hidden)", self.text)
 
@@ -44,10 +58,21 @@ class SidebarContractTests(unittest.TestCase):
     def test_mode_uses_animated_liquid_glass_segment(self):
         self.assertIn("private struct GlassSegmented: View", self.text)
         self.assertIn("matchedGeometryEffect(id: \"mode-selection\", in: selectionGlass)", self.text)
-        self.assertIn("withAnimation(.snappy(duration: 0.3, extraBounce: 0.06))", self.text)
+        self.assertIn("withAnimation(Motion.spring(duration: 0.34, bounce: 0.24))", self.text)
+        # 2026-12-06 用户令：界面动画统一 0.9× 播放（时长 ÷ 0.9），曲线与关键帧不变。
+        self.assertIn("enum Motion", self.text)
+        self.assertIn("static let speed: Double = 0.9", self.text)
+        self.assertIn("base / speed", self.text)
+        self.assertIn("Motion.smooth(0.22)", self.text)
+        self.assertIn("Motion.easeInOut(0.15)", self.text)
+        self.assertIn("Motion.easeOut(0.26)", self.text)
+        self.assertIn("delay(Motion.scaled(0.05))", self.text)
+        # 窗口全屏/最小化切换独立守 150–250ms，不套 0.9× 界面倍速。
+        self.assertIn("WindowLayout.frameAnimationDuration(", self.text)
+        self.assertNotIn("Motion.frame", self.text)
         self.assertIn(".glassEffect(.regular.interactive(), in: Capsule(style: .continuous))", self.text)
         # 失焦时选中段必须退成灰色。
-        self.assertIn("activeState == .key ? Brand.blue : Color.gray.opacity(0.55)", self.text)
+        self.assertIn(".tint(activeState == .key ? Brand.blue : Color.gray)", self.text)
         self.assertNotIn("Picker(T(\"policy.mode\"), selection: userSelection)", self.text)
         self.assertNotIn("NSSegmentedControl(labels:", self.text)
 
@@ -78,13 +103,49 @@ class SidebarContractTests(unittest.TestCase):
         self.assertIn("windowWillEnterFullScreen", self.text)
         self.assertIn("setMinimumConstraintsActive(false, window: window)", self.text)
         self.assertIn("NSWindow.willEnterFullScreenNotification", self.text)
-        self.assertIn("DispatchQueue.main.asyncAfter(deadline: .now() + 0.45)", self.text)
+        # 退出全屏只恢复约束，不再追加第二次回缩，避免两段式动画。
+        self.assertIn("windowDidExitFullScreen", self.text)
+        self.assertIn("restoreMinimumConstraintsIfNeeded(window)", self.text)
+        self.assertNotIn("scheduleReset(requireUntiled: false", self.text)
         self.assertIn("!Self.windowIsResizing", self.text)
+
+    def test_window_fallback_to_minimum_actually_interpolates(self):
+        # 回落到最小尺寸必须走 setFrame（连续插值），不能用 setContentSize。
+        # 实测（同一窗口、on-screen、同样 0.32s 动画上下文）：
+        #   setContentSize：60 次采样只有 2 个不同高度，单帧直跳 545pt → 硬跳；
+        #   setFrame      ：60 次采样 27 个不同高度，帧间最大 55pt → 连续过渡。
+        self.assertIn("private func animateToMinimumSize(_ window: NSWindow)", self.text)
+        self.assertIn("window.animator().setFrame(target, display: true)", self.text)
+        self.assertNotIn("window.animator().setContentSize(", self.text)
+        # 目标 frame 以中心为锚：四边同时内收，不再顶左固定、只收右下。
+        self.assertIn("WindowLayout.centeredFrame(in: frame, targetSize: targetSize)", self.text)
+        self.assertNotIn("y: frame.maxY - newHeight", self.text)
+        # 单一动画事务统一时长与曲线；各边位移不同，但起止时间一致。
+        # 2026-12-06：时长改为按位移在 150–250ms 间自适应，连续触发以代次丢弃旧回调。
+        self.assertIn("NSAnimationContext.runAnimationGroup { ctx in", self.text)
+        self.assertIn("let duration = WindowLayout.frameAnimationDuration(", self.text)
+        self.assertIn("ctx.duration = duration", self.text)
+        self.assertIn("guard let window, !window.styleMask.contains(.fullScreen) else { return }", self.text)
+        self.assertIn("ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)", self.text)
+        self.assertIn("RefreshGate.pause(duration + 0.15)", self.text)
+        self.assertIn("self.frameAnimationGeneration == generation", self.text)
+        # 连续快速触发：clickCount 会累加到 4、6…，只看 == 2 会丢后续双击。
+        self.assertIn("event.clickCount % 2 == 0", self.text)
+        # 在飞期间再触发，以在飞目标作为逻辑当前帧，保证奇偶次切换方向正确。
+        self.assertIn("current: frameAnimationTarget ?? window.frame", self.text)
+        # 半屏拉出偶发不回落 + 卡顿：拖动开始即作废在飞动画，等系统收尾后再回落。
+        self.assertIn("windowWillStartLiveResize", self.text)
+        self.assertIn("invalidateFrameAnimation()", self.text)
+        self.assertIn(".now() + 0.22", self.text)
+        self.assertNotIn("scheduleReset(requireUntiled: true, delay: 0.25)", self.text)
 
     def test_call_table_header_and_rows_share_columns(self):
         self.assertIn("let ratios: [CGFloat] = [0.29, 0.22, 0.09, 0.10, 0.18, 0.12]", self.text)
-        self.assertIn("Text(T(\"col.result\")).frame(width: cols.result, alignment: .leading)", self.text)
-        self.assertIn("Text(T(\"col.time\")).frame(width: cols.time, alignment: .leading)", self.text)
+        # 列头统一「标题 + 冒号」，且与数据行共用同一组比例列。
+        self.assertIn('Text(T("col.result") + T("label_colon"))', self.text)
+        self.assertIn('Text(T("col.time") + T("label_colon"))', self.text)
+        self.assertIn(".frame(width: cols.result, alignment: .leading)", self.text)
+        self.assertIn(".frame(width: cols.time, alignment: .leading)", self.text)
         self.assertIn(".frame(width: columns.client, alignment: .leading)", self.text)
 
     def test_ide_icon_keys_are_registered_and_bundled(self):
@@ -92,17 +153,25 @@ class SidebarContractTests(unittest.TestCase):
                     "minimax", "zcode", "t3code", "doubao", "qwen", "xcode"):
             self.assertTrue((ROOT / "gui" / "Resources" / f"ide-{key}.png").is_file(),
                             f"missing ide-{key}.png")
-        self.assertIn('"qodercn": loadBundledPNG("ide-qodercn")', self.text)
-        self.assertIn('"qoder": loadBundledPNG("ide-qoder-intl")', self.text)
-        self.assertIn('"qwen": loadBundledPNG("ide-qwen")', self.text)
-        self.assertIn('"xcode": loadBundledPNG("ide-xcode")', self.text)
+            # 图标本体裁边版：运行时按 -trim 加载，缺失会回退成更小的原图。
+            self.assertTrue((ROOT / "gui" / "Resources" / f"ide-{key}-trim.png").is_file(),
+                            f"missing ide-{key}-trim.png")
+        self.assertIn('"qodercn": loadBundledPNG("ide-qodercn-trim")', self.text)
+        self.assertIn('"qoder": loadBundledPNG("ide-qoder-trim")', self.text)
+        self.assertIn('"qwen": loadBundledPNG("ide-qwen-trim")', self.text)
+        self.assertIn('"xcode": loadBundledPNG("ide-xcode-trim")', self.text)
+        # 夜间版同样走裁边资源。
+        self.assertIn('loadBundledPNG("ide-trae-dark-trim")', self.text)
         build = (ROOT / "build_gui.sh").read_text(encoding="utf-8")
         # 通配符复制：新增 ide-*.png 不再需要手工维护清单。
         self.assertIn("for f in gui/Resources/ide-*.png; do", build)
+        self.assertIn('for f in gui/Resources/*-dark.png; do', build)
 
     def test_menubar_icon_is_template_and_has_menu(self):
         app = (ROOT / "gui" / "AIOMCPManagerApp.swift").read_text(encoding="utf-8")
+        # 2026-12-06：MenuBarExtra 在 macOS 27 会给标签套白色底，回退 NSStatusItem 透明模板图。
         self.assertIn("NSStatusBar.system.statusItem", app)
+        self.assertNotIn("MenuBarExtra {", app)
         # 菜单栏图标必须由 App 图标同源矢量渲染成单色模板，不再手画近似形状。
         self.assertIn("ImageRenderer(content: AIOMMark(size: 18, monochrome: true))", app)
         self.assertIn("image.isTemplate = true", app)

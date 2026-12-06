@@ -31,7 +31,6 @@ enum ClientCatalogTestMain {
             ("Harness AI", "harness"),
             ("Kilo Code", "kilo"),
             ("kimi-code", "kimi"),
-            ("local-runtime", "x-local-runtime"),
             ("QwenWorkCN", "qwen"),
             ("Xcode", "xcode"),
         ]
@@ -46,10 +45,19 @@ enum ClientCatalogTestMain {
                       "aio-mcp-manager", "verify-client",
                       "quest-mcp-adaptor", "mcp-proxy", "claude-code-bridge",
                       "qoder-title-hook", "executor-mcp", "unknown",
-                      "Terminal", "iTerm2", "Warp", "wezterm"]
+                      "Terminal", "iTerm2", "Warp", "wezterm",
+                      // 白名单外：脚本名、代理名、未收录产品一律不进下游面板。
+                      "local-runtime", "retry2", "probe-all",
+                      "traefik", "Customized Client", "Cambridge AI"]
         for raw in hidden {
             check(!ClientCatalog.isVisibleDownstream(raw), "hidden: \(raw)")
         }
+
+        // 白名单只按整词匹配：短品牌词不能命中更长的单词。
+        check(ClientCatalog.match("traefik") == nil, "traefik is not Trae")
+        check(ClientCatalog.match("WorkBuddy")?.key == ClientCatalog.match("work_buddy")?.key,
+              "WorkBuddy 与 work_buddy 归一到同一 key")
+        check(ClientCatalog.match("TypeScript") == nil, "TypeScript is not a client")
 
         check(ClientCatalog.isInfrastructureClient("quest-mcp-adaptor"),
               "adaptor is infrastructure")
@@ -89,25 +97,95 @@ enum ClientCatalogTestMain {
         let history = [ide("doubao", now - 60), ide("t3code", now - 120),
                        ide("zcode", now - 180), ide("minimax", now - 240),
                        ide("old", now - 10_000)]
-        let onlyRecent = DownstreamVisibility.topThree(
+        let onlyRecent = DownstreamVisibility.topVisible(
             history: history, presence: [], now: now,
             onlineWindow: 300, hideWindow: 1800)
-        check(onlyRecent.count == 3, "top three history count")
-        check(onlyRecent.map(\.key) == ["doubao", "t3code", "zcode"],
-              "top three order: \(onlyRecent.map(\.key))")
+        check(onlyRecent.count == 4, "four recent history items kept under the six-icon cap")
+        check(onlyRecent.map(\.key) == ["doubao", "t3code", "zcode", "minimax"],
+              "recent order: \(onlyRecent.map(\.key))")
+        check(onlyRecent.allSatisfy { $0.lastCall > now - 1800 },
+              "clients past the offline threshold are excluded")
 
-        let withTrae = DownstreamVisibility.topThree(
+        let withTrae = DownstreamVisibility.topVisible(
             history: history,
             presence: [DownstreamPresence(key: "trae", name: "Trae", initializedAt: now - 7200)],
             now: now, onlineWindow: 300, hideWindow: 1800)
-        check(withTrae.count == 3, "presence also capped at three")
+        check(withTrae.count == 5, "presence plus recent history stays under the cap")
         check(withTrae.first?.key == "trae" && withTrae.first?.present == true,
               "current Trae connection stays first despite old handshake")
-        check(!withTrae.contains(where: { $0.key == "minimax" }),
-              "fourth recent history item hidden when current connection occupies slot")
+        check(withTrae.contains(where: { $0.key == "minimax" }),
+              "fourth recent history item is kept now that the cap is six")
+
+        let many = (0..<8).map { ide("c\($0)", now - Double($0 + 1) * 10) }
+        let capped = DownstreamVisibility.topVisible(
+            history: many, presence: [], now: now,
+            onlineWindow: 300, hideWindow: 1800)
+        check(capped.count == 6, "icon list never exceeds six entries")
+        check(capped.map(\.key) == ["c0", "c1", "c2", "c3", "c4", "c5"],
+              "cap keeps the six most recent clients")
+
+        let toolHistory = [DownstreamIDE(key: "trae", name: "Trae", upstreams: ["github"],
+                                         lastCall: now - 30, latestTool: "mcp_github_search")]
+        let mergedTool = DownstreamVisibility.topVisible(
+            history: toolHistory,
+            presence: [DownstreamPresence(key: "trae", name: "Trae", initializedAt: now)],
+            now: now, onlineWindow: 300, hideWindow: 1800).first
+        check(mergedTool?.latestTool == "mcp_github_search",
+              "presence merge preserves the latest tool name")
+
+        let staleOnline = DownstreamIDE(key: "minimax", name: "MiniMax",
+                                        upstreams: ["github"], lastCall: now - 7200,
+                                        latestTool: "session_hub_post_handoff")
+        let mergedStale = DownstreamVisibility.topVisible(
+            history: [staleOnline],
+            presence: [DownstreamPresence(key: "minimax", name: "MiniMax", initializedAt: now - 7000)],
+            now: now, onlineWindow: 300, hideWindow: 1800).first
+        check(mergedStale?.present == true,
+              "online client remains visible after the call-history hide window")
+        check(mergedStale?.latestTool == "session_hub_post_handoff",
+              "stale-but-online client keeps its latest tool through presence merge")
+        check(mergedStale?.upstreams == ["github"],
+              "stale-but-online client keeps its upstream links")
+
+        // 两个都在线：有调用记录的必须排在「只连上、没调用」之前，
+        // 否则空壳卡片会占据首位（用户反馈的「不在线的排在在线前面」）。
+        let emptyOnline = DownstreamIDE(key: "qoder", name: "Qoder", upstreams: [],
+                                        lastCall: now, present: true)
+        let activeOnline = DownstreamIDE(key: "trae", name: "Trae", upstreams: ["github"],
+                                         lastCall: now - 60, latestTool: "python3_run",
+                                         recentTools: ["python3_run"], present: true)
+        let ordered = DownstreamVisibility.topVisible(
+            history: [emptyOnline, activeOnline], presence: [],
+            now: now, onlineWindow: 300, hideWindow: 1800)
+        check(ordered.map(\.key) == ["trae", "qoder"],
+              "online client with call history precedes connected-but-silent client")
+
+        let recent = DownstreamToolHistory.recentTools(["alpha": 10, "beta": 30, "gamma": 20])
+        check(recent == ["beta", "gamma"], "recent tools are sorted by last call and capped at two")
+        let tied = DownstreamToolHistory.recentTools(["z": 10, "a": 10, "m": 10])
+        check(tied == ["a", "m"], "equal timestamps use stable tool-name order")
+        check(ToolListLimit.visible(Array(0..<46), count: ToolListLimit.initialCount) == [0, 1, 2, 3, 4],
+              "large tool catalog initially creates only five rows")
+        check(ToolListLimit.nextCount(current: 5, total: 46) == 15,
+              "scrolling appends one page without a button")
+        check(ToolListLimit.nextCount(current: 45, total: 46) == 46,
+              "final page clamps to the remaining tools")
+        check(ToolListLimit.visible(Array(0..<3), count: ToolListLimit.initialCount) == [0, 1, 2],
+              "small catalog is not truncated")
+
+        // 优先级统一 1..5；旧 10..100 刻度按比例映射且保持排序含义。
+        check(PriorityScale.normalized(1) == 1 && PriorityScale.normalized(5) == 5,
+              "priority keeps the 1..5 scale")
+        check(PriorityScale.normalized(10) == 1, "legacy 10 maps to highest priority 1")
+        check(PriorityScale.normalized(40) == 2 && PriorityScale.normalized(50) == 3,
+              "legacy mid values map proportionally")
+        check(PriorityScale.normalized(70) == 4 && PriorityScale.normalized(100) == 5,
+              "legacy 100 maps to lowest priority 5")
+        check(PriorityScale.normalized(0) == 1 && PriorityScale.normalized(-3) == 1,
+              "out-of-range low clamps to 1")
 
         if failures == 0 {
-            print("PASS client catalog: \(visibleCases.count) visible cases, \(hidden.count) hidden cases, identity/top3 cases")
+            print("PASS client catalog: \(visibleCases.count) visible cases, \(hidden.count) hidden cases, identity/top3/recent-tools/tool-limit cases")
         }
         exit(failures == 0 ? 0 : 1)
     }
