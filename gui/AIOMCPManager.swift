@@ -641,12 +641,6 @@ enum Health {
         return false
     }
 
-    static func isDown(_ e: LogEvent) -> Bool {
-        guard e.event == "log", let msg = e.msg else { return false }
-        return msg.contains("start fail") || msg.contains("reader exit")
-            || msg.contains("restart scheduled") || msg.contains("unreachable")
-    }
-
     static func isWarn(_ e: LogEvent) -> Bool {
         e.level == "warn"
     }
@@ -659,7 +653,6 @@ enum Health {
         let recent = logs.filter { $0.epoch > 0 && now - $0.epoch <= recentWindow }
 
         let errorLogs = recent.filter(isError)
-        let downLogs = recent.filter(isDown)
         let warnLogs = recent.filter(isWarn)
         let notReady = status.upstreams.filter { $0.enabled && !$0.ready }
         let queued = status.upstreams.reduce(0) { $0 + $1.qlen } + (status.process_qlen ?? 0)
@@ -688,10 +681,9 @@ enum Health {
             consecutiveFailures = perTool.values.max() ?? 0
         }
 
+        // 2026-12-07 用户拍板 B 案：健康点只看实时就绪与现有故障信号，
+        // 不再用近 30 分钟掉线日志染色——上游被重启后已恢复就不该继续红。
         var red: [String] = []
-        if !downLogs.isEmpty {
-            red.append(T("health.reason.down", downLogs.count))
-        }
         if !notReady.isEmpty {
             let names = notReady.map(\.displayLabel).joined(separator: T("list.sep"))
             red.append(T("health.reason.not_ready", notReady.count, names))
@@ -715,10 +707,9 @@ enum Health {
         if !red.isEmpty {
             return HubHealth(level: .error, reasons: red + yellow)
         }
-        if !yellow.isEmpty {
-            return HubHealth(level: .warn, reasons: yellow)
-        }
-        return HubHealth(level: .ok, reasons: [])
+        // 2026-12-07：颜色只由真实故障决定；队列/运行中/近 30 分钟 warn 与
+        // 工具级错误仍写入 reasons（悬停说明可见），但不再把点染黄。
+        return HubHealth(level: .ok, reasons: yellow)
     }
 }
 
