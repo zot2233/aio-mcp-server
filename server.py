@@ -2956,6 +2956,244 @@ class AioServer:
                     if j.finished_at and now - j.finished_at > 600:
                         TASKS.pop(tk, None)
 
+    # ---------- 使用说明与契约（Agent 可读） ----------
+    USAGE_URI = "aio://usage"
+    SCHEMA_URI = "aio://schema"
+
+    def usage_instructions(self):
+        """initialize.result.instructions：给 Agent 的最短上手说明。"""
+        return (
+            "AIO MCP 是本机 MCP 聚合网关：一个入口汇聚多个上游（stdio / HTTP-SSE / "
+            "本机进程工具），统一调度、排队、日志与 OAuth。\n"
+            "1) 工具名以 tools/list 为准（可能带前缀或别名），不要猜名字。\n"
+            "2) 原生管理工具四个：aio_queue_stats（各上游就绪/排队模式/并发/分位耗时）、"
+            "aio_task_status(ticket)、aio_task_result(ticket, offset, limit)、"
+            "aio_cancel(ticket，仅排队中可取消)。\n"
+            "3) 调用返回 pending / timeout_pending 时不要重发：记下 ticket，用 "
+            "aio_task_result 补取；tools/call 文本预览截断到 1200 字符，完整结果同样走 "
+            "aio_task_result。\n"
+            "4) 排队语义：off 不按上游排队（仍受全局并发约束）、fifo 严格串行、"
+            "limit N 最多 N 并发；数字越小优先级越高，只在已排队任务之间仲裁；"
+            f"当前全局并发上限 {self.limits.global_max}。\n"
+            "5) 错误信封在 result.structuredContent.error：code / severity / rule / "
+            "message / tool / upstream / cause / retryable / suggestion / log.ref；"
+            "只有 retryable=true 才重试。\n"
+            "完整说明与机器可读契约：resources/list → aio://usage（Markdown）、"
+            "aio://schema（JSON，含在役上游与原生工具 inputSchema）。"
+        )
+
+    def resources_list(self):
+        """resources/list：暴露给 Agent 的使用说明与契约。"""
+        return [
+            {"uri": self.USAGE_URI,
+             "name": "AIO MCP 使用说明",
+             "description": "给 Agent 的完整使用说明（Markdown）：连接与身份、工具目录、"
+                            "原生管理工具、调用生命周期、队列语义、结果截断、错误信封、"
+                            "排障顺序与在役快照。",
+             "mimeType": "text/markdown"},
+            {"uri": self.SCHEMA_URI,
+             "name": "AIO MCP 使用契约（JSON）",
+             "description": "机器可读契约：原生工具 inputSchema、队列模型、ticket 状态、"
+                            "错误码、在役上游与并发上限。",
+             "mimeType": "application/json"},
+        ]
+
+    def resources_read(self, params):
+        """resources/read：按 uri 返回说明或契约；未知 uri 抛 ValueError（→ -32602）。"""
+        uri = (params or {}).get("uri")
+        if uri == self.USAGE_URI:
+            return {"contents": [{"uri": uri, "mimeType": "text/markdown",
+                                  "text": self.usage_guide()}]}
+        if uri == self.SCHEMA_URI:
+            return {"contents": [{"uri": uri, "mimeType": "application/json",
+                                  "text": json.dumps(self.usage_schema(),
+                                                     ensure_ascii=False, indent=2)}]}
+        raise ValueError(f"unknown resource uri: {uri}")
+
+    def usage_guide(self):
+        """aio://usage：完整使用说明（Markdown，末尾带在役快照）。"""
+        rows = []
+        for u in self.upstreams:
+            state = "就绪" if u.ready else ("曾就绪" if u.ever_ready else "未就绪")
+            rows.append(
+                f"| {u.name} | {'启用' if u.enabled else '停用'} | {state} | "
+                f"{u.queue_mode} | {u.max_concurrency} | {u.queue_priority} | "
+                f"{float(u.queue_timeout):.0f}s | {len(u.routes)} | "
+                f"{len(u.waiting)} | {len(u.active_jobs)} |")
+        ups = "\n".join(rows) or "| （无上游） | - | - | - | - | - | - | - | - | - |"
+        native = "\n".join(
+            "- {}：{}（inputSchema：{}）".format(
+                t["name"], t.get("description", ""),
+                json.dumps(t.get("inputSchema") or {}, ensure_ascii=False))
+            for t in self.admin_tools())
+        disabled = ", ".join(sorted(self.disabled_tools)) or "无"
+        parts = [
+            "# AIO MCP 使用说明（Agent 可读）",
+            "",
+            "AIO MCP 是本机 MCP 聚合网关：一个入口汇聚多个上游（stdio / HTTP-SSE / 本机进程工具），"
+            "统一做调度、排队、日志与 OAuth。",
+            "链路：IDE / Agent → shim（stdio）→ Unix socket → 中枢 server.py → 三类上游。",
+            "机器可读契约见资源 aio://schema（JSON，含在役上游与原生工具 inputSchema）。",
+            "",
+            "## 1. 连接与身份",
+            "- Unix：默认 ~/.config/aisandbox/aio-mcp/server.sock；目录与 socket 权限加内核 peer UID 校验；"
+            "同 UID 进程可调用 admin/*。",
+            "- HTTP：可选入口使用共享 Bearer Token，不区分具体调用者；不要暴露到非 loopback 网络。",
+            "- clientInfo.name / version 只是调用方自报标签，用于展示与统计；params.actor 不是可信身份。",
+            f"- 在役 socket：{self.sock_path}",
+            f"- 在役日志：{self.logger._path()}",
+            "",
+            "## 2. 工具目录",
+            "- 工具名以 tools/list 为准：中枢合并各上游工具，重名时生成稳定前缀或别名，不要猜名字。",
+            "- 被关闭的工具、已停用或从未就绪的上游不出现在 tools/list；admin/* 仍能看到全部。",
+            f"- 当前对外工具数：{len(self.tools_list())}；被关闭的工具：{disabled}",
+            "",
+            "## 3. 原生管理工具（始终可用）",
+            native,
+            "",
+            "## 4. 一次调用的生命周期",
+            "1. tools/call 经路由找到上游或进程工具。",
+            "2. 调度器按全局上限、上游模式、工具上限、互斥组与优先级决定立即执行或排队。",
+            "3. 排队或硬超时的调用返回 isError=true，structuredContent 带 ok=false、state 与 ticket："
+            "不要重发，记下 ticket。",
+            "4. 终态（done / error）后用 aio_task_result(ticket) 取完整结果。",
+            "5. 超时任务可能进入 timeout_pending：硬超时只代表本次等待结束，不代表上游已取消，"
+            "迟到结果由 aio_task_result 补取。",
+            "6. aio_cancel(ticket) 只能取消仍在排队的任务；已在执行的不可取消；"
+            "notifications/cancelled 按 requestId 只撤排队中的请求。",
+            "",
+            "## 5. 队列与并发",
+            "- off：不按上游排队，仍受全局并发约束。",
+            "- fifo：该上游严格串行。",
+            "- limit：该上游最多 N 个并发；limit 1 与 fifo 的并发效果相同。",
+            "- 数字越小优先级越高；只在已排队任务之间仲裁，不抢先于空闲槽位。",
+            f"- 全局并发上限当前为 {self.limits.global_max}；上游与工具上限不得高于全局，超出自动钳到全局值。",
+            "- 等待队列没有长度上限：提交很多但不执行仍会占用任务对象与内存。",
+            "",
+            "## 6. 结果与截断",
+            "- tools/call 的 result.content 文本是预览：完成态的结果 JSON 预览截断到 1200 字符，"
+            "并显式提示用 aio_task_result 取完整结果。",
+            "- aio_task_result(ticket, offset, limit)：不截断，可按字符偏移分段；"
+            "structuredContent 含 total_chars、offset、returned_chars、more、next_offset。",
+            "- 成功与失败都会带 structuredContent；失败时 structuredContent.error 是统一错误信封。",
+            "",
+            "## 7. 错误信封",
+            "字段：code、severity、rule、message、tool、upstream、client_name、client_version、cause、"
+            "raw、ts、trace_id、log（path / line / ref）、retryable、suggestion。",
+            "处理：只有 retryable=true 才原样重试；否则按 suggestion 处理，并用 log.ref 定位 JSONL 行。",
+            "工具错误码：INTERNAL_ERROR、INVALID_PARAMS、UNKNOWN_TOOL、UPSTREAM_DISABLED、"
+            "UPSTREAM_NOT_READY、UPSTREAM_DOWN、UPSTREAM_ERROR、AUTH_INVALID、MUTEX_BUSY、"
+            "CANCELLED、PROCESS_ERROR。",
+            "JSON-RPC 错误码：-32600 请求非法；-32601 方法不支持；-32602 params 不是对象或资源 uri 未知；"
+            "-32603 tools/call 内部异常；-32000 admin/* 异常或 HTTP 等待超时（error.data.ticket 仍可补取）。",
+            "",
+            "## 8. 排障顺序",
+            "先确认是 GUI 连不上、shim 连不上，还是某个上游未就绪；再看 admin/status、admin/tools "
+            "和同一 ticket 的 JSONL。socket 文件存在不代表服务可连接，崩溃后可能留下失效 socket。",
+            "",
+            "## 9. 在役快照",
+            f"全局并发上限：{self.limits.global_max}",
+            "",
+            "| 上游 | 开关 | 状态 | 排队模式 | 最大并发 | 优先级 | 超时 | 工具数 | 排队中 | 执行中 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            ups,
+            "",
+            f"进程工具：enabled={bool(self.proc_routes)} count={len(self.proc_routes)}",
+        ]
+        return "\n".join(parts)
+
+    def usage_schema(self):
+        """aio://schema：机器可读契约，按在役状态实时生成。"""
+        ups = []
+        for u in self.upstreams:
+            latency = {}
+            for tool, d in u.durations.items():
+                if d:
+                    latency[tool] = {"p50": round(u.quantile_for(tool, 0.50)[0], 2),
+                                     "p95": round(u.quantile_for(tool, 0.95)[0], 2),
+                                     "n": len(d)}
+            ups.append({
+                "name": u.name,
+                "enabled": bool(u.enabled),
+                "ready": bool(u.ready),
+                "ever_ready": bool(u.ever_ready),
+                "queue": {"mode": u.queue_mode,
+                          "max_concurrency": u.max_concurrency,
+                          "priority": u.queue_priority,
+                          "timeout_sec": round(float(u.queue_timeout), 3)},
+                "tools": len(u.routes),
+                "queued": len(u.waiting),
+                "active": len(u.active_jobs),
+                "latency": latency,
+            })
+        return {
+            "schema_version": 1,
+            "server": {"name": "aio-mcp-server", "version": VERSION,
+                       "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
+                       "socket": self.sock_path,
+                       "log": self.logger._path()},
+            "capabilities": {"tools": {"listChanged": False},
+                             "resources": {"listChanged": False, "subscribe": False}},
+            "resources": self.resources_list(),
+            "native_tools": self.admin_tools(),
+            "tool_catalog": {
+                "total": len(self.tools_list()),
+                "disabled": sorted(self.disabled_tools),
+                "note": "工具名以 tools/list 为准；重名时分配稳定前缀或别名；"
+                        "被关闭的工具与停用/未就绪上游不出现在 tools/list，admin/* 可见全部。",
+            },
+            "queue_model": {
+                "modes": {"off": "不按上游排队，仍受全局并发约束",
+                          "fifo": "该上游严格串行",
+                          "limit": "该上游最多 N 个并发；limit 1 与 fifo 并发效果相同"},
+                "priority": "数字越小优先级越高；只在已排队任务之间仲裁，不抢先于空闲槽位",
+                "global_max_concurrency": self.limits.global_max,
+                "clamp": "上游与工具上限不得高于全局上限，超出自动钳到全局值",
+                "waiting_queue": "等待队列没有长度上限，提交很多但不执行仍占任务对象与内存",
+            },
+            "ticket": {
+                "states": ["queued", "running", "done", "error", "timeout_pending"],
+                "pending": "排队或硬超时的调用返回 isError=true，structuredContent 带 ok=false、"
+                           "state 与 ticket；不要重发，用 aio_task_result(ticket) 取完整结果",
+                "cancel": "aio_cancel(ticket) 只能取消仍在排队的任务；已在执行的不可取消",
+                "timeout_pending": "硬超时只代表本次等待结束，不代表上游已取消；"
+                                   "迟到结果由 aio_task_result 补取",
+                "late_result": "aio_task_result 会先补取读线程暂存的迟到响应，补到即回填为 done 或 error",
+            },
+            "results": {
+                "tools_call": "result.content[].text 是预览；完成态的结果 JSON 预览截断到 1200 字符",
+                "full_result": "aio_task_result(ticket, offset, limit) 不截断、可分段；"
+                               "structuredContent 含 total_chars / offset / returned_chars / more / next_offset",
+                "structured_content": "成功与失败都带 structuredContent；"
+                                      "失败时 structuredContent.error 是统一错误信封",
+            },
+            "errors": {
+                "envelope_fields": ["code", "severity", "rule", "message", "tool", "upstream",
+                                    "client_name", "client_version", "cause", "raw", "ts",
+                                    "trace_id", "log", "retryable", "suggestion"],
+                "codes": ["INTERNAL_ERROR", "INVALID_PARAMS", "UNKNOWN_TOOL", "UPSTREAM_DISABLED",
+                          "UPSTREAM_NOT_READY", "UPSTREAM_DOWN", "UPSTREAM_ERROR", "AUTH_INVALID",
+                          "MUTEX_BUSY", "CANCELLED", "PROCESS_ERROR"],
+                "jsonrpc_codes": {"-32600": "invalid request / invalid request method",
+                                  "-32601": "unsupported method",
+                                  "-32602": "params 不是对象，或 resources/read 的 uri 未知",
+                                  "-32603": "tools/call 内部异常",
+                                  "-32000": "admin/* 异常或 HTTP 等待超时（error.data.ticket 仍可补取）"},
+                "retry": "只有 retryable=true 才原样重试；否则按 suggestion 处理，并用 log.ref 定位 JSONL 行",
+            },
+            "trust_boundary": {
+                "unix": "目录与 socket 权限加内核 peer UID 校验；同 UID 进程可调用 admin/*",
+                "http": "可选 HTTP 入口使用共享 Bearer Token，不区分具体调用者；不要暴露到非 loopback 网络",
+                "identity": "clientInfo.name / version 只是调用方自报标签；params.actor 不是可信身份",
+            },
+            "limits": {"global_max_concurrency": self.limits.global_max,
+                       "global_basis": self.limits.global_basis,
+                       "tools": self.limits.tools,
+                       "mutex_groups": self.limits.mutex_groups},
+            "process_tools": {"enabled": bool(self.proc_routes), "count": len(self.proc_routes)},
+            "upstreams": ups,
+        }
+
     # ---------- 请求分发 ----------
     def process_message(self, req, send, conn_ctx=None):
         if not isinstance(req, dict):
@@ -2985,7 +3223,8 @@ class AioServer:
             emit({"jsonrpc": "2.0", "id": mid,
                   "error": {"code": -32600, "message": "invalid request method"}})
             return
-        if method in ("tools/list", "tools/call", "ping") and conn_ctx is not None:
+        if method in ("tools/list", "tools/call", "ping",
+                      "resources/list", "resources/read") and conn_ctx is not None:
             # shim 重连后可能不再发 initialize；首次真实 MCP 请求也证明连接活跃。
             # 协议名仍未知时才用对端 App 兜底；已自报的脚本/探针身份绝不覆盖。
             if conn_ctx.get("client_name") in (None, "", "unknown"):
@@ -3013,8 +3252,12 @@ class AioServer:
                 pv = max(SUPPORTED_PROTOCOL_VERSIONS)
             emit({"jsonrpc": "2.0", "id": mid, "result": {
                 "protocolVersion": pv,
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"listChanged": False, "subscribe": False},
+                },
                 "serverInfo": {"name": "aio-mcp-server", "version": VERSION},
+                "instructions": self.usage_instructions(),
             }})
         elif method == "notifications/initialized":
             return
@@ -3049,6 +3292,17 @@ class AioServer:
                         "code": -32603,
                         "message": f"{type(e).__name__}: {e}"}})
             threading.Thread(target=run_call, daemon=True).start()
+        elif method == "resources/list":
+            emit({"jsonrpc": "2.0", "id": mid,
+                  "result": {"resources": self.resources_list()}})
+        elif method == "resources/read":
+            try:
+                result = self.resources_read(params)
+            except ValueError as e:
+                emit({"jsonrpc": "2.0", "id": mid,
+                      "error": {"code": -32602, "message": str(e)}})
+            else:
+                emit({"jsonrpc": "2.0", "id": mid, "result": result})
         elif method.startswith("admin/"):
             if method not in ("admin/status", "admin/tools"):
                 self.logger.log(f"admin {method}")

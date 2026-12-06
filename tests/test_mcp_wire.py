@@ -422,6 +422,42 @@ class WireTest(unittest.TestCase):
         self.assert_envelope(msg3)
         self.assertEqual(msg3["result"]["protocolVersion"], "2025-06-18")
 
+    def test_usage_instructions_and_resources(self):
+        # 使用说明与契约必须能被 Agent 直接读到：initialize 带 instructions 与
+        # resources 能力，resources/list 列出两项，resources/read 分别返回
+        # Markdown 与 JSON；未知 uri 必须回 -32602 而不是静默成功。
+        init = self.rpc(60, "initialize", {
+            "protocolVersion": "2025-06-18",
+            "clientInfo": {"name": "usage-client", "version": "1"}}, timeout=8)
+        self.assert_envelope(init)
+        self.assertIn("resources", init["result"]["capabilities"])
+        self.assertTrue(init["result"].get("instructions"))
+
+        lst = self.rpc(61, "resources/list", timeout=8)
+        self.assert_envelope(lst)
+        uris = [r["uri"] for r in lst["result"]["resources"]]
+        self.assertIn("aio://usage", uris)
+        self.assertIn("aio://schema", uris)
+
+        guide = self.rpc(62, "resources/read", {"uri": "aio://usage"}, timeout=8)
+        self.assert_envelope(guide)
+        item = guide["result"]["contents"][0]
+        self.assertEqual(item["mimeType"], "text/markdown")
+        self.assertIn("AIO MCP", item["text"])
+
+        schema = self.rpc(63, "resources/read", {"uri": "aio://schema"}, timeout=8)
+        self.assert_envelope(schema)
+        doc = json.loads(schema["result"]["contents"][0]["text"])
+        self.assertEqual(doc["server"]["name"], "aio-mcp-server")
+        self.assertEqual(doc["limits"]["global_max_concurrency"], 8)
+        self.assertEqual({t["name"] for t in doc["native_tools"]},
+                         {"aio_task_status", "aio_cancel",
+                          "aio_queue_stats", "aio_task_result"})
+
+        bad = self.rpc(64, "resources/read", {"uri": "aio://nope"}, timeout=8)
+        self.assert_envelope(bad)
+        self.assertEqual(bad["error"]["code"], -32602)
+
     def test_queue_enqueue_log_snapshot_has_no_contradiction(self):
         # 2026-12-04 审查 A1：queue_enqueue 行旧口径在 scheduler.submit 返回后才读
         # len(waiting)/job.position，调度线程此刻可能已把 job 取走 → 落盘出现
