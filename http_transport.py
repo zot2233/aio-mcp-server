@@ -108,43 +108,49 @@ class _Handler(BaseHTTPRequestHandler):
         # 每个 HTTP 请求独立上下文：initialize 上报的 clientInfo 不跨请求串号。
         # 共享 Bearer 只证明持有令牌，不能把自报名称升级为认证身份。
         conn_ctx = {"client_name": "unknown", "client_version": "",
+                    "connection_id": "http-" + uuid.uuid4().hex,
                     "transport": "http"}
-        resp = None
-        use_sse = False
-        if isinstance(req, dict):
-            p = req.get("params")
-            meta = p.get("_meta") if isinstance(p, dict) else None
-            accept = self.headers.get("Accept", "")
-            use_sse = (isinstance(meta, dict) and "progressToken" in meta
-                       and "text/event-stream" in accept)
-        if use_sse:
-            # 进度通知先于结果产生；用 close-delimited SSE 流把通知和终答都送出。
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            write_lock = threading.Lock()
+        try:
+            resp = None
+            use_sse = False
+            if isinstance(req, dict):
+                p = req.get("params")
+                meta = p.get("_meta") if isinstance(p, dict) else None
+                accept = self.headers.get("Accept", "")
+                use_sse = (isinstance(meta, dict) and "progressToken" in meta
+                           and "text/event-stream" in accept)
+            if use_sse:
+                # 进度通知先于结果产生；用 close-delimited SSE 流把通知和终答都送出。
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                write_lock = threading.Lock()
 
-            def write_event(obj):
-                data = json.dumps(obj, ensure_ascii=False)
-                with write_lock:
-                    self.wfile.write(f"event: message\ndata: {data}\n\n".encode())
-                    self.wfile.flush()
+                def write_event(obj):
+                    data = json.dumps(obj, ensure_ascii=False)
+                    with write_lock:
+                        self.wfile.write(f"event: message\ndata: {data}\n\n".encode())
+                        self.wfile.flush()
 
-            resp = self.hub.dispatch_sync(req, on_notification=write_event,
-                                          conn_ctx=conn_ctx)
-            if resp is not None:
-                write_event(resp)
-            self.close_connection = True
-            return
-        resp = self.hub.dispatch_sync(req, conn_ctx=conn_ctx)
-        if resp is None:
-            self.send_response(202)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        self._json(resp)
+                resp = self.hub.dispatch_sync(req, on_notification=write_event,
+                                              conn_ctx=conn_ctx)
+                if resp is not None:
+                    write_event(resp)
+                self.close_connection = True
+                return
+            resp = self.hub.dispatch_sync(req, conn_ctx=conn_ctx)
+            if resp is None:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._json(resp)
+        finally:
+            unregister = getattr(self.hub, "_unregister_active_client", None)
+            if unregister is not None:
+                unregister(conn_ctx)
 
     # ---------- SSE ----------
     def do_GET(self):
@@ -158,7 +164,7 @@ class _Handler(BaseHTTPRequestHandler):
         sid = uuid.uuid4().hex
         q = queue.Queue()
         conn_ctx = {"client_name": "unknown", "client_version": "",
-                    "transport": "http"}
+                    "connection_id": "sse-" + sid, "transport": "http"}
         self.hub.sse_sessions[sid] = {"queue": q, "created": time.time(),
                                       "conn_ctx": conn_ctx}
         self.send_response(200)
@@ -201,6 +207,9 @@ class _Handler(BaseHTTPRequestHandler):
             pass
         finally:
             self.hub.sse_sessions.pop(sid, None)
+            unregister = getattr(self.hub, "_unregister_active_client", None)
+            if unregister is not None:
+                unregister(conn_ctx)
             try:
                 self.close_connection = True
             except Exception:
@@ -237,8 +246,13 @@ class HttpTransport:
         if self.httpd:
             try:
                 self.httpd.shutdown()
+                self.httpd.server_close()
             except Exception:
                 pass
+            self.httpd = None
+        if self.thread:
+            self.thread.join(timeout=2)
+            self.thread = None
 
 
 # ====================== 上游 HTTP 客户端 ======================
@@ -332,12 +346,14 @@ class HttpUpstreamRpc:
         payload = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
         if self.mode == "sse":
             q = self._register(rid)
-            self._post(payload, timeout).read()
             try:
-                msg = q.get(timeout=timeout)
-            except queue.Empty:
-                raise HttpUpstreamError(f"{method} timeout")
-            self._unregister(rid)
+                self._post(payload, timeout).read()
+                try:
+                    msg = q.get(timeout=timeout)
+                except queue.Empty:
+                    raise HttpUpstreamError(f"{method} timeout")
+            finally:
+                self._unregister(rid)
         else:
             resp = self._post(payload, timeout)
             self.session_id = resp.headers.get("Mcp-Session-Id") or self.session_id

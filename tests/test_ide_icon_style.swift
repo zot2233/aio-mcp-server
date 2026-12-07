@@ -19,34 +19,31 @@ enum IDEIconStyleTestMain {
     }
 
     static func main() {
-        let base: CGFloat = 28
-        let defaultSize = IDEIconStyle.displayedSize(key: "workbuddy", baseSize: base)
-        check(defaultSize == CGSize(width: 28, height: 28),
-              "ordinary icons keep the base size")
+        let slot: CGFloat = 28
+        // 默认品牌：28pt 槽位按 32pt 绘制（2026-12-07 用户反馈「Trae 比 MCP 小」）。
+        check(close(IDEIconStyle.visualSize(key: "workbuddy", slot: slot), 32),
+              "ordinary icons draw at 32pt inside a 28pt slot")
+        // MiniMax 素材留白更多，额外补到 1.25 倍。
+        check(close(IDEIconStyle.visualSize(key: "minimax", slot: slot), 35),
+              "minimax gets extra optical compensation")
+        // 未知 key 与自有品牌同一档，不因名字影响几何。
+        check(close(IDEIconStyle.visualSize(key: "unknown", slot: slot), 32),
+              "unknown key uses the default visual size")
+        check(close(IDEIconStyle.visualSize(key: "x-custom-client", slot: slot), 32),
+              "x- prefixed keys use the default visual size")
 
-        for key in ["trae", "qodercn", "doubao", "minimax"] {
-            let scale = IDEIconStyle.scale(for: key)
-            let size = IDEIconStyle.displayedSize(key: key, baseSize: base)
-            check(scale == 1.0,
-                  "\(key) does not enlarge the whole icon canvas")
-            check(size == CGSize(width: base, height: base),
-                  "\(key) matches the common outer icon frame")
-        }
-
-        check(IDEIconStyle.scale(for: "unknown") == 1.0,
-              "unknown key uses the default scale")
-        check(IDEIconStyle.scale(for: "x-custom-client") == 1.0,
-              "x- prefixed keys use the default scale")
-
-        let smallBase: CGFloat = 16
+        // 等比：槽位变小时绘制尺寸同比例收缩（侧栏 dock 与列表行共用同一入口）。
+        let smallSlot: CGFloat = 16
         for key in ["trae", "qodercn", "doubao", "minimax", "zcode"] {
-            let large = IDEIconStyle.displayedSize(key: key, baseSize: base)
-            let small = IDEIconStyle.displayedSize(key: key, baseSize: smallBase)
-            let expected = smallBase / base
-            check(close(small.width, large.width * expected)
-                  && small.width == small.height,
-                  "\(key) size scales proportionally with baseSize")
+            let large = IDEIconStyle.visualSize(key: key, slot: slot)
+            let small = IDEIconStyle.visualSize(key: key, slot: smallSlot)
+            check(close(small, large * (smallSlot / slot)),
+                  "\(key) visual size scales proportionally with slot")
         }
+
+        // 28pt 槽位下方形图标绘制边长 = squareDisplaySize（dockTextInset 用它对齐文字左缘）。
+        check(IDEIconStyle.squareDisplaySize == 32,
+              "squareDisplaySize stays the single dock-alignment constant")
 
         if failures == 0 {
             print("PASS IDE icon style: \(checks) checks")

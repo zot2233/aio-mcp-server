@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }()
 
     private var statusItem: NSStatusItem?
+    private var statusMenu: NSMenu?
 
     private func configureWindow(_ w: NSWindow) {
         // AX 自动化按窗口标题定位：标题栏视觉隐藏，但 AX 标题必须非空。
@@ -34,8 +35,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.hasShadow = true
     }
 
+    /// 2026-12-07：侧栏固定展开，不再保留系统侧栏钮。
+    /// `.toolbar(removing:)` 在 hiddenTitleBar 下不生效，改从窗口 toolbar 摘除；
+    /// SwiftUI 的 item 标识可能带命名空间，因此按包含匹配并在窗口建好后重试几次。
+    private func removeSidebarToggle(retries: Int = 8) {
+        for w in NSApp.windows {
+            guard let toolbar = w.toolbar else { continue }
+            for item in toolbar.items.reversed()
+            where item.itemIdentifier.rawValue.lowercased().contains("togglesidebar") {
+                if let idx = toolbar.items.firstIndex(of: item) {
+                    toolbar.removeItem(at: idx)
+                }
+            }
+        }
+        guard retries > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.removeSidebarToggle(retries: retries - 1)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenuBarIcon()
+        removeSidebarToggle()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
@@ -48,16 +69,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 菜单栏入口：MenuBarExtra 在 macOS 27 会给标签套白色底，改用 NSStatusItem
-    /// 直接挂透明模板图（图标本身无背景），保证菜单栏底色一致。
+    /// 菜单栏入口：自绘视图，绕开 macOS 27 给自定义图像状态按钮自动加的玻璃底。
+    /// 左键直接打开主窗口，右键才弹菜单（打开/退出）。
     private func installMenuBarIcon() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = item.button {
-            button.image = menuBarIcon
-            button.imagePosition = .imageOnly
-            button.imageScaling = .scaleProportionallyDown
-            button.toolTip = "AIO MCP"
-        }
+        let height = NSStatusBar.system.thickness
+        let view = StatusMarkView(image: menuBarIcon,
+                                  frame: NSRect(x: 0, y: 0, width: 30, height: height))
+        view.onClick = { [weak self] in self?.openMainWindow() }
+        view.onRightClick = { [weak self] in self?.showStatusMenu() }
+        item.view = view
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "打开 AIO MCP", action: #selector(openMainWindow), keyEquivalent: ""))
         menu.addItem(.separator())
@@ -65,8 +86,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for entry in menu.items where entry.action == #selector(openMainWindow) {
             entry.target = self
         }
-        item.menu = menu
+        statusMenu = menu
         statusItem = item
+    }
+
+    /// 右键菜单：自绘视图没有 button.menu，直接在视图下方弹出。
+    private func showStatusMenu() {
+        guard let menu = statusMenu, let view = statusItem?.view else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 4), in: view)
     }
 
     @objc private func openMainWindow() {
@@ -97,6 +124,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         win.center()
         configureWindow(win)
         win.makeKeyAndOrderFront(nil)
+    }
+}
+
+/// 菜单栏自绘视图：自己画模板图并随菜单栏明暗取文字色，不带任何背景。
+/// macOS 27 会给「自定义图像 + 系统按钮」的状态项自动加玻璃底，改用自定义视图绕开。
+final class StatusMarkView: NSView {
+    var onClick: (() -> Void)?
+    var onRightClick: (() -> Void)?
+
+    private let template: NSImage
+    /// 按外观缓存着色结果，避免每次重绘都重新合成。
+    private var tinted: NSImage?
+    private var tintedAppearance: NSAppearance.Name?
+
+    init(image: NSImage, frame: NSRect) {
+        template = image
+        super.init(frame: frame)
+        toolTip = "AIO MCP"
+    }
+
+    required init?(coder: NSCoder) {
+        template = NSImage()
+        super.init(coder: coder)
+    }
+
+    override var isOpaque: Bool { false }
+
+    private static func tint(_ image: NSImage, _ color: NSColor) -> NSImage {
+        let out = NSImage(size: image.size, flipped: false) { rect in
+            image.draw(in: rect)
+            color.set()
+            // 只给已画出的图形上色，透明区域保持透明。
+            rect.fill(using: .sourceAtop)
+            return true
+        }
+        out.isTemplate = false
+        return out
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let name = effectiveAppearance.name
+        if tinted == nil || tintedAppearance != name {
+            var ink = NSColor.black
+            effectiveAppearance.performAsCurrentDrawingAppearance { ink = .labelColor }
+            tinted = Self.tint(template, ink)
+            tintedAppearance = name
+        }
+        let side = min(template.size.width, bounds.width)
+        let rect = NSRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2,
+                          width: side, height: side)
+        tinted?.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
+                     respectFlipped: true, hints: nil)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    // 左键直接打开主窗口；右键或 ⌃+左键弹菜单。按下事件先接住，等松开再触发。
+    override func mouseDown(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+
+    override func mouseUp(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            onRightClick?()
+        } else {
+            onClick?()
+        }
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        onRightClick?()
     }
 }
 

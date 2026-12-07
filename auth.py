@@ -170,22 +170,27 @@ class OAuthRecordStore:
 
     def upsert(self, provider, record):
         with self.lock:
-            data = self._read()
+            data = self._read(for_write=True)
             data[provider] = record
             self._write(data)
             return record
 
     def remove(self, provider):
         with self.lock:
-            data = self._read()
+            data = self._read(for_write=True)
             data.pop(provider, None)
             self._write(data)
 
-    def _read(self):
+    def _read(self, for_write=False):
         try:
             with open(self.path, encoding="utf-8") as f:
                 return json.load(f) or {}
+        except FileNotFoundError:
+            return {}
         except Exception:
+            # 状态读取保留旧的空快照行为；写入绝不能把损坏/不可读的旧库覆盖掉。
+            if for_write:
+                raise
             return {}
 
     def _write(self, data):
@@ -214,6 +219,20 @@ class OAuthManager:
         self.records = records or OAuthRecordStore()
         self.pending = {}          # state -> pkce verifier
         self.pending_lock = threading.Lock()
+        self.refresh_locks = {}
+        self.refresh_locks_guard = threading.Lock()
+
+    def _refresh_lock(self, provider):
+        guard = getattr(self, "refresh_locks_guard", None)
+        if guard is None:
+            guard = threading.Lock()
+            self.refresh_locks_guard = guard
+        locks = getattr(self, "refresh_locks", None)
+        if locks is None:
+            locks = {}
+            self.refresh_locks = locks
+        with guard:
+            return self.refresh_locks.setdefault(provider, threading.RLock())
 
     # ---------- 状态 ----------
     def status(self, provider):
@@ -313,27 +332,28 @@ class OAuthManager:
 
     def access_token(self, provider):
         """每次调用重新解析；临近过期自动刷新。不返回给日志。"""
-        st = self.status(provider)
-        if st["state"] == "unauthorized":
-            raise CredentialError("not authorized")
-        if st["state"] == "needs_reauth":
-            # 旧版本可能把一次瞬时网络错误误标成 needs_reauth。
-            # 只要 refresh token 还在，每 5 分钟允许自动重试一次；
-            # 真正被拒时 refresh() 会再次标记，不会无限重试。
-            rec = self.records.get(provider) or {}
-            last = float(rec.get("last_refresh_attempt_at") or 0)
-            if rec.get("refresh_ref") and time.time() - last > 300:
+        with self._refresh_lock(provider):
+            st = self.status(provider)
+            if st["state"] == "unauthorized":
+                raise CredentialError("not authorized")
+            if st["state"] == "needs_reauth":
+                # 旧版本可能把一次瞬时网络错误误标成 needs_reauth。
+                # 只要 refresh token 还在，每 5 分钟允许自动重试一次；
+                # 真正被拒时 refresh() 会再次标记，不会无限重试。
+                rec = self.records.get(provider) or {}
+                last = float(rec.get("last_refresh_attempt_at") or 0)
+                if rec.get("refresh_ref") and time.time() - last > 300:
+                    self.refresh(provider)
+                    st = self.status(provider)
+                else:
+                    raise CredentialError("re-authorization required")
+            if st["state"] == "expiring" and st.get("has_refresh_token"):
                 self.refresh(provider)
                 st = self.status(provider)
-            else:
-                raise CredentialError("re-authorization required")
-        if st["state"] == "expiring":
-            self.refresh(provider)
-            st = self.status(provider)
-        rec = self.records.get(provider)
-        if not rec or not rec.get("access_ref"):
-            raise CredentialError("access token ref missing")
-        return self.store.resolve(rec["access_ref"])
+            rec = self.records.get(provider)
+            if not rec or not rec.get("access_ref"):
+                raise CredentialError("access token ref missing")
+            return self.store.resolve(rec["access_ref"])
 
     def revoke(self, provider):
         rec = self.records.get(provider)

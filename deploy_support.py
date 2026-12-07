@@ -248,40 +248,41 @@ def cmd_merge_config(args):
     except Exception as e:
         sys.stderr.write("repo 配置读取失败: %s: %s\n" % (type(e).__name__, e))
         return 2
-    live = {}
-    if args.live and os.path.exists(args.live):
-        try:
-            with open(args.live, encoding="utf-8") as f:
-                live = json.load(f)
-        except Exception as e:
-            sys.stderr.write("在役配置读取失败（拒绝盲覆盖，终止）: %s: %s\n" % (type(e).__name__, e))
-            return 2
-    merged, diffs = merge_configs(repo, live)
-    text = json.dumps(merged, ensure_ascii=False, indent=2) + "\n"
-    json.loads(text)  # 自校验：输出必须是合法 JSON
+    lock = None
     if args.out:
         lock_path = args.out + ".merge.lock"
-        lock = None
         try:
             lock = open(lock_path, "a+")
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         except OSError:
             lock = None
-        try:
+    try:
+        live = {}
+        if args.live and os.path.exists(args.live):
+            try:
+                with open(args.live, encoding="utf-8") as f:
+                    live = json.load(f)
+            except Exception as e:
+                sys.stderr.write("在役配置读取失败（拒绝盲覆盖，终止）: %s: %s\n" % (type(e).__name__, e))
+                return 2
+        merged, diffs = merge_configs(repo, live)
+        text = json.dumps(merged, ensure_ascii=False, indent=2) + "\n"
+        json.loads(text)  # 自校验：输出必须是合法 JSON
+        if args.out:
             rc, how = _write_merged(args.out, text)
-        finally:
-            if lock is not None:
-                try:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-                    lock.close()
-                    os.unlink(lock_path)
-                except OSError:
-                    pass
-        if rc != 0:
-            return rc
-    else:
-        sys.stdout.write(text)
-        how = "stdout"
+            if rc != 0:
+                return rc
+        else:
+            sys.stdout.write(text)
+            how = "stdout"
+    finally:
+        if lock is not None:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                lock.close()
+                # 固定锁文件保留在原 inode，避免等待者与新建锁的后来者拿到不同锁。
+            except OSError:
+                pass
     for path, lv, rv, note, mv in diffs:
         print("cfg_diff path=%s live=%s repo=%s chosen=%s merged=%s" % (path, lv, rv, note, mv))
     print("cfg_merge diffs=%d write=%s" % (len(diffs), how))

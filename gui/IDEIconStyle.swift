@@ -2,18 +2,27 @@ import CoreGraphics
 
 /// 下游 IDE 图标的显示尺寸。
 ///
-/// trim 素材已经按实际不透明边界裁切，底板尺寸基本一致。此前按品牌放大整图
-/// 会连白底/底板一起放大，导致侧栏图标外框不齐，因此统一使用 1:1 外框。
+/// trim 素材已经按实际不透明边界裁切。图标几何只在 `visualSize(key:slot:)`
+/// 一个入口换算：布局槽位（slot）永远不变，绘制边长由它推导，
+/// 超出槽位的部分向两侧对称溢出，不撑高行高。
 enum IDEIconStyle {
-    /// 保留 key 参数供调用方与测试使用；未知 key 同样返回 1。
-    static func scale(for key: String) -> CGFloat {
-        _ = key
-        return 1.0
+    /// 方形图标（已裁边素材）在 28pt 槽位下的绘制边长。28pt 时与上游 MCP 图标
+    /// 同列对比偏小（2026-12-07 用户反馈「Trae 比 MCP 小」），统一画到 32pt。
+    static let squareDisplaySize: CGFloat = 32
+
+    /// 视觉尺寸补偿：各品牌图标内部留白不同。实测深色版图形占方块的比例——
+    /// WorkBuddy 0.96、MiniMax 0.74，所以 MiniMax 放大 1.25 后两者看起来一样大。
+    /// 图标本身的颜色、材质一律不改。只做渲染层放大，不改布局槽位，避免撑高侧栏行。
+    static func opticalScale(for key: String) -> CGFloat {
+        switch key {
+        case "minimax": return 1.25
+        default: return squareDisplaySize / 28
+        }
     }
 
-    /// 宽高相等；调用方应在原有基础尺寸的布局容器内居中，避免影响行高。
-    static func displayedSize(key: String, baseSize: CGFloat) -> CGSize {
-        let size = baseSize * scale(for: key)
-        return CGSize(width: size, height: size)
+    /// 唯一几何入口：给定布局槽位边长，返回实际绘制边长。
+    /// 调用方按目标尺寸直接渲染位图（不再画 28pt 再 scaleEffect 放大），避免位图插值发虚。
+    static func visualSize(key: String, slot: CGFloat) -> CGFloat {
+        slot * opticalScale(for: key)
     }
 }

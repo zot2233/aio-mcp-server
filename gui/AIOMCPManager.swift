@@ -163,8 +163,10 @@ struct LogEvent: Identifiable {
     let ticket: Int?
     let queueLen: Int?
     let toolLimit: Int?
-    let clientName: String?
-    let clientVersion: String?
+    var clientName: String?
+    var clientVersion: String?
+    /// 日志读取时附加的服务启动边界；不写入 JSONL，只用于区分重启后复用的 ticket。
+    var bootID: String?
 
     /// ordinal：本次读取窗口内的行序号（1 基），只在行缺 ref 时参与兜底 id。
     /// 2026-12-04 审查 P3-7：旧回退键「ts-event-seq」在 seq 字段缺失时对所有同类行都返回 0，
@@ -412,6 +414,7 @@ enum LogTail {
     private static var readCacheSkipLine = false
     // 兜底 id 用的行序号必须单调递增：缓存裁剪后 count 会回落，直接用 count+1 会复用旧序号。
     private static var readCacheOrdinal = 0
+    private static var readCacheBootID: String?
 
     static func read(maxBytes: Int = 16 * 1024 * 1024) -> [LogEvent] {
         guard let path = latestPath(in: directory()) else { return [] }
@@ -424,6 +427,7 @@ enum LogTail {
             // 首次或日志轮转：从尾部窗口重建缓存。
             readCachePath = path
             readCacheEvents = []
+            readCacheBootID = nil
             readCacheSkipLine = size > UInt64(maxBytes)
             readCacheOffset = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
         }
@@ -447,7 +451,11 @@ enum LogTail {
             guard let d = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
             readCacheOrdinal += 1
-            guard let ev = LogEvent(obj, ordinal: readCacheOrdinal) else { continue }
+            guard var ev = LogEvent(obj, ordinal: readCacheOrdinal) else { continue }
+            if ev.event == "log", ev.msg?.hasPrefix("server start pid=") == true {
+                readCacheBootID = ev.id
+            }
+            ev.bootID = readCacheBootID ?? "boot-unknown"
             readCacheEvents.append(ev)
         }
         let keepAfter = Date().timeIntervalSince1970 - 7200
@@ -513,6 +521,8 @@ enum Radii {
     /// 卡片圆角与窗口同心：外层 26 减去内容内距 12，得到 14；
     /// 之前差 4pt，窗口圆角与首张卡片圆角看起来不贴合。
     static let card: CGFloat = 14
+    /// 统计小卡（首页三张与上游详情三张）统一圆角：两页同款，不再 18/16 各写各的。
+    static let statTile: CGFloat = 16
 }
 
 /// 侧栏横向网格（x 相对侧栏列左边缘，单位 pt）。
@@ -522,6 +532,18 @@ private enum SidebarGrid {
     static let dotSlot: CGFloat = 16                    // 绿点槽（居中放 8pt 点）
     static let iconSlot: CGFloat = 40                   // 图标槽（放大一倍：32pt 图标）
     static let textGap: CGFloat = 8                     // 图标槽→文字固定间距
+    /// 下游客户端底框固定分成 6 个等宽位置（不足 6 个时后面留空）。
+    static let ideSlots: CGFloat = 6
+
+    /// 下游卡片几何（x 相对卡片左缘；卡片与上方 MCP 列表行同宽）。
+    /// 2026-12-07 用户令「左下块对齐」：图标行第 1 格的中心与上方每行的图标槽中心同 x；
+    /// 6 格从「该中心减半格」起排，一直排到卡片右缘。
+    static let dockColumnCenter: CGFloat = rowInset + dotSlot + iconSlot / 2
+    static func dockSlotWidth(cardWidth: CGFloat) -> CGFloat {
+        (cardWidth - dockColumnCenter) / (ideSlots - 0.5)
+    }
+    /// 名称行、工具组件行的左缘：与第 1 格方形图标的左缘同 x。
+    static let dockTextInset: CGFloat = dockColumnCenter - IDEIconStyle.squareDisplaySize / 2
 }
 
 /// 内层元素：不再叠 glass/material，改用主题感知的浅填充 + 细描边，避免阴影层层叠加。
@@ -559,7 +581,7 @@ private extension View {
 }
 
 /// 统计数值卡内容（首页四卡与上游详情四卡共用）：数值居中左半、图标+标签居中右半。
-/// 背景由调用方提供：首页叠 glassCard、详情保留轻填充，两处维持原视觉。
+/// 背景由调用方提供：两页统一叠 glassCard(Radii.statTile)，不再一页玻璃一页轻填充。
 private struct StatTileContent: View {
     let value: String
     let label: String
@@ -912,9 +934,10 @@ private struct IDEIcon: View {
             if let image = (scheme == .dark ? Self.darkImgs[key] : Self.imgs[key]) ?? nil {
                 Image(nsImage: image)
                     .resizable().aspectRatio(contentMode: .fit)
-                    .frame(width: IDEIconStyle.displayedSize(key: key, baseSize: size).width,
-                           height: IDEIconStyle.displayedSize(key: key, baseSize: size).height)
-                    // 布局仍占原 size 槽位，放大只向槽内视觉补偿，不撑高侧栏行。
+                    // 几何唯一入口：按目标边长直接渲染位图，不再画小图后 scaleEffect 放大。
+                    .frame(width: IDEIconStyle.visualSize(key: key, slot: size),
+                           height: IDEIconStyle.visualSize(key: key, slot: size))
+                    // 布局仍占原 size 槽位，放大只向槽内两侧均分溢出，不撑高侧栏行。
                     .frame(width: size, height: size)
                     .grayscale(online ? 0 : 1)
                     .opacity(online ? 1 : 0.45)
@@ -955,6 +978,9 @@ private func upstreamSymbol(_ name: String) -> String? {
     // 会话标题用系统自带的文字光标图标，语义比 App Intents 菱形更准确。
     case "title-refresh", "title_refresh": return "character.cursor.ibeam"
     case "kimi_cu_browser": return "globe"
+    // 2026-12-07：补两条专属符号，避免回退成与其它上游重复的 AIO 标（深色/浅色下都更好辨认）。
+    case "pandoc": return "doc.on.doc.fill"
+    case "apple_shortcuts", "apple-shortcuts": return "sparkles"
     default: return nil
     }
 }
@@ -967,6 +993,8 @@ private func upstreamSymbolTint(_ name: String) -> Color {
     case "appintent", "app_intent": return .blue
     case "title-refresh", "title_refresh": return .purple
     case "secretcli": return .yellow
+    case "pandoc": return .teal
+    case "apple_shortcuts", "apple-shortcuts": return .pink
     default: return .secondary
     }
 }
@@ -984,13 +1012,13 @@ private struct UpstreamIcon: View {
 
     /// PNG 只加载一次，避免列表刷新时反复读盘；解码失败返回 nil 由调用方回退。
     private static let kimiIcon: NSImage? = loadBundledPNG("ide-kimi")
-    private static let githubIcon: NSImage? = loadBundledPNG("github-color")
+    /// GitHub 官方黑白猫标（透明底）：按模板图着色，浅色模式黑色、深色模式白色。
+    private static let githubMark: NSImage? = loadBundledPNG("github-mark")
     private static let motrixIcon: NSImage? = loadBundledPNG("motrix-icon")
     private static let desktopCommanderIcon: NSImage? = loadBundledPNG("desktop-commander-color")
     private static let appIntentIcon: NSImage? = loadBundledPNG("appintent")
     // 夜间版：深底浅色图形，随系统外观切换。
     private static let kimiIconDark: NSImage? = loadBundledPNG("ide-kimi-dark")
-    private static let githubIconDark: NSImage? = loadBundledPNG("github-color-dark")
     private static let motrixIconDark: NSImage? = loadBundledPNG("motrix-icon-dark")
     private static let desktopCommanderIconDark: NSImage? = loadBundledPNG("desktop-commander-color-dark")
     private static let appIntentIconDark: NSImage? = loadBundledPNG("appintent-dark")
@@ -999,7 +1027,6 @@ private struct UpstreamIcon: View {
     private static func officialImage(for name: String, dark: Bool) -> NSImage? {
         switch normUpstream(name) {
         case "kimi_cu_browser": return dark ? kimiIconDark : kimiIcon
-        case "github": return dark ? githubIconDark : githubIcon
         case "motrix": return dark ? motrixIconDark : motrixIcon
         case "desktop_commander": return dark ? desktopCommanderIconDark : desktopCommanderIcon
         case "appintent", "app_intent": return dark ? appIntentIconDark : appIntentIcon
@@ -1013,6 +1040,13 @@ private struct UpstreamIcon: View {
                 // 会话中枢与顶部 AIO MCP 使用完全相同的品牌标、尺寸和中心，
                 // 不再使用另一套带底板/内边距的图标。
                 AIOMMark(size: size)
+            } else if normUpstream(name) == "github", let mark = Self.githubMark {
+                // 2026-12-07：GitHub 用官方黑白猫标，随外观自动反色（浅色黑 / 深色白）。
+                Image(nsImage: mark)
+                    .resizable()
+                    .renderingMode(.template)
+                    .foregroundStyle(.primary)
+                    .aspectRatio(contentMode: .fit)
             } else if let image = Self.officialImage(for: name, dark: scheme == .dark) {
                 // 官方标按当前外观取对应版本（日间原色 / 夜间深底），不做整体反相。
                 Image(nsImage: image)
@@ -1296,12 +1330,16 @@ struct ContentView: View {
     // 用户设定的 limit 上限会永久丢失。
     @State private var limitConcurrencyByUpstream: [String: Int] = [:]
     // 轮询去重：内容没变就不写 @State，避免每秒整页重算（滑动卡顿的主因）。
-    @State private var lastStatusKey = ""
-    @State private var lastToolsKey = ""
+    /// 上一轮序列化结果（sortedKeys 后同内容同字节）：直接比 Data（值语义），
+    /// 不再每轮把整个响应 base64 编成一个长字符串。
+    @State private var lastStatusData = Data()
+    @State private var lastToolsData = Data()
     // admin/status 或 admin/tools 取数失败的提示（不再静默吞掉，界面显示旧值时用户能分辨）。
     @State private var refreshError: String?
     // 刷新代次：旧请求的 15 秒超时回调不能把已经恢复的界面重新标成“请求超时”。
     @State private var refreshSeq = 0
+    @State private var clientCallsScanSeq = 0
+    @State private var logsScanSeq = 0
     @State private var selected: String? = HomeKey.id
     /// 侧栏上游选中高亮的滑动锚点：切换上游时高亮块与模式分段按钮同样做平滑位移。
     @Namespace private var sidebarSelection
@@ -1313,10 +1351,9 @@ struct ContentView: View {
     // Downstream 在线判定统一口径：最近一次 tool_call 日志时间戳 + 固定 5 分钟窗口。
     // 整组状态每 1 秒重算一次（活跃排序/亮暗随时更新）；窗口重新激活时立即重算。
     @State private var ideNow = Date()
-    // 下游 IDE 胶囊 n 选 1：nil=默认跟随「正在亮的第一个」；用户点选后按所选显示；
-    // 再点当前显示项则整组收起（ideInfoCollapsed），点其它项重新选定。
+    // 下游 IDE 胶囊 n 选 1：nil=默认跟随「正在亮的第一个」；用户点选后按所选显示。
+    // 2026-12-07：信息区固定显示——再点当前图标不再收起，点其它图标只切换显示对象。
     @State private var expandedIDE: String?
-    @State private var ideInfoCollapsed = false
     @State private var deviceModel = ""
     @State private var statusTimer: Timer?
     @State private var logTimer: Timer?
@@ -1503,8 +1540,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .sheet(isPresented: $showAddMCP) { AddMCPSheet() }
     }
 
-    /// 侧栏底部「下游 IDE」：只保留一条图标胶囊；名称/子项等全部收进胶囊里，
-    /// 点某个 IDE 图标才在胶囊内展开名称与子项、再点收起，默认不显示。
+    /// 侧栏底部「下游客户端」：标题行 + 一张底框卡片。卡片内一排 IDE 图标（6 等格，只占前几格），
+    /// 下方固定显示所选 IDE 的名称与两个工具组件；默认选「正在亮的第一个」，点其它图标切换。
     /// 亮暗分级沿用灵动岛口径：5 分钟内在线亮色置前、5–30 分钟暗淡后退、超过 30 分钟消失。
     private var sidebarDownstreamDock: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1531,54 +1568,57 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                     .padding(.leading, SidebarGrid.rowInset + SidebarGrid.dotSlot
                              + SidebarGrid.iconSlot + SidebarGrid.textGap)
             } else {
-                // 胶囊容器：一排图标 n 选 1；默认展示「正在亮的第一个」的名称与子项，
-                // 用户点选其它图标即切换（前一个自动收起），再点当前显示项整组收起。
+                // 底框卡片：一排图标 n 选 1；默认展示「正在亮的第一个」的名称与子项，
+                // 用户点选其它图标即切换。信息区固定显示，再点当前图标不会收起。
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        ForEach(visibleDownstreamIDEs) { d in
-                            let online = ideIsOnline(d)
-                            let showing = displayedIDE?.key == d.key
-                            Button {
-                                // 不用位移动画：底部面板高度变化会推动上方 ScrollView，
-                                // 在分屏滚动时表现为侧栏整体拉伸/抖动。状态直接切换。
-                                if showing {
-                                    expandedIDE = nil
-                                    ideInfoCollapsed = true
-                                } else {
+                    // 2026-12-07：图标在底框内平均分布——底框固定分成 6 个等宽位置，
+                    // 不足 6 个时后面留空，图标只占前几格（不拉伸铺满）。
+                    // 第 1 格中心钉在上方 MCP 图标列中心（同 x）。行高锁 32pt（方形图标的显示边长），
+                    // 否则占位块会跟着竖直方向撑开，把整张卡片拉高。
+                    GeometryReader { geo in
+                        let slot = SidebarGrid.dockSlotWidth(cardWidth: geo.size.width)
+                        HStack(spacing: 0) {
+                            ForEach(visibleDownstreamIDEs) { d in
+                                let online = ideIsOnline(d)
+                                let showing = displayedIDE?.key == d.key
+                                Button {
+                                    // 不用位移动画：底部面板高度变化会推动上方 ScrollView，
+                                    // 在分屏滚动时表现为侧栏整体拉伸/抖动。状态直接切换。
                                     expandedIDE = d.key
-                                    ideInfoCollapsed = false
+                                } label: {
+                                    // 图标已裁掉透明留白；方形图标画到 32pt（IDEIconStyle.visualSize），
+                                    // 与上游 MCP 图标同列对比时不显小。图标本身不改颜色、不改材质。
+                                    IDEIcon(key: d.key, label: d.name, online: online, size: 28)
+                                        .frame(maxWidth: .infinity)
                                 }
-                            } label: {
-                                // 图标已裁掉透明留白，28pt 与上游图标视觉等大。
-                                IDEIcon(key: d.key, label: d.name, online: online, size: 28)
+                                .buttonStyle(.plain)
+                                .help("\(d.name) · \(online ? "online" : "offline")")
+                                .accessibilityLabel(Text(d.name))
+                                .accessibilityIdentifier("aio.sidebar.downstream.\(d.key)")
+                                .accessibilityValue(Text(online ? T("connected") : T("disconnected")))
+                                .accessibilityAddTraits(showing ? AccessibilityTraits.isSelected : AccessibilityTraits())
                             }
-                            .buttonStyle(.plain)
-                            .help("\(d.name) · \(online ? "online" : "offline")")
-                            .accessibilityLabel(Text(d.name))
-                            .accessibilityIdentifier("aio.sidebar.downstream.\(d.key)")
-                            .accessibilityValue(Text(online ? T("connected") : T("disconnected")))
-                            .accessibilityAddTraits(showing ? AccessibilityTraits.isSelected : AccessibilityTraits())
+                            // 补足 6 格：多余的位置留空，保证每格等宽；高度锁定 32pt，
+                            // 否则占位块会跟着竖直方向撑开，把整张卡片拉高。
+                            ForEach(visibleDownstreamIDEs.count..<Int(SidebarGrid.ideSlots), id: \.self) { _ in
+                                Color.clear.frame(maxWidth: .infinity).frame(height: 32)
+                            }
                         }
+                        .padding(.leading, SidebarGrid.dockColumnCenter - slot / 2)
                     }
-                    // 首个 IDE 图标与上游图标左缘严格同 x（上游图标左缘 = 行内距 8 +
-                    // 点槽 16 + 图标槽内 28pt 图的 6pt 留白 = 42；容器已到 40，再补 2）。
-                    .padding(.leading, 2)
+                    .frame(height: 32)
                     if let d = displayedIDE {
                         VStack(alignment: .leading, spacing: 7) {
-                            if let selectedIcon = visibleDownstreamIDEs.firstIndex(where: { $0.key == d.key }) {
-                                GeometryReader { geo in
-                                    Text(d.name)
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.7)
-                                        .fixedSize()
-                                        .foregroundStyle(ideIsOnline(d) ? Color.primary : Color.secondary.opacity(0.55))
-                                        .position(x: 16 + CGFloat(selectedIcon) * 34, y: 9)
-                                }
+                            // 名称行与工具组件行左缘统一对到第 1 格方形图标的左缘，不随所选图标移动。
+                            Text(d.name)
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                                .fixedSize()
+                                .foregroundStyle(ideIsOnline(d) ? Color.primary : Color.secondary.opacity(0.55))
                                 .frame(height: 18)
                                 .opacity(ideIsOnline(d) ? 1 : 0.65)
-                            }
-                            // 两个工具组件同一行：左右各占一半、组件整体居中，
+                            // 两个工具组件同一行：左右各占一半、各自靠左，
                             // 每个组件自带箭头；字号固定不随长度缩放，保证两栏高度一致。
                             HStack(spacing: 8) {
                                 let tools = Array((d.recentTools.isEmpty ? [d.latestTool].compactMap { $0 } : d.recentTools).prefix(2))
@@ -1598,23 +1638,22 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                                             .truncationMode(.middle)
                                             .help(index < tools.count ? tools[index] : "")
                                     }
-                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
                         }
-                        // 标题对准所选 IDE 图标中心，卡片内不再展示上游来源行。
+                        // 卡片内不再展示上游来源行。
                         .padding(.top, 2)
+                        .padding(.leading, SidebarGrid.dockTextInset)
+                        .padding(.trailing, 20)
                         .transition(.opacity)
                     }
                 }
-                // 左内距 20 = 上游行内距 8 + 点槽 16 + 32 图标居中偏移 4，
-                // 保证胶囊首图标左缘与上方列表每行首图标列严格对齐。
-                .padding(.leading, 20).padding(.trailing, 20).padding(.vertical, 6)
+                // 卡片左右边与上方 MCP 列表行同宽（同走侧栏 12pt 内距），圆角 14 与窗口同心。
+                .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.primary.opacity(0.07),
                             in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .padding(.leading, 8)
-                .padding(.trailing, 8)
             }
         }
         .padding(.vertical, 2)
@@ -1629,9 +1668,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
     /// 当前应展示信息的下游 IDE：手动选中优先；默认跟随正在亮的第一个（无在线则取最靠前）。
     /// 2026-12-04 审查 P3-8：过去手选项一旦掉出 30 分钟隐藏窗就直接返回 nil——胶囊整块信息
     /// 消失，必须再点一次图标才恢复，而其他在线 IDE 明明还在列表里。现在手选项失效时
-    /// 回落到默认口径（在线第一个 → 列表第一个），只在用户主动收起时才整块隐藏。
+    /// 回落到默认口径（在线第一个 → 列表第一个）。
+    /// 2026-12-07：信息区固定显示，不再有「收起」状态。
     private var displayedIDE: DownstreamIDE? {
-        if ideInfoCollapsed { return nil }
         if let key = expandedIDE, let picked = visibleDownstreamIDEs.first(where: { $0.key == key }) {
             return picked
         }
@@ -1679,26 +1718,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 .accessibilityLabel(Text(appDisplayName))
                 .accessibilityValue(Text(health.title))
                 .accessibilityHint(Text(health.helpText))
-
-                toolbarCircleButton(symbol: "chevron.left", help: T("back"),
-                                     identifier: "aio.toolbar.back") { goBack() }
-                    .frame(width: 30, height: 30)
-                toolbarCircleButton(symbol: "house", help: T("home"),
-                                     identifier: "aio.toolbar.home",
-                                     dimmed: selected == HomeKey.id) {
-                    navHistory.removeAll()
-                    navigate(to: HomeKey.id)
-                }
-                .frame(width: 30, height: 30)
-                .disabled(selected == HomeKey.id)
             }
             .padding(.top, 4)
             .padding(.leading, 8)
-
-            Rectangle()
-                .fill(Color(nsColor: .separatorColor))
-                .frame(height: 1)
-                .padding(.horizontal, 8)
 
             // 上游标题固定在滚动区外：下方的上游行滚动时，标题与「+」不跟着移动。
             HStack(alignment: .center, spacing: 6) {
@@ -1709,11 +1731,14 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 Spacer(minLength: 2)
                 Button { showAddMCP = true } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Color.white)
-                        .frame(width: 28, height: 28)
-                        // 纯色品牌蓝实心圆：不再叠白色描边或半透明材质。
-                        .background(Brand.blue, in: Circle())
+                        .frame(width: 36, height: 36)
+                        .contentShape(Circle())
+                        // 2026-12-07：macOS 27 SDK 的液态玻璃（带色），与返回钮同一材质、
+                        // 同一 36pt 正圆；窗口不是最前面时蓝色褪成灰色。
+                        .glassEffect(.regular.tint(controlActiveState == .key ? Brand.blue : Color.gray)
+                                        .interactive(), in: .circle)
                 }
                 .buttonStyle(.plain)
                 .help(T("add.help"))
@@ -1723,7 +1748,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             // 三区块标题同网格：文字左缘 = 点槽 16 + 图标槽 40 + 间距 8（相对内容区）。
             .padding(.leading, SidebarGrid.rowInset + SidebarGrid.dotSlot
                      + SidebarGrid.iconSlot + SidebarGrid.textGap)
-            .padding(.trailing, 8)
+            // 右边距 -4：侧栏自身已有 12pt 内边距，抵消后「+」右缘距分隔线 8pt（同备忘录）。
+            .padding(.trailing, -4)
             .padding(.top, 6)
 
             ScrollView {
@@ -1744,15 +1770,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .scrollIndicators(.hidden)
 
             // 底部固定：下游 IDE 查看 tab（只显示连接成功/有调用的下游）+ 语言切换。
-            Rectangle()
-                .fill(Color(nsColor: .separatorColor))
-                .frame(height: 1)
-                .padding(.horizontal, 8)
+            // 2026-12-07：按用户要求去掉标题行与下游区块两侧的分隔直线。
             sidebarDownstreamDock
-            Rectangle()
-                .fill(Color(nsColor: .separatorColor))
-                .frame(height: 1)
-                .padding(.horizontal, 8)
 
             HStack(spacing: 6) {
                 langButton(.zh)
@@ -1762,20 +1781,37 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .padding(12)
         // 侧栏改成不透明底色：避免系统 vibrancy 在分屏下持续重算模糊。
         .background(Color(nsColor: .windowBackgroundColor))
+        // 2026-12-07：只保留一颗返回钮，规格照系统「备忘录」的侧栏按钮实测值：
+        // 直径 36pt、与红绿灯同一行（中心离窗口顶 25.75pt）、右缘距侧栏分隔线 8pt（与「+」对齐）。
+        // 系统侧栏钮由 AppDelegate 从窗口 toolbar 摘除。
+        .overlay(alignment: .topTrailing) {
+            toolbarCircleButton(symbol: "chevron.left", help: T("back"),
+                                identifier: "aio.toolbar.back") { goBack() }
+                .padding(.trailing, 8)
+                .padding(.top, 7.75)
+                .ignoresSafeArea(edges: .top)
+        }
         // min=ideal=max=264 会把系统分隔条锁死，拖拽时与约束冲突，表现为抖动/回弹。
         // 给默认宽度和有效范围即可；不要把拖拽中的实时宽度写回 ideal，避免布局反馈。
-        .navigationSplitViewColumnWidth(min: 240, ideal: 264, max: 360)
+        // 2026-12-07：侧栏宽度锁定为默认的 264pt（最小＝理想＝最大），不再随内容变宽，也不能拖动。
+        .navigationSplitViewColumnWidth(min: 264, ideal: 264, max: 264)
     }
 
-    /// 侧栏导航圆钮：返回/首页使用相同尺寸、透明度与无障碍名称。
+    /// 侧栏导航圆钮：macOS 27 SDK 的液态玻璃（glassEffect），36pt 正圆，
+    /// 与系统「备忘录」的工具栏按钮同规格（实测 36pt、与红绿灯同行）。
     private func toolbarCircleButton(symbol: String, help: String,
                                      identifier: String,
                                      dimmed: Bool = false,
                                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
+                .font(.system(size: 15, weight: .semibold))
                 .opacity(dimmed ? 0.35 : 1)
+                .frame(width: 36, height: 36)
+                .contentShape(Circle())
+                .glassEffect(.regular.interactive(), in: .circle)
         }
+        .buttonStyle(.plain)
         .help(help)
         // 三颗钮的 SF Symbol 默认辅助名都叫 Back，逐一改成语义名（返回/首页/日志）。
         .accessibilityLabel(Text(help))
@@ -1945,8 +1981,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .background {
+                // 2026-12-07 用户令：去掉每一行的圆角底板（没有实际作用），恢复为只有选中行高亮。
+                // 选中行用纯色高亮，不再叠玻璃模糊：侧栏每秒随状态重算，模糊太贵。
                 if isSelected {
-                    // 选中行用纯色高亮，不再叠玻璃模糊：侧栏每秒随状态重算，模糊太贵。
                     shape.fill(Color.primary.opacity(0.09))
                         .matchedGeometryEffect(id: "sidebar-selection", in: sidebarSelection)
                 }
@@ -2031,57 +2068,83 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         refreshSeq += 1
         let seq = refreshSeq
         let group = DispatchGroup()
+        // 同轮两个请求的错误分别保留；任何一路失败都不能被另一路成功清掉。
+        var statusError: String?
+        var toolsError: String?
         group.enter()
         client.call("admin/status") { resp in
-            defer { group.leave() }
-            guard let result = resp["result"] as? [String: Any],
-                  let data = try? JSONSerialization.data(withJSONObject: result,
-                                                         options: [.sortedKeys]),
-                  let decoded = try? JSONDecoder().decode(HubStatus.self, from: data)
-            else {
+            guard let result = resp["result"] as? [String: Any] else {
                 // 取数失败不能静默：否则界面继续显示上一次的 PID / 工具数，
                 // 用户无法分辨「数据是旧的」还是「刚拉到的」。
-                if seq == self.refreshSeq {
-                    self.refreshError = self.errorText(resp, fallback: T("hub.status_failed"))
-                }
+                statusError = self.errorText(resp, fallback: T("hub.status_failed"))
+                if seq == self.refreshSeq { self.refreshError = statusError ?? toolsError }
+                group.leave()
                 return
             }
-            if seq == self.refreshSeq { self.refreshError = nil }
-            // sortedKeys 保证同内容同字节；内容不变就不触发视图重算。
-            let key = data.base64EncodedString()
-            guard key != lastStatusKey else { return }
-            lastStatusKey = key
-            status = decoded
+            // 序列化与解码离开主线程：轮询期间滚动不再被几 KB JSON 编码抢主线程。
+            DispatchQueue.global(qos: .utility).async {
+                defer { group.leave() }
+                guard let data = try? JSONSerialization.data(withJSONObject: result,
+                                                             options: [.sortedKeys]),
+                      let decoded = try? JSONDecoder().decode(HubStatus.self, from: data)
+                else {
+                    DispatchQueue.main.async {
+                        if seq == self.refreshSeq {
+                            self.refreshError = self.errorText(resp, fallback: T("hub.status_failed"))
+                        }
+                    }
+                    return
+                }
+                DispatchQueue.main.async {
+                    guard seq == self.refreshSeq else { return }
+                    self.refreshError = toolsError
+                    // sortedKeys 保证同内容同字节；内容不变就不触发视图重算。
+                    guard data != self.lastStatusData else { return }
+                    self.lastStatusData = data
+                    self.status = decoded
+                }
+            }
         }
         group.enter()
         client.call("admin/tools") { resp in
-            defer { group.leave() }
             guard let result = resp["result"] as? [String: Any],
-                  let raw = result["groups"] as? [String: [[String: Any]]],
-                  let data = try? JSONSerialization.data(withJSONObject: result,
-                                                         options: [.sortedKeys])
-            else {
-                if seq == self.refreshSeq {
-                    self.refreshError = self.errorText(resp, fallback: T("hub.tools_failed"))
-                }
+                  let raw = result["groups"] as? [String: [[String: Any]]] else {
+                toolsError = self.errorText(resp, fallback: T("hub.tools_failed"))
+                if seq == self.refreshSeq { self.refreshError = statusError ?? toolsError }
+                group.leave()
                 return
             }
-            if seq == self.refreshSeq { self.refreshError = nil }
-            let key = data.base64EncodedString()
-            guard key != lastToolsKey else { return }
-            lastToolsKey = key
-            var out: [String: [ToolItem]] = [:]
-            for (k, arr) in raw {
-                out[k] = arr.compactMap { d in
-                    guard let n = d["name"] as? String else { return nil }
-                    return ToolItem(name: n, description: d["description"] as? String ?? "",
-                                    enabled: d["enabled"] as? Bool,
-                                    effectiveLimit: (d["effective_limit"] as? NSNumber)?.intValue,
-                                    configuredLimit: (d["configured_limit"] as? NSNumber)?.intValue,
-                                    upstreamReady: (d["upstream_ready"] as? NSNumber)?.boolValue)
+            // 序列化与工具行构建全部在后台完成，主线程只做最小赋值。
+            DispatchQueue.global(qos: .utility).async {
+                defer { group.leave() }
+                guard let data = try? JSONSerialization.data(withJSONObject: result,
+                                                             options: [.sortedKeys]) else {
+                    DispatchQueue.main.async {
+                        if seq == self.refreshSeq {
+                            self.refreshError = self.errorText(resp, fallback: T("hub.tools_failed"))
+                        }
+                    }
+                    return
+                }
+                var out: [String: [ToolItem]] = [:]
+                for (k, arr) in raw {
+                    out[k] = arr.compactMap { d in
+                        guard let n = d["name"] as? String else { return nil }
+                        return ToolItem(name: n, description: d["description"] as? String ?? "",
+                                        enabled: d["enabled"] as? Bool,
+                                        effectiveLimit: (d["effective_limit"] as? NSNumber)?.intValue,
+                                        configuredLimit: (d["configured_limit"] as? NSNumber)?.intValue,
+                                        upstreamReady: (d["upstream_ready"] as? NSNumber)?.boolValue)
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard seq == self.refreshSeq else { return }
+                    self.refreshError = statusError
+                    guard data != self.lastToolsData else { return }
+                    self.lastToolsData = data
+                    self.groups = out
                 }
             }
-            groups = out
         }
         group.notify(queue: .main) { completion?() }
     }
@@ -2093,6 +2156,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
     /// 现改为「条数 + 首末 epoch + 末条 client/upstream」指纹比对：仍是 O(1)，
     /// 但覆盖首尾移动与末条身份变化；成本远低于每秒无脑写 @State 触发整树重算。
     private func refreshClientCalls() {
+        clientCallsScanSeq += 1
+        let seq = clientCallsScanSeq
         let activeKeys = Set(activeDownstreamPresence.map(\.key))
         let previousHistoryStamp = Self.historicalToolStamp
         DispatchQueue.global(qos: .utility).async {
@@ -2109,6 +2174,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             let tools: [String: String]? = historyStamp == previousHistoryStamp
                 ? nil : LogTail.readHistoricalTools(for: needed)
             DispatchQueue.main.async {
+                guard seq == self.clientCallsScanSeq else { return }
                 if let tools {
                     Self.historicalTools = DownstreamToolHistory.mergeLatestTools(
                         tools, older: Self.historicalTools)
@@ -2126,14 +2192,24 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
               let la = a.last, let lb = b.last else {
             return a.count == b.count && a.isEmpty
         }
-        return la.epoch == lb.epoch && la.client == lb.client && la.upstream == lb.upstream
+        if la.epoch == lb.epoch && la.client == lb.client && la.upstream == lb.upstream {
+            // 裁剪到上限后，首尾三条指纹可能相同但中间内容已前移。
+            // 仅在弱指纹相等时比较完整身份序列，避免每秒对全部调用做编码。
+            let identityA = a.map { "\($0.epoch)|\($0.client)|\($0.upstream)|\($0.tool)" }
+            let identityB = b.map { "\($0.epoch)|\($0.client)|\($0.upstream)|\($0.tool)" }
+            return identityA == identityB
+        }
+        return false
     }
 
     private func refreshLogs() {
+        logsScanSeq += 1
+        let seq = logsScanSeq
         DispatchQueue.global(qos: .utility).async {
             let parsed = LogTail.read()
             let calls = LogTail.readClientCalls()
             DispatchQueue.main.async {
+                guard seq == self.logsScanSeq else { return }
                 // 同上：日志侧再加首条 id 比对，覆盖「整段前移一行」这种条数不变的变化。
                 if parsed.count != logs.count
                     || parsed.first?.id != logs.first?.id
@@ -2232,6 +2308,12 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
                       event.clickCount % 2 == 0 else { return event }
                 let top = window.contentView?.bounds.height ?? 0
                 guard event.locationInWindow.y >= top - 32 else { return event }
+                // 标题栏区域内的按钮双击必须交给按钮，不能被窗口最大化吞掉。
+                if let contentView = window.contentView,
+                   let hit = contentView.hitTest(event.locationInWindow),
+                   hit is NSControl || hit.enclosingScrollView != nil {
+                    return event
+                }
                 self.toggleMaximized(window)
                 return nil
             }
@@ -2564,6 +2646,14 @@ struct HomeDashboard: View {
         clientLabel(call.clientName)
     }
 
+    private func matchesClientFilter(_ e: LogEvent, clientFilter: String) -> Bool {
+        let raw = e.clientName?.isEmpty == false ? e.clientName! : "unknown"
+        if clientFilter == "__unknown__" {
+            return raw.lowercased() == "unknown" || ideKey(raw) == "unknown"
+        }
+        return ideKey(raw) == clientFilter || raw == clientFilter
+    }
+
     /// 在线下游 key 集合：旧实现对每行都重扫一遍 clientCalls（最多上万条），
     /// 分屏拖拽时「每帧 × 每行 × 记录数」直接拖垮主线程（sample 实测热点即 callRow）。
     /// 现按「记录首末 + 活跃客户端数 + 5 秒时间片」缓存成 Set，行内只做 O(1) 命中。
@@ -2634,10 +2724,29 @@ struct HomeDashboard: View {
     /// 前提：服务端已把 ticket 补进终答 tool_call 行（本次同批改动 + 单测
     /// test_tool_call_log_line_carries_queue_ticket 实测通过）；改动前落盘的旧行没有
     /// ticket，会按单条显示，不会误并。
+    /// 合并行单槽缓存（与 ContentView.downstreamCache 同一模式，仅主线程渲染路径读写）。
+    /// 2026-12-07：body 会被 ideNow 每秒推进触发重算，旧实现每次都重新 filter+merge+sort，
+    /// 最多数千条日志每秒全量排一遍，顶部统计卡与调用表同时被拖住。
+    /// 现改为「5 秒桶 + logs 指纹 + 筛选条件」作缓存键，命中即复用上一批合并行；
+    /// 5 秒桶让时间窗边界最多晚 5 秒扫过一次，与 3 秒日志刷新同量级，可接受。
+    private static var callsCache: (key: String, value: [LogEvent])?
+
     private var calls: [LogEvent] {
+        // logs 指纹与 refreshLogs 的更新判据同源（条数 + 首末 id）：该判据下 logs 未变，
+        // 缓存键就不变，不会漏掉任何一次真正的日志更新。
+        let key = "\(Int(Date().timeIntervalSince1970 / 5))"
+            + "|\(logs.count)|\(logs.first?.id ?? "")|\(logs.last?.id ?? "")"
+            + "|\(logWindow)|\(upstreamFilter)|\(clientFilter)|\(resultFilter)"
+        if let cached = Self.callsCache, cached.key == key { return cached.value }
+        let value = buildCalls()
+        Self.callsCache = (key, value)
+        return value
+    }
+
+    private func buildCalls() -> [LogEvent] {
         let cutoff = callCutoff
-        let filtered = logs.filter { e in
-            guard e.epoch >= cutoff, belongsHere(e) else { return false }
+        let scopeFiltered = logs.filter { e in
+            guard belongsHere(e) else { return false }
             // 「最近工具调用」只收真实调用事件。event=log 是中枢自身的 admin 诊断行
             // （oauth_status / upstream_status 等轮询），没有下游身份，混进来会成排显示
             // 「log · 未知客户端 · 信息」，既误导身份判断，也把真实调用挤出视野。
@@ -2654,22 +2763,35 @@ struct HomeDashboard: View {
                     return false
                 }
             }
-            if clientFilter != "all" {
-                let raw = e.clientName?.isEmpty == false ? e.clientName! : "unknown"
-                if clientFilter == "__unknown__" {
-                    guard raw.lowercased() == "unknown" || ideKey(raw) == "unknown" else { return false }
-                } else {
-                    guard ideKey(raw) == clientFilter || raw == clientFilter else { return false }
-                }
-            }
             return true
         }
+        // 同一次调用的判定键必须带服务启动世代：ticket 是进程内自增，重启后会复用。
+        let groupKey = { (e: LogEvent) -> String? in
+            guard let ticket = e.ticket else { return nil }
+            return "\(e.bootID ?? "boot-unknown")#\(ticket)"
+        }
+        // 同组早期事件可能在时间窗外；只要任一阶段在窗内，就保留该次调用
+        // 的完整阶段序列，确保入队时间、阶段和行身份不随窗口边界漂移。
+        let groupsInWindow = Set(scopeFiltered.compactMap { e -> String? in
+            guard e.epoch >= cutoff else { return nil }
+            return groupKey(e)
+        })
+        let filtered = scopeFiltered.filter { e in
+            if e.epoch >= cutoff { return true }
+            if let key = groupKey(e) { return groupsInWindow.contains(key) }
+            return false
+        }
         let merged = mergeByTicket(filtered)
+        // 客户端筛选必须在合并之后：queue_enqueue / late_result 等阶段可能没有
+        // client_name，提前筛选会把它们删掉；合并时已从同组 tool_call 继承身份。
+        let clientMerged = clientFilter == "all"
+            ? merged
+            : merged.filter { matchesClientFilter($0, clientFilter: clientFilter) }
         let shown: [LogEvent]
         switch resultFilter {
-        case "failed": shown = merged.filter { callState($0) == .failed }
-        case "ok": shown = merged.filter { callState($0) == .ok }
-        default: shown = merged
+        case "failed": shown = clientMerged.filter { callState($0) == .failed }
+        case "ok": shown = clientMerged.filter { callState($0) == .ok }
+        default: shown = clientMerged
         }
         // 行数不再截断（交接件十七：去 suffix/prefix(200)）；时间窗默认 1 小时且不可选「全部」，
         // 列表用 LazyVStack 按需渲染，上限由时间窗与读取缓存（近 2 小时 / 6 万条）兜底。
@@ -2725,6 +2847,12 @@ struct HomeDashboard: View {
             let oldRank = phaseRank(callState(old))
             let newRank = phaseRank(callState(e))
             var merged = newRank >= oldRank ? e : old
+            // 超时后成功补取会写同 ticket 的 late_result/ok；它是这次调用的最终结果，
+            // 应取代先前的“超时待取”。其他事件仍按原 rank，失败终态不被成功覆盖。
+            if e.event == "late_result" && e.status == "ok"
+                && callState(old) == .timeout && callState(e) == .ok {
+                merged = e
+            }
             // 行身份保持稳定：合并前后同一行不会因代表事件切换而丢选中/滚动定位。
             merged.id = old.id
             merged.epoch = min(old.epoch, e.epoch)
@@ -2840,15 +2968,18 @@ struct HomeDashboard: View {
                         .transition(.opacity)
                     } else {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(Color.white)
                             .transition(.opacity)
                     }
                 }
                 .animation(Motion.easeInOut(0.16), value: refreshing)
-                .frame(width: 16, height: 16)
-                .frame(width: 28, height: 28)
-                .background(controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55), in: .circle)
+                // 2026-12-07：macOS 27 SDK 的液态玻璃（带色），36pt 正圆，
+                // 与侧栏返回钮、加号同一规格；窗口不是最前面时褪成灰色。
+                .frame(width: 36, height: 36)
+                .contentShape(Circle())
+                .glassEffect(.regular.tint(controlActiveState == .key ? Brand.blue : Color.gray)
+                                .interactive(), in: .circle)
             }
             .buttonStyle(.plain)
             .help(T("refresh"))
@@ -2877,7 +3008,7 @@ struct HomeDashboard: View {
         let runningCount = rows.filter { callState($0) == .running }.count
         let failedCount = rows.filter { callState($0) == .failed }.count
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3),
-                         spacing: 10) {
+                         spacing: 12) {
             metric(T("metric.queued"), "\(queuedCount)", "hourglass", .orange,
                    id: "aio.home.metric.queued")
             metric(T("metric.running"), "\(runningCount)", "bolt.fill", .green,
@@ -2902,9 +3033,9 @@ struct HomeDashboard: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
             }
-            .padding(12)
+            .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, minHeight: 74)
-            .glassCard(18)
+            .glassCard(Radii.statTile)
             .contentShape(Rectangle())
             .onTapGesture {
                 guard !issues.isEmpty else { return }
@@ -2941,7 +3072,7 @@ struct HomeDashboard: View {
             .accessibilityValue(Text(value))
             .accessibilityAddTraits(.isStaticText)
             .accessibilityIdentifier(id)
-            .glassCard(18)
+            .glassCard(Radii.statTile)
     }
 
 
@@ -3540,6 +3671,8 @@ struct UpstreamDetail: View {
             displayNameOverride = nil
             nameMessage = ""
             enabledOverride = nil
+            enabledMessage = ""
+            awaitingOAuth = false
             enabledOverrides.removeAll()
             limitOverrides.removeAll()
             limitNote.removeAll()
@@ -3652,7 +3785,19 @@ struct UpstreamDetail: View {
                     if oauth.state == "authorized" {
                         // 已授权：默认绿色状态；hover 时变红显示 Revoke，点击即撤销。
                         Button {
-                            client.call("admin/oauth_revoke", ["provider": oauth.provider]) { _ in onChanged() }
+                            client.call("admin/oauth_revoke", ["provider": oauth.provider]) { resp in
+                                if let err = resp["error"] as? [String: Any],
+                                   let message = err["message"] as? String {
+                                    enabledMessage = message
+                                } else if let message = resp["error"] as? String {
+                                    enabledMessage = message
+                                } else if resp["error"] != nil {
+                                    enabledMessage = T("oauth.begin_failed")
+                                } else {
+                                    enabledMessage = ""
+                                    onChanged()
+                                }
+                            }
                         } label: {
                             Text(hoveredOAuth ? T("oauth.revoke") : label(oauth.state))
                                 .font(.system(size: 12, weight: .semibold))
@@ -3675,8 +3820,12 @@ struct UpstreamDetail: View {
                                 if let r = resp["result"] as? [String: Any],
                                    let u = r["authorize_url"] as? String,
                                    let url = URL(string: u) {
-                                    awaitingOAuth = true
-                                    NSWorkspace.shared.open(url)
+                                    if NSWorkspace.shared.open(url) {
+                                        awaitingOAuth = true
+                                    } else {
+                                        awaitingOAuth = false
+                                        enabledMessage = T("oauth.begin_failed")
+                                    }
                                 } else {
                                     if let err = resp["error"] as? [String: Any],
                                        let message = err["message"] as? String {
@@ -3749,8 +3898,12 @@ struct UpstreamDetail: View {
                                 if result["auth_required"] as? Bool == true,
                                    let rawURL = result["authorize_url"] as? String,
                                    let url = URL(string: rawURL) {
-                                    self.awaitingOAuth = true
-                                    NSWorkspace.shared.open(url)
+                                    if NSWorkspace.shared.open(url) {
+                                        self.awaitingOAuth = true
+                                    } else {
+                                        self.awaitingOAuth = false
+                                        self.enabledMessage = T("oauth.begin_failed")
+                                    }
                                 }
                                 return
                             }
@@ -3856,8 +4009,7 @@ struct UpstreamDetail: View {
             .accessibilityValue(Text(value))
             .accessibilityAddTraits(.isStaticText)
             .accessibilityIdentifier(id)
-            .background(Color.primary.opacity(0.06),
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .glassCard(Radii.statTile)
     }
 
 
@@ -3912,8 +4064,15 @@ struct UpstreamDetail: View {
                     Button {
                         client.call("admin/http_token_copy") { resp in
                             if let r = resp["result"] as? [String: Any],
-                               let t = r["token"] as? String {
+                               let t = r["token"] as? String, !t.isEmpty {
                                 copy(t, tag: "token", silent: true)
+                            } else if let err = resp["error"] as? [String: Any],
+                                      let message = err["message"] as? String {
+                                enabledMessage = message
+                            } else if let message = resp["error"] as? String {
+                                enabledMessage = message
+                            } else {
+                                enabledMessage = T("copy.failed")
                             }
                         }
                     } label: {
@@ -4582,6 +4741,8 @@ private struct AddMCPSheet: View {
                           systemImage: copied ? "checkmark" : "doc.on.doc")
                 }
                 .buttonStyle(.glassProminent)
+                // 2026-12-07：用项目自己的品牌蓝（与侧栏「+」、刷新钮同色）。
+                .tint(Brand.blue)
                 .accessibilityIdentifier("aio.addsheet.copy")
                 .accessibilityLabel(Text(T("copy.fulltext")))
                 Button { dismiss() } label: {
@@ -4626,11 +4787,12 @@ private struct GlassSegmented: View {
     @State private var trackWidth: CGFloat = 0
 
     /// 统一的换段入口：点击与拖动共用，避免两条路径写出不同行为。
+    /// 2026-12-07：不再在 commit 里包 withAnimation——body 上已有
+    /// `.animation(spring, value: selection)`，双层动画叠加会拉长滑动过程，
+    /// 切换后较长一段时间内胶囊还在路上（用户截图即错位）。单一动画源即可。
     private func commit(_ tag: String) {
         guard tag != selection else { return }
-        withAnimation(Motion.spring(duration: 0.34, bounce: 0.24)) {
-            selection = tag
-        }
+        selection = tag
         onCommit?(tag)
     }
 
@@ -4646,6 +4808,10 @@ private struct GlassSegmented: View {
             .foregroundStyle(selected ? Color.white : Color.primary.opacity(0.9))
             .lineLimit(1)
             .minimumScaleFactor(0.8)
+            // 2026-12-07 像素实测：文字墨迹中心比选中胶囊中心低 0.5pt
+            // （2x 截图内边距 上 25px / 下 23px，水平 0 偏差）。CJK 字形在行盒里
+            // 天然偏下，上移半像素后与滑块中心严格同轴。
+            .offset(y: -0.5)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Capsule(style: .continuous))
             .onTapGesture { commit(tag) }
@@ -4664,8 +4830,9 @@ private struct GlassSegmented: View {
                             Capsule(style: .continuous)
                                 .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.6)
                         )
+                        // 阴影不偏移：只往下方投影会让胶囊看起来不在轨道中心。
                         .shadow(color: (activeState == .key ? Brand.blue : Color.black)
-                                    .opacity(0.28), radius: 5, y: 2)
+                                    .opacity(0.22), radius: 4, y: 0)
                         .matchedGeometryEffect(id: "mode-selection", in: selectionGlass)
                 }
             }
@@ -4717,9 +4884,11 @@ private struct GlassSegmented: View {
         )
         .glassEffect(.regular.interactive(), in: Capsule(style: .continuous))
         .animation(Motion.easeInOut(0.15), value: activeState)
-        // 切换上游时每个上游的 mode 不同（如直通→限流）：让选中胶囊以 Liquid Glass
-        // 弹性动画滑到新位置，而不是瞬移。
-        .animation(Motion.spring(duration: 0.34, bounce: 0.24), value: selection)
+        // 切换上游时每个上游的 mode 不同（如直通→限流）：选中胶囊用弹簧滑到新位置。
+        // 2026-12-07：0.34s/bounce0.24 的慢弹簧让切换后数百毫秒内胶囊仍在半路，
+        // 截图/肉眼会认为「文字和滑块没对齐」；收紧为 0.2s 低回弹，点击即基本就位，
+        // 保留滑动效果但消除可感知的歪斜窗口。仍是官方 spring，不自绘曲线。
+        .animation(Motion.spring(duration: 0.2, bounce: 0.08), value: selection)
         .frame(height: 46)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(accessibilityID)

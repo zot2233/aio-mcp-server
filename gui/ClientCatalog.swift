@@ -61,7 +61,18 @@ enum ClientCatalog {
             return ClientCatalogEntry(key: "qodercn", label: "Qoder CN", needles: [])
         }
         return entries.first { entry in
-            entry.needles.contains { n.contains($0) }
+            entry.needles.contains { needle in
+                // 多词/连写产品名保留原有宽松包含匹配；zed/cursor/trae 等
+                // 短词只在独立 token 或明确的连接形式中命中，避免误识别普通单词。
+                if ["trae", "cursor", "zed"].contains(needle) {
+                    if toks.contains(needle) { return true }
+                    if needle == "trae", n.hasPrefix("trae-") || n.hasPrefix("trae_") {
+                        return true
+                    }
+                    return false
+                }
+                return n.contains(needle)
+            }
         }
     }
 

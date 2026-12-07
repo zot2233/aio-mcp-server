@@ -55,6 +55,11 @@ enum ClientCatalogTestMain {
 
         // 白名单只按整词匹配：短品牌词不能命中更长的单词。
         check(ClientCatalog.match("traefik") == nil, "traefik is not Trae")
+        check(ClientCatalog.match("publicized") == nil, "publicized is not Zed")
+        check(ClientCatalog.match("precursor") == nil, "precursor is not Cursor")
+        check(ClientCatalog.match("curriculum") == nil, "curriculum is not Cursor")
+        check(ClientCatalog.match("precursor-cli") == nil, "precursor-cli is not Cursor")
+        check(ClientCatalog.match("precursor_ai") == nil, "precursor_ai is not Cursor")
         check(ClientCatalog.match("WorkBuddy")?.key == ClientCatalog.match("work_buddy")?.key,
               "WorkBuddy 与 work_buddy 归一到同一 key")
         check(ClientCatalog.match("TypeScript") == nil, "TypeScript is not a client")

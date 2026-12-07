@@ -429,6 +429,7 @@ class Job:
         # 2026-12-04 审查 A3：记录下游 JSON-RPC 请求 id，供 notifications/cancelled
         # 按 request id 反查仍在排队的 job（_upstream_call/_process_call 提交后写入）。
         self.request_id = None
+        self.connection_id = None
         # 2026-12-04 审查 A1：入队瞬间的队列快照（Scheduler.submit 在 cv 持锁期间捕获）。
         # 旧日志在 submit 返回后才读 len(waiting)/job.position/job.eta，而调度线程可能
         # 已把 job 取走，落盘出 queue_len=0 却 position=1 的自相矛盾行。只改日志口径。
@@ -820,16 +821,20 @@ class Scheduler:
             w.notify_update()
         return result
 
-    def cancel_by_request_id(self, rid):
+    def cancel_by_request_id(self, rid, connection_id=None):
         # 2026-12-04 审查 A3：下游 notifications/cancelled 按 JSON-RPC request id 撤单。
         # 只取消仍在排队的 job；running 的不动（上游已在执行，强杀会让上游连接脏），
         # 返回 False。命中则复用 cancel(ticket) 的既有取消路径：waiting 摘除、
         # group_owner 清理、event.set、cv 锁外通知排队者。成功返回被取消的 Job。
+        # Unix 连接用 connection_id 限定作用域；HTTP 共享 Bearer、无 MCP session，
+        # connection_id=None 时保留原有按 request id 全局匹配的行为。
         waiters = []
         hit = None
         with self.cv:
             for j in list(self.waiting):
-                if j.request_id == rid and not j.cancelled:
+                same_connection = (connection_id is None
+                                   or getattr(j, "connection_id", None) == connection_id)
+                if j.request_id == rid and same_connection and not j.cancelled:
                     j.cancelled = True
                     j.state = "cancelled"
                     j.finished_at = time.time()
@@ -1471,7 +1476,7 @@ class Upstream:
         return vals[idx], False
 
     def submit(self, exposed, native, params, notify, client_name=None,
-               client_verified=False):
+               client_verified=False, request_id=None, connection_id=None):
         if not self.enabled:
             raise UpstreamDown(f"upstream {self.name} disabled")
         if not self.ready and not self.ever_ready:
@@ -1480,6 +1485,8 @@ class Upstream:
         job = Job(tk, "upstream", exposed, native, params, notify)
         job.client_name = client_name
         job.client_verified = bool(client_verified)
+        job.request_id = request_id
+        job.connection_id = connection_id
         job.mode = self.queue_mode
         job.priority = self.queue_priority
         job.upstream = self
@@ -1613,6 +1620,8 @@ class Upstream:
         with self.restart_lock:
             with self.life_lock:
                 self.stopping = False
+                if self.remote_rpc is not None:
+                    self.remote_rpc.stopping = False
                 self.ready = False
                 self.lifecycle_gen += 1
             self.restarting = False
@@ -1685,6 +1694,7 @@ class AioServer:
         self.auth_state_lock = threading.RLock()
         self.active_clients = {}     # connection id -> 已 initialize 的下游
         self.active_clients_lock = threading.RLock()
+        self.config_lock = threading.RLock()
         for _u in self.upstreams:
             if _u.spec.get("oauth"):
                 _u.token_provider = (lambda n=_u.raw_name:
@@ -1718,13 +1728,21 @@ class AioServer:
             return lambda: None
         return lambda: self.cred_store.resolve(ref)
 
+    def _get_config_lock(self):
+        lock = getattr(self, "config_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self.config_lock = lock
+        return lock
+
     def save_config(self):
         try:
-            tmp = self.cfg_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.cfg, f, ensure_ascii=False, indent=2)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, self.cfg_path)
+            with self._get_config_lock():
+                tmp = f"{self.cfg_path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.cfg, f, ensure_ascii=False, indent=2)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, self.cfg_path)
         except Exception as e:
             self.logger.log(f"config save fail: {type(e).__name__}")
 
@@ -1829,24 +1847,42 @@ class AioServer:
             timeout = float(spec.get("timeoutSeconds", 60))
             limit = int(spec.get("outputByteLimit", 2 * 1024 * 1024))
             stdin_data = args.get("stdin") if isinstance(args, dict) else None
+            if stdin_data is not None and not isinstance(stdin_data, str):
+                raise ValueError("stdin must be a string")
             kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                           cwd=HOME, env=self._env_for_process(), start_new_session=True)
             cp = subprocess.Popen(
                 argv,
                 stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
                 **kwargs)
+            # start_new_session=True 使 pgid 在 Popen 后立即固定为 cp.pid；
+            # 直接子进程可能先退出，不能等超时后再 getpgid。
+            pgid = cp.pid
             try:
                 out_s, err_s = cp.communicate(input=stdin_data, timeout=timeout)
             except subprocess.TimeoutExpired:
                 # 超时只杀直接子进程会留下孙进程；按进程组整组回收。
                 try:
-                    os.killpg(os.getpgid(cp.pid), signal.SIGKILL)
+                    os.killpg(pgid, signal.SIGKILL)
                 except Exception:
                     try:
                         cp.kill()
                     except Exception:
                         pass
                 cp.communicate()
+                raise
+            except Exception:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        cp.kill()
+                    except Exception:
+                        pass
+                try:
+                    cp.communicate()
+                except Exception:
+                    pass
                 raise
             out = (out_s or "")
             if err_s:
@@ -2041,9 +2077,10 @@ class AioServer:
         return sorted(set(names))
 
     def persist_tool_switches(self):
-        ts = self.cfg.setdefault("tool_switches", {})
-        ts["disabled"] = sorted(self.disabled_tools)
-        self.save_config()
+        with self._get_config_lock():
+            ts = self.cfg.setdefault("tool_switches", {})
+            ts["disabled"] = sorted(self.disabled_tools)
+            self.save_config()
 
     def _set_tools_enabled(self, names, enabled):
         known = set(self.all_tool_names()) | set(self.disabled_tools)
@@ -2464,7 +2501,9 @@ class AioServer:
                 self._process_call(req, mid, name, route, args, notify, send_logged,
                                    client_name=client_name,
                                    client_version=client_version,
-                                   job_sink=ctx)
+                                   job_sink=ctx,
+                                   connection_id=(conn_ctx or {}).get("connection_id")
+                                   if conn_ctx and conn_ctx.get("transport") == "unix" else None)
                 return
             if kind == "upstream":
                 up, native = route
@@ -2474,7 +2513,9 @@ class AioServer:
                                     client_version=client_version,
                                     client_verified=bool(
                                         (conn_ctx or {}).get("peer_uid") is not None),
-                                    job_sink=ctx)
+                                    job_sink=ctx,
+                                    connection_id=(conn_ctx or {}).get("connection_id")
+                                    if conn_ctx and conn_ctx.get("transport") == "unix" else None)
                 return
             self._error(send_logged, mid, f"未知工具：{name}",
                         code="UNKNOWN_TOOL", tool=name, upstream=owner_label,
@@ -2495,13 +2536,14 @@ class AioServer:
 
     def _upstream_call(self, req, mid, name, route, args, notify, send,
                        client_name=None, client_version=None,
-                       client_verified=False, job_sink=None):
+                       client_verified=False, job_sink=None, connection_id=None):
         up, native = route
         auth_generation = self.auth_recovery_generations.get(up.raw_name, 0)
         try:
             job = up.submit(
                 name, native, args, notify, client_name=client_name,
-                client_verified=client_verified)
+                client_verified=client_verified, request_id=mid,
+                connection_id=connection_id)
             # 2026-12-04 审查 Q2：把 ticket 回填给 handle_call 的 ctx，让终答那条 tool_call
             # 日志行也带上 ticket（响应体本身不带）。真实日志实测：24337 条 tool_call 有 0 条
             # 带 ticket、全部带 call_id，而 call_id 是「每连接自增」会跨连接重号，ticket 又会随
@@ -2677,13 +2719,16 @@ class AioServer:
         })
 
     def _process_call(self, req, mid, name, spec, args, notify, send,
-                      client_name=None, client_version=None, job_sink=None):
+                      client_name=None, client_version=None, job_sink=None,
+                      connection_id=None):
         tk = new_ticket()
         # 2026-12-04 审查 Q2：同 _upstream_call——ticket 生成即回填 ctx，
         # 使 process_wait / process_done / 终答 tool_call 三类行共享同一 join 键。
         if job_sink is not None:
             job_sink["ticket"] = tk
         job = Job(tk, "process", name, spec.get("id") or name, args, notify)
+        job.request_id = mid
+        job.connection_id = connection_id
         job.spec = spec
         job.pool = self.process_pool
         job.mode = self.process_pool.queue_mode
@@ -2876,13 +2921,19 @@ class AioServer:
                                                    "ticket": tk}}})
             return
         payload = j.result if j.result is not None else {"error": j.error}
+        tool_error = bool(j.error)
+        if isinstance(payload, dict):
+            nested = payload.get("result")
+            if payload.get("isError") or (
+                    isinstance(nested, dict) and nested.get("isError")):
+                tool_error = True
         blob = json.dumps(payload, ensure_ascii=False)
         chunk = blob[offset:offset + limit] if limit > 0 else blob[offset:]
         more = offset + len(chunk) < len(blob)
         send({"jsonrpc": "2.0", "id": mid,
               "result": {"content": [{"type": "text", "text": chunk}],
-                         "isError": bool(j.error),
-                         "structuredContent": {"ok": j.error is None,
+                         "isError": tool_error,
+                         "structuredContent": {"ok": not tool_error,
                                                "state": j.state, "ticket": tk,
                                                "total_chars": len(blob),
                                                "offset": offset,
@@ -3272,7 +3323,9 @@ class AioServer:
             if isinstance(rid, bool) or not isinstance(rid, (str, int)):
                 return
             reason = params.get("reason")
-            job = self.scheduler.cancel_by_request_id(rid)
+            conn_id = ((conn_ctx or {}).get("connection_id")
+                       if conn_ctx and conn_ctx.get("transport") == "unix" else None)
+            job = self.scheduler.cancel_by_request_id(rid, connection_id=conn_id)
             if job is not False:
                 self.logger.log(f"cancel downstream rid={rid} ticket={job.ticket} "
                                 f"tool={job.tool} upstream={job.pool.name} "
@@ -3307,7 +3360,17 @@ class AioServer:
             if method not in ("admin/status", "admin/tools"):
                 self.logger.log(f"admin {method}")
             try:
-                result = self._admin(method, params, conn_ctx)
+                config_write_methods = {
+                    "admin/set_queue", "admin/set_display_name", "admin/set_enabled",
+                    "admin/tool_switches", "admin/set_tool_enabled",
+                    "admin/set_tools_enabled", "admin/set_upstream_tools_enabled",
+                    "admin/set_tool_limit", "admin/set_error_policy", "admin/kill_switch",
+                }
+                if method in config_write_methods:
+                    with self._get_config_lock():
+                        result = self._admin(method, params, conn_ctx)
+                else:
+                    result = self._admin(method, params, conn_ctx)
                 emit({"jsonrpc": "2.0", "id": mid, "result": result})
             except Exception as e:
                 emit({"jsonrpc": "2.0", "id": mid,
@@ -3712,8 +3775,16 @@ class AioServer:
 
     def _register_active_client(self, conn_ctx):
         conn_ctx.setdefault("initialized_at", time.time())
+        conn_ctx.setdefault("connection_id", uuid.uuid4().hex)
         with self.active_clients_lock:
             self.active_clients[conn_ctx["connection_id"]] = dict(conn_ctx)
+
+    def _unregister_active_client(self, conn_ctx):
+        connection_id = (conn_ctx or {}).get("connection_id")
+        if not connection_id:
+            return
+        with self.active_clients_lock:
+            self.active_clients.pop(connection_id, None)
 
     def _client_app_name(self, pid):
         """从 peer 进程及其父链提取 .app 名；不返回完整命令行。"""

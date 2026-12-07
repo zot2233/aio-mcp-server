@@ -26,14 +26,14 @@ class SidebarContractTests(unittest.TestCase):
         self.assertNotIn("com.apple.SwiftUI.navigationSplitView.toggleSidebar", self.text)
         self.assertNotIn("aio.toolbar.sidebar", self.text)
 
-    def test_back_home_live_in_sidebar_not_detail_toolbar(self):
+    def test_back_lives_in_sidebar_not_detail_toolbar(self):
         start = self.text.index("private var sidebar: some View {")
         end = self.text.index("/// 侧栏导航圆钮", start)
         sidebar = self.text[start:end]
         self.assertIn('identifier: "aio.toolbar.back"', sidebar)
-        self.assertIn('identifier: "aio.toolbar.home"', sidebar)
+        # 2026-12-07 用户裁定：顶部只保留返回钮，首页钮删除（回首页改点侧栏标题）。
+        self.assertNotIn('identifier: "aio.toolbar.home"', sidebar)
         self.assertIn("{ goBack() }", sidebar)
-        self.assertIn("navHistory.removeAll()", sidebar)
         self.assertNotIn(".toolbar {", self.text)
         # 2026-12-06：取消 NavigationStack 的 push/pop，MCP→首页与 MCP↔MCP 同款（瞬时复原）。
         self.assertNotIn("NavigationStack {", self.text)
@@ -45,8 +45,9 @@ class SidebarContractTests(unittest.TestCase):
         self.assertNotIn("SidebarOverlayToggle", self.text)
         self.assertNotIn(".sharedBackgroundVisibility(.hidden)", self.text)
 
-    def test_sidebar_width_remains_resizable(self):
-        self.assertIn(".navigationSplitViewColumnWidth(min: 240, ideal: 264, max: 360)", self.text)
+    def test_sidebar_width_is_locked_at_default(self):
+        # 2026-12-07 用户令：侧栏宽度锁定为默认宽度 264，不再可拖拽。
+        self.assertIn(".navigationSplitViewColumnWidth(min: 264, ideal: 264, max: 264)", self.text)
 
     def test_window_min_width_is_not_counted_twice_by_split_view(self):
         # 真机实测：根 frame(minWidth:1100) 会被当成详情列下限。
@@ -175,7 +176,10 @@ class SidebarContractTests(unittest.TestCase):
         # 菜单栏图标必须由 App 图标同源矢量渲染成单色模板，不再手画近似形状。
         self.assertIn("ImageRenderer(content: AIOMMark(size: 18, monochrome: true))", app)
         self.assertIn("image.isTemplate = true", app)
-        self.assertIn("item.menu = menu", app)
+        # 2026-12-07：改为自绘视图——左键直接开窗，右键才弹菜单；不再常驻 item.menu
+        # （macOS 27 会给挂菜单的自定义图像状态项加玻璃底）。
+        self.assertIn("item.view = view", app)
+        self.assertNotIn("item.menu = menu", app)
         self.assertIn("打开 AIO MCP", app)
         self.assertIn("var monochrome: Bool = false", self.text)
 
