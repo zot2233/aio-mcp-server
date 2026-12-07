@@ -665,12 +665,26 @@ class Scheduler:
         self.logger = logger
         self.cv = threading.Condition()
         self.waiting = []
+        # 已绑定 request_id、尚未入队的 job。取消通知到达这个窗口时，
+        # 必须能在同一把 cv 下被看到，否则撤单会返回 False 而任务仍然开跑。
+        self.reserved = []
         self.running = {}
         self.up_running = collections.Counter()
         self.tool_running = collections.Counter()
         self.group_owner = {}
         self.stopping = False
         self.thread = None
+
+    def reserve(self, job):
+        with self.cv:
+            self.reserved.append(job)
+
+    def unreserve(self, job):
+        with self.cv:
+            try:
+                self.reserved.remove(job)
+            except ValueError:
+                pass
 
     def start(self):
         self.thread = threading.Thread(target=self._loop, daemon=True)
@@ -691,6 +705,18 @@ class Scheduler:
 
     def submit(self, job, up_limit, tool_limit, group=None):
         with self.cv:
+            try:
+                self.reserved.remove(job)
+            except (AttributeError, ValueError):
+                pass
+            # 取消发生在 reserve 之后、入队之前：不得再进 waiting。
+            # event 已由取消方 set，调用方的 wait 会立刻拿回 cancelled 状态。
+            if job.cancelled:
+                job.state = "cancelled"
+                job.finished_at = job.finished_at or time.time()
+                self._recompute_locked()
+                self.cv.notify_all()
+                return False
             if group:
                 owner = self.group_owner.get(group)
                 if owner is not None and owner is not job:
@@ -816,7 +842,17 @@ class Scheduler:
                     result = True
                     break
             else:
-                result = False if ticket in self.running else None
+                for j in list(getattr(self, "reserved", [])):
+                    if j.ticket == ticket and not j.cancelled:
+                        j.cancelled = True
+                        j.state = "cancelled"
+                        j.finished_at = time.time()
+                        self.reserved.remove(j)
+                        j.event.set()
+                        result = True
+                        break
+                if result is None:
+                    result = False if ticket in self.running else None
         for w in waiters:
             w.notify_update()
         return result
@@ -847,6 +883,18 @@ class Scheduler:
                     waiters = list(self.waiting)
                     hit = j
                     break
+            if hit is None:
+                for j in list(getattr(self, "reserved", [])):
+                    same_connection = (connection_id is None
+                                       or getattr(j, "connection_id", None) == connection_id)
+                    if j.request_id == rid and same_connection and not j.cancelled:
+                        j.cancelled = True
+                        j.state = "cancelled"
+                        j.finished_at = time.time()
+                        self.reserved.remove(j)
+                        j.event.set()
+                        hit = j
+                        break
         for w in waiters:
             w.notify_update()
         return hit if hit is not None else False
@@ -1496,12 +1544,19 @@ class Upstream:
         up_limit = self.limits.upstream_limit(self)
         tool_limit = self.limits.tool_limit(exposed, up_limit)
         group = self.limits.group_for(exposed)
+        # 先把 job 暴露给取消扫描，再入队：消除「已绑定 request_id、尚未进入 waiting」
+        # 的窗口里撤单找不到任务的竞态。
+        self.scheduler.reserve(job)
         try:
-            self.scheduler.submit(job, up_limit, tool_limit, group)
+            enqueued = self.scheduler.submit(job, up_limit, tool_limit, group)
         except MutexBusy:
             with TASKS_LOCK:
                 TASKS.pop(tk, None)
+            self.scheduler.unreserve(job)
             raise
+        if not enqueued:
+            # 入队前已被取消：不写 queue_enqueue，调用方按 cancelled 终态返回。
+            return job
         if self.queue_mode == "off":
             job.cancellable = False
             # 2026-12-04 审查 A1：direct 行本就不带队列字段（无竞态可修），
@@ -1838,6 +1893,32 @@ class AioServer:
             return b[:cut].decode("utf-8", "ignore") + f"\n...[truncated {len(b) - cut} bytes]"
         return text
 
+    @staticmethod
+    def _reap_process_group(cp, pgid):
+        """超时/异常后回收进程组，禁止无参 communicate()。
+
+        孙进程可能 setsid 逃出 cp.pid 进程组并继承 stdout/stderr；只要父进程还持有
+        管道读端，无超时的 communicate() 就会一直等它退出。关闭管道即解除该等待，
+        再对直接子进程做有界 wait。
+        """
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except Exception:
+            try:
+                cp.kill()
+            except Exception:
+                pass
+        for stream in (cp.stdin, cp.stdout, cp.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+        try:
+            cp.wait(timeout=5)
+        except Exception:
+            pass
+
     def _run_process(self, job):
         spec = job.spec
         args = job.params
@@ -1862,27 +1943,10 @@ class AioServer:
                 out_s, err_s = cp.communicate(input=stdin_data, timeout=timeout)
             except subprocess.TimeoutExpired:
                 # 超时只杀直接子进程会留下孙进程；按进程组整组回收。
-                try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        cp.kill()
-                    except Exception:
-                        pass
-                cp.communicate()
+                self._reap_process_group(cp, pgid)
                 raise
             except Exception:
-                try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        cp.kill()
-                    except Exception:
-                        pass
-                try:
-                    cp.communicate()
-                except Exception:
-                    pass
+                self._reap_process_group(cp, pgid)
                 raise
             out = (out_s or "")
             if err_s:
@@ -2738,11 +2802,14 @@ class AioServer:
         up_limit = self.limits.upstream_limit(self.process_pool)
         tool_limit = self.limits.tool_limit(name, up_limit)
         group = self.limits.group_for(name)
+        # 同 _upstream_call：先暴露给取消扫描，再入队。
+        self.scheduler.reserve(job)
         try:
             self.scheduler.submit(job, up_limit, tool_limit, group)
         except MutexBusy as e:
             with TASKS_LOCK:
                 TASKS.pop(tk, None)
+            self.scheduler.unreserve(job)
             self.logger.emit("call_reject", upstream="process", tool=name,
                              ticket=e.owner.ticket, reason="mutex_busy",
                              group=e.group, owner_tool=e.owner.tool)
@@ -2921,7 +2988,8 @@ class AioServer:
                                                    "ticket": tk}}})
             return
         payload = j.result if j.result is not None else {"error": j.error}
-        tool_error = bool(j.error)
+        # 取消不是成功终态：取消时 result/error 都可能为空，不能因此派生成 ok=true。
+        tool_error = bool(j.error) or j.state == "cancelled" or bool(j.cancelled)
         if isinstance(payload, dict):
             nested = payload.get("result")
             if payload.get("isError") or (
@@ -3548,27 +3616,43 @@ class AioServer:
         已就绪，retry_scheduled 表示是否确有后台重试。单纯重新授权不改变
         enabled；进程启动失败不写成 OAuth 失效，避免恢复后仍被鉴权门锁住。
         """
-        if provider in self.auth_intent:
-            # 新令牌已经由 oauth.finish 保存；推进恢复代次，隔离旧在途响应。
+        # 与 admin/kill_switch 共用管理写锁：回调判定、启用/回滚、配置保存和
+        # 全局停机闸必须在同一临界区内，否则回调可以在 kill switch 之后把上游拉起。
+        with self._get_config_lock():
+            intent = provider in self.auth_intent
+            if self.kill_switch:
+                # 全局停机闸已开：授权令牌可以保存，但禁止据此启用/启动上游。
+                self.auth_intent.pop(provider, None)
+                up = next((u for u in self.upstreams if u.raw_name == provider), None)
+                if up is not None:
+                    up.enabled = False
+                    up.spec["enabled"] = False
+                    up.stop()
+                self.save_config()
+                self.logger.log(f"auth reload blocked by kill switch up={provider}")
+                return {"enable_requested": intent, "ok": False,
+                        "retry_scheduled": False, "blocked_by_kill_switch": True}
+            if intent:
+                # 新令牌已经由 oauth.finish 保存；推进恢复代次，隔离旧在途响应。
+                self._clear_auth_failure_after_recovery(provider)
+                ok = self._enable_after_auth(provider)
+                # 启动失败时 _enable_after_auth 已按既有语义回滚为停用并 stop，
+                # 不能再调用会被 stopping 拒绝的 retry_async，也不能假称会自动重试。
+                return {"enable_requested": True, "ok": ok, "retry_scheduled": False}
+            up = next((u for u in self.upstreams if u.raw_name == provider), None)
+            if up is not None and up.enabled:
+                self._clear_auth_failure_after_recovery(provider)
+                # start_once() 内部会先杀旧进程，再用最新钥匙串重建 env。
+                up.resume()
+                ok = up.start_once()
+                retry_scheduled = False
+                if not ok:
+                    # 进程启动失败不是 OAuth 失效；ready=false 已独立反映不可用。
+                    retry_scheduled = bool(up.retry_async())
+                return {"enable_requested": False, "ok": ok,
+                        "retry_scheduled": retry_scheduled}
             self._clear_auth_failure_after_recovery(provider)
-            ok = self._enable_after_auth(provider)
-            # 启动失败时 _enable_after_auth 已按既有语义回滚为停用并 stop，
-            # 不能再调用会被 stopping 拒绝的 retry_async，也不能假称会自动重试。
-            return {"enable_requested": True, "ok": ok, "retry_scheduled": False}
-        up = next((u for u in self.upstreams if u.raw_name == provider), None)
-        if up is not None and up.enabled:
-            self._clear_auth_failure_after_recovery(provider)
-            # start_once() 内部会先杀旧进程，再用最新钥匙串重建 env。
-            up.resume()
-            ok = up.start_once()
-            retry_scheduled = False
-            if not ok:
-                # 进程启动失败不是 OAuth 失效；ready=false 已独立反映不可用。
-                retry_scheduled = bool(up.retry_async())
-            return {"enable_requested": False, "ok": ok,
-                    "retry_scheduled": retry_scheduled}
-        self._clear_auth_failure_after_recovery(provider)
-        return {"enable_requested": False, "ok": True, "retry_scheduled": False}
+            return {"enable_requested": False, "ok": True, "retry_scheduled": False}
 
     def _error_policy(self):
         p = self.cfg.get("error_policy") or {}
@@ -4214,7 +4298,9 @@ class AioServer:
                     # 再以最新钥匙串重建 env。
                     reload_result = hub._finish_oauth_reload(provider)
                     if not reload_result["ok"]:
-                        if reload_result["retry_scheduled"]:
+                        if reload_result.get("blocked_by_kill_switch"):
+                            msg = "授权成功，但全局停机闸已开启，上游保持关闭。"
+                        elif reload_result["retry_scheduled"]:
                             msg = "授权成功，但上游重载失败，后台重试已接续；请稍后查看状态。"
                         elif reload_result["enable_requested"]:
                             msg = "授权成功，但上游启动失败，开关已回落到关闭；请查看状态后重新启用。"

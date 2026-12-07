@@ -61,7 +61,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
             if NSApp.windows.isEmpty { self.createFallbackWindow() }
-            for w in NSApp.windows {
+            // 2026-12-07：NSApp.windows 里也有菜单栏状态项自己的窗口（每块屏一个，2560×30）。
+            // 旧循环把它们一并 configureWindow → isOpaque=true + windowBackgroundColor，
+            // 菜单栏图标后面因此常驻一块通栏白底。状态项窗口不能成为主窗口，按此过滤。
+            for w in NSApp.windows where w.canBecomeMain {
                 self.configureWindow(w)
                 w.makeKeyAndOrderFront(nil)
             }

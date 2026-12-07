@@ -6,6 +6,7 @@
 import json
 import os
 import queue
+import signal
 import socket
 import subprocess
 import sys
@@ -377,6 +378,229 @@ class CancelScopeDefectTest(unittest.TestCase):
         scheduler.waiting.append(third)
         hit = scheduler.cancel_by_request_id(8)
         self.assertIs(hit, third)
+
+
+class ProcessEscapeDefectTest(unittest.TestCase):
+    def test_escaped_setsid_grandchild_cannot_block_reaping(self):
+        srv = _process_server()
+        pidfile = tempfile.NamedTemporaryFile(delete=False).name
+        code = (
+            "import os, signal, time\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    os.setsid()\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"    open({pidfile!r}, 'w').write(str(os.getpid()))\n"
+            "    time.sleep(6)\n"
+            "    os._exit(0)\n"
+            "else:\n"
+            "    time.sleep(0.1)\n"
+            "    os._exit(0)\n"
+        )
+        job = _process_job({"code": code})
+        job.spec["timeoutSeconds"] = 0.3
+        started = time.monotonic()
+        try:
+            srv._run_process(job)
+            elapsed = time.monotonic() - started
+            self.assertEqual(job.state, "error")
+            self.assertIn("timeout after", job.error)
+            self.assertLess(elapsed, 3.0,
+                            "setsid 逃出进程组的孙进程持有管道时也不能无限等待")
+        finally:
+            try:
+                with open(pidfile, encoding="utf-8") as fh:
+                    os.kill(int(fh.read().strip()), signal.SIGKILL)
+            except Exception:
+                pass
+            try:
+                os.unlink(pidfile)
+            except OSError:
+                pass
+
+
+class CancelBeforeEnqueueDefectTest(unittest.TestCase):
+    def test_cancel_in_reserve_window_prevents_enqueue(self):
+        class _Limits:
+            global_max = 4
+
+        sched = server.Scheduler(None, _Limits(), [], _Logger())
+        job = server.Job(901, "upstream", "t", "t", {}, lambda *_: None)
+        job.request_id = 77
+        job.connection_id = "conn-a"
+        sched.reserve(job)
+        # 取消发生在 submit 之前：必须能命中 reserved，且 submit 不得再入队。
+        hit = sched.cancel_by_request_id(77, connection_id="conn-a")
+        self.assertIs(hit, job)
+        self.assertTrue(job.cancelled)
+        self.assertTrue(job.event.is_set())
+        self.assertFalse(sched.submit(job, 1, 1))
+        self.assertEqual(sched.waiting, [])
+
+
+class OAuthKillSwitchDefectTest(unittest.TestCase):
+    def test_oauth_callback_cannot_enable_while_kill_switch_on(self):
+        up = mock.Mock()
+        up.raw_name = "github"
+        up.enabled = True
+        up.spec = {}
+        hub = object.__new__(server.AioServer)
+        hub.upstreams = [up]
+        hub.auth_intent = {"github": True}
+        hub.kill_switch = True
+        hub.logger = _Logger()
+        hub.save_config = lambda: None
+        hub._clear_auth_failure_after_recovery = lambda _p: None
+        hub._enable_after_auth = mock.Mock(return_value=True)
+        result = hub._finish_oauth_reload("github")
+        self.assertTrue(result.get("blocked_by_kill_switch"))
+        self.assertFalse(result["ok"])
+        self.assertFalse(up.enabled)
+        up.stop.assert_called_once()
+        hub._enable_after_auth.assert_not_called()
+        self.assertNotIn("github", hub.auth_intent)
+
+
+class _BlockingSSE:
+    """读到给定行后阻塞，模拟旧 SSE 读流尚未收到 EOF。"""
+
+    def __init__(self):
+        self.hold = threading.Event()
+        self.closed = False
+
+    def __iter__(self):
+        yield b"event: endpoint\n"
+        yield b"data: /messages\n"
+        yield b"\n"
+        self.hold.wait(10)
+
+    def close(self):
+        self.closed = True
+
+
+class SseStreamGenerationDefectTest(unittest.TestCase):
+    def test_old_stream_cannot_clear_new_ready(self):
+        spec = {"name": "fake",
+                "remote": {"transport": "sse", "url": "http://example.invalid"}}
+        rpc = http_transport.HttpUpstreamRpc(spec, _Logger())
+        first = _BlockingSSE()
+        second = _BlockingSSE()
+        try:
+            with mock.patch.object(http_transport.urllib.request, "urlopen",
+                                   side_effect=[first, second]):
+                rpc._start_sse_stream()
+                old_thread = rpc.stream_thread
+                rpc.ready = True
+                rpc.stop()
+                rpc.stopping = False
+                rpc._start_sse_stream()
+                rpc.ready = True
+                # 让旧读流在新流就绪之后才退出，验证 finally 不会误清新 ready。
+                first.hold.set()
+                old_thread.join(timeout=3)
+                self.assertFalse(old_thread.is_alive())
+                self.assertTrue(rpc.ready, "旧读流的 finally 不得清除新流的 ready")
+        finally:
+            first.hold.set()
+            second.hold.set()
+            rpc.stop()
+
+
+class OAuthRefreshLockDefectTest(unittest.TestCase):
+    def test_direct_refresh_and_access_token_do_not_overlap(self):
+        with tempfile.TemporaryDirectory() as td:
+            records = auth.OAuthRecordStore(path=os.path.join(td, "records.json"))
+            records.upsert("github", {
+                "provider": "github",
+                "access_ref": "keychain://aio-mcp/github-access",
+                "refresh_ref": "keychain://aio-mcp/github-refresh",
+                "expires_at": time.time() + 60,
+                "cfg": {"token_url": "https://example.invalid/token"},
+            })
+            store = mock.Mock()
+            store.service = "aio-mcp"
+            store.ref_for.side_effect = lambda account: f"keychain://aio-mcp/{account}"
+            store.resolve.side_effect = lambda ref: (
+                "refresh-token" if "refresh" in ref else "access-token")
+            manager = auth.OAuthManager(store=store, records=records)
+            active = 0
+            peak = 0
+            entered = threading.Event()
+            guard = threading.Lock()
+
+            def token_request(*_args, **_kwargs):
+                nonlocal active, peak
+                with guard:
+                    active += 1
+                    peak = max(peak, active)
+                    entered.set()
+                time.sleep(0.2)
+                with guard:
+                    active -= 1
+                return {"access_token": "new-access", "refresh_token": "new-refresh",
+                        "expires_in": 3600}
+
+            manager._token_request = token_request
+            first = threading.Thread(target=manager.access_token, args=("github",))
+            second = threading.Thread(target=manager.refresh, args=("github",))
+            first.start()
+            self.assertTrue(entered.wait(2))
+            second.start()
+            first.join(timeout=5)
+            second.join(timeout=5)
+            self.assertFalse(first.is_alive())
+            self.assertFalse(second.is_alive())
+            self.assertEqual(peak, 1, "直接 refresh() 必须与 access_token() 串行")
+
+
+class OAuthDoubleRefreshDefectTest(unittest.TestCase):
+    def test_needs_reauth_refresh_returns_new_token_without_second_refresh(self):
+        with tempfile.TemporaryDirectory() as td:
+            records = auth.OAuthRecordStore(path=os.path.join(td, "records.json"))
+            records.upsert("github", {
+                "provider": "github",
+                "access_ref": "keychain://aio-mcp/github-access",
+                "refresh_ref": "keychain://aio-mcp/github-refresh",
+                "expires_at": time.time() - 10,
+                "state": "needs_reauth",
+                "last_refresh_attempt_at": time.time() - 3600,
+                "cfg": {"token_url": "https://example.invalid/token"},
+            })
+            store = mock.Mock()
+            store.service = "aio-mcp"
+            store.ref_for.side_effect = lambda account: f"keychain://aio-mcp/{account}"
+            store.resolve.side_effect = lambda ref: (
+                "refresh-token" if "refresh" in ref else "access-token")
+            manager = auth.OAuthManager(store=store, records=records)
+            calls = []
+
+            def token_request(*_args, **_kwargs):
+                calls.append(1)
+                return {"access_token": "new-access", "refresh_token": "new-refresh",
+                        "expires_in": 60}
+
+            manager._token_request = token_request
+            token = manager.access_token("github")
+            # store.resolve 是桩：只证明取到了 access_ref 指向的值，不校验令牌内容。
+            self.assertEqual(token, "access-token")
+            self.assertEqual(len(calls), 1,
+                             "needs_reauth 刷新后即使新令牌临期也不能在同一次调用里再刷")
+
+
+class CancelledTaskResultDefectTest(unittest.TestCase):
+    def test_cancelled_job_is_not_reported_as_success(self):
+        job = server.Job(73, "process", "probe", "probe", {}, lambda *_: None)
+        job.state = "cancelled"
+        job.cancelled = True
+        job.result = None
+        job.error = None
+        job.pool = None
+        srv = TaskResultDefectTest()._srv(job)
+        sent = []
+        srv._task_result(sent.append, 1, {"ticket": 73, "offset": 0, "limit": 1000})
+        result = sent[-1]["result"]
+        self.assertTrue(result["isError"])
+        self.assertFalse(result["structuredContent"]["ok"])
 
 
 if __name__ == "__main__":

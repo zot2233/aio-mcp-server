@@ -51,8 +51,35 @@ enum ClientCatalog {
     /// 已知子串误判：名字里含这些整词时不做品牌匹配
     /// （traefik≠Trae、Customized≠Zed、TypeScript≠脚本探针）。
     private static let denyTokens: Set<String> = ["traefik", "customized", "typescript", "cambridge"]
+    /// 短词只在独立 token 或明确连接形式中命中，避免误识别普通单词。
+    private static let shortNeedles: Set<String> = ["trae", "cursor", "zed"]
+
+    /// 2026-12-07：分类函数在每一行、每一次 body 都会被调用；原来每次都 lowercased +
+    /// 切词 + 重建 Set。客户端名的取值集合很小，按输入字符串记一次结果即可。
+    /// 主线程渲染与后台日志解析都会调用，故加锁；条目上限防止探针名无限增长。
+    private final class Memo<V> {
+        private var store: [String: V] = [:]
+        private let lock = NSLock()
+        func value(_ key: String, _ compute: () -> V) -> V {
+            lock.lock()
+            defer { lock.unlock() }
+            if let v = store[key] { return v }
+            let v = compute()
+            if store.count > 512 { store.removeAll(keepingCapacity: true) }
+            store[key] = v
+            return v
+        }
+    }
+    private static let matchMemo = Memo<ClientCatalogEntry?>()
+    private static let automationMemo = Memo<Bool>()
+    private static let infraMemo = Memo<Bool>()
+    private static let visibleMemo = Memo<Bool>()
 
     static func match(_ clientName: String) -> ClientCatalogEntry? {
+        matchMemo.value(clientName) { computeMatch(clientName) }
+    }
+
+    private static func computeMatch(_ clientName: String) -> ClientCatalogEntry? {
         let n = clientName.lowercased()
         let toks = tokens(clientName)
         if toks.contains(where: { denyTokens.contains($0) }) { return nil }
@@ -62,9 +89,7 @@ enum ClientCatalog {
         }
         return entries.first { entry in
             entry.needles.contains { needle in
-                // 多词/连写产品名保留原有宽松包含匹配；zed/cursor/trae 等
-                // 短词只在独立 token 或明确的连接形式中命中，避免误识别普通单词。
-                if ["trae", "cursor", "zed"].contains(needle) {
+                if shortNeedles.contains(needle) {
                     if toks.contains(needle) { return true }
                     if needle == "trae", n.hasPrefix("trae-") || n.hasPrefix("trae_") {
                         return true
@@ -112,32 +137,38 @@ enum ClientCatalog {
     /// 已确认的 Kimi 电脑操作/浏览器自动化身份。只匹配明确的自动化名称，
     /// 不能用宽泛的 `kimi` 子串隐藏 Kimi Code 等真实 MCP 客户端。
     static func isAutomationClient(_ name: String) -> Bool {
-        let n = name.lowercased()
-        if n == "kc-via-aio" || n.hasPrefix("kc-via-aio:") { return true }
-        if n.contains("kimi computer use") || n.contains("kimi-computer-use") { return true }
-        if n.contains("kimicu") || n.contains("kimi-cu") || n.contains("kimi_cu") {
-            return true
+        automationMemo.value(name) {
+            let n = name.lowercased()
+            if n == "kc-via-aio" || n.hasPrefix("kc-via-aio:") { return true }
+            if n.contains("kimi computer use") || n.contains("kimi-computer-use") { return true }
+            if n.contains("kimicu") || n.contains("kimi-cu") || n.contains("kimi_cu") {
+                return true
+            }
+            if n.contains("kimi browser") || n.contains("kimi-browser") || n.contains("kimi 浏览器") {
+                return true
+            }
+            return false
         }
-        if n.contains("kimi browser") || n.contains("kimi-browser") || n.contains("kimi 浏览器") {
-            return true
-        }
-        return false
     }
+
+    /// 终端宿主整词与代理/传输层词：常量集合只建一次，不再每次调用重建。
+    private static let terminalHosts: Set<String> = ["warp", "hyper", "console", "tmux", "screen"]
+    private static let infraTokens: Set<String> = ["adaptor", "adapter", "proxy", "bridge", "relay",
+                                                   "router", "gateway", "shim", "hook", "executor",
+                                                   "terminal"]
 
     /// 传输/代理层与终端宿主都不是终端客户端。
     static func isInfrastructureClient(_ name: String) -> Bool {
-        let toks = tokens(name)
-        guard !toks.isEmpty else { return false }
-        let exact: Set<String> = ["warp", "hyper", "console", "tmux", "screen"]
-        if toks.contains(where: { exact.contains($0) }) { return true }
-        // 终端宿主允许带版本后缀（iterm2 / kitty.app 等）。
-        if toks.contains(where: { $0.hasPrefix("iterm") || $0.hasPrefix("wezterm")
-            || $0.hasPrefix("alacritty") }) { return true }
-        // 代理/传输层词按整词判定：Cambridge 里含 bridge 不代表它是代理。
-        let infra: Set<String> = ["adaptor", "adapter", "proxy", "bridge", "relay",
-                                  "router", "gateway", "shim", "hook", "executor",
-                                  "terminal"]
-        return toks.contains { infra.contains($0) }
+        infraMemo.value(name) {
+            let toks = tokens(name)
+            guard !toks.isEmpty else { return false }
+            if toks.contains(where: { terminalHosts.contains($0) }) { return true }
+            // 终端宿主允许带版本后缀（iterm2 / kitty.app 等）。
+            if toks.contains(where: { $0.hasPrefix("iterm") || $0.hasPrefix("wezterm")
+                || $0.hasPrefix("alacritty") }) { return true }
+            // 代理/传输层词按整词判定：Cambridge 里含 bridge 不代表它是代理。
+            return toks.contains { infraTokens.contains($0) }
+        }
     }
 
     /// 客户端白名单：自报名称千奇百怪（probe-*、retry2、临时脚本名），
@@ -146,28 +177,30 @@ enum ClientCatalog {
         match(client) != nil
     }
 
+    /// 测试/探针/压测整词：此前 contains("script") 会把 TypeScript 一类真实客户端误杀。
+    private static let bannedTokens: Set<String> = ["test", "probe", "script", "smoke", "verify",
+                                                    "recheck", "snap", "shot", "benchmark", "stress"]
+
     static func isVisibleDownstream(_ client: String) -> Bool {
-        let c = client.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !c.isEmpty, c != "?" else { return false }
-        let low = c.lowercased()
-        // 无身份证据的调用不当作客户端，避免下游面板出现「未知客户端」卡片。
-        if low == "unknown" { return false }
-        if isOwnClient(c) || isAutomationClient(c) || isInfrastructureClient(c) {
-            return false
+        visibleMemo.value(client) {
+            let c = client.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !c.isEmpty, c != "?" else { return false }
+            let low = c.lowercased()
+            // 无身份证据的调用不当作客户端，避免下游面板出现「未知客户端」卡片。
+            if low == "unknown" { return false }
+            if isOwnClient(c) || isAutomationClient(c) || isInfrastructureClient(c) {
+                return false
+            }
+            // 测试/探针/压测按整词判定；品牌词（Kimi、MiniMax、Mavis）仍不排除。
+            let toks = tokens(c)
+            if toks.contains(where: { bannedTokens.contains($0) }) { return false }
+            if low.hasPrefix("qa") || low.contains("qa-")
+                || low.hasPrefix("b2-") || low == "cap" || low == "raise" {
+                return false
+            }
+            // 白名单准入：目录未收录的客户端一律不进下游面板。
+            return isWhitelisted(c)
         }
-        // 测试/探针/压测按整词判定：此前 contains("script") 会把 TypeScript 一类
-        // 真实客户端误杀。品牌词（Kimi、MiniMax、Mavis）仍不排除。
-        let toks = tokens(c)
-        let banned: Set<String> = ["test", "probe", "script", "smoke", "verify",
-                                   "recheck", "snap", "shot", "benchmark", "stress"]
-        if toks.contains(where: { banned.contains($0) }) { return false }
-        if low.hasPrefix("qa") || low.contains("qa-")
-            || low.hasPrefix("b2-") || low == "cap" || low == "raise" {
-            return false
-        }
-        // 白名单准入：目录未收录的客户端一律不进下游面板。
-        guard isWhitelisted(c) else { return false }
-        return true
     }
 
     /// 显示身份选择：MCP clientInfo 优先；缺失/unknown 时才使用对端 App 名。

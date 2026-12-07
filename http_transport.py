@@ -280,6 +280,10 @@ class HttpUpstreamRpc:
         self.session_id = None
         self.endpoint = None
         self.stream_thread = None
+        # SSE 读流代次：stop/start 后旧读流的 finally 不得清除新流的 ready/响应表。
+        self.stream_lock = threading.Lock()
+        self.stream_gen = 0
+        self.stream_resp = None
         self.stopping = False
         self.ready = False
         self.last_error = None
@@ -388,6 +392,18 @@ class HttpUpstreamRpc:
         headers.update(self._auth_headers())
         req = urllib.request.Request(self.url, headers=headers, method="GET")
         resp = urllib.request.urlopen(req, timeout=30)
+        with self.stream_lock:
+            self.stream_gen += 1
+            gen = self.stream_gen
+            old = self.stream_resp
+            self.stream_resp = resp
+            self.endpoint = None
+        # 旧读流可能还阻塞在 read 上；关掉它的 response 让其退出。
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
 
         def loop():
             event = None
@@ -408,7 +424,9 @@ class HttpUpstreamRpc:
                         data = "\n".join(data_lines)
                         data_lines = []
                         if event == "endpoint":
-                            self.endpoint = urllib.parse.urljoin(self.url, data)
+                            with self.stream_lock:
+                                if self.stream_gen == gen:
+                                    self.endpoint = urllib.parse.urljoin(self.url, data)
                         elif event in (None, "message"):
                             try:
                                 msg = json.loads(data)
@@ -416,6 +434,9 @@ class HttpUpstreamRpc:
                                 continue
                             if not isinstance(msg, dict):
                                 continue
+                            with self.stream_lock:
+                                if self.stream_gen != gen:
+                                    continue
                             with self.resp_lock:
                                 q = self.responses.get(msg.get("id"))
                             if q:
@@ -424,7 +445,11 @@ class HttpUpstreamRpc:
             except Exception as e:
                 self.last_error = f"stream {type(e).__name__}"
             finally:
-                self.ready = False
+                # 只有仍是当前代次时才允许清 ready；否则会误清新流刚建立的可用状态。
+                with self.stream_lock:
+                    if self.stream_gen == gen:
+                        self.ready = False
+                        self.stream_resp = None
 
         self.stream_thread = threading.Thread(target=loop, daemon=True)
         self.stream_thread.start()
@@ -465,3 +490,14 @@ class HttpUpstreamRpc:
 
     def stop(self):
         self.stopping = True
+        # 作废旧读流代次并关闭 response：只置 stopping 不够，
+        # resume() 会在旧线程退出前把它清回 False。
+        with self.stream_lock:
+            self.stream_gen += 1
+            resp = self.stream_resp
+            self.stream_resp = None
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass

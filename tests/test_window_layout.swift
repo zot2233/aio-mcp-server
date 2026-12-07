@@ -203,6 +203,9 @@ enum WindowLayoutTestMain {
               "bottom keeps a visible margin without a home indicator")
         check(WindowLayout.detailBottomInset(safeAreaBottom: 20) == 28,
               "bottom inset follows the safe area plus spacing")
+        // 首页与上游详情页共用同一纵向节奏；两页再各写 10/16 会重新分叉。
+        check(WindowLayout.sectionSpacing == 12,
+              "home and upstream detail share one section spacing token")
 
         if failures == 0 {
             print("PASS window layout: \(assertions) geometry assertions")

@@ -19,8 +19,8 @@ case_deps() {
     case "$1" in
         test_window_layout) echo "gui/WindowLayout.swift" ;;
         test_client_catalog) echo "gui/ClientCatalog.swift" ;;
-        test_ide_icon_style) echo "gui/IDEIconStyle.swift" ;;
-        test_icon_assets) echo "gui/IDEIconStyle.swift" ;;
+        test_ide_icon_style) echo "gui/IDEIconStyle.swift gui/ClientCatalog.swift" ;;
+        test_icon_assets) echo "gui/IDEIconStyle.swift gui/ClientCatalog.swift" ;;
         *) echo "" ;;
     esac
 }

@@ -45,10 +45,6 @@
         "max_concurrency": 1,
         "basis": "日志无该工具样本；与 kimi_cu_js 共用同一浏览器/账号会话，按定性约束串行"
       },
-      "title_refresh_set_chat_title": {
-        "max_concurrency": 1,
-        "basis": "直接操作 IDE 标题栏 UI；日志 n=1 实测 2.62s，只能串行"
-      },
       "osascript_run": {
         "max_concurrency": 1,
         "basis": "日志无该工具样本；AppleScript 会抢桌面焦点，进程池默认 4 并发，按定性约束收紧为串行"
@@ -83,7 +79,6 @@
         "tools": [
           "kimi_cu_js",
           "kimi_cu_js_reset",
-          "title_refresh_set_chat_title",
           "osascript_run",
           "screencapture_run",
           "shortcuts_run",
@@ -222,23 +217,6 @@
         "max_concurrency": 4,
         "timeout_sec": 30,
         "priority": 5
-      }
-    },
-    {
-      "name": "title-refresh",
-      "display_name": "会话标题",
-      "prefix": "title_refresh_",
-      "command": "~/.local/node/bin/node",
-      "args": [
-        "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/tools/title-refresh-mcp/server.js"
-      ],
-      "timeout_sec": 180,
-      "enabled": true,
-      "queue": {
-        "mode": "fifo",
-        "max_concurrency": 1,
-        "timeout_sec": 45,
-        "priority": 1
       }
     },
     {

@@ -62,6 +62,11 @@ class _Hub:
         self.oauth = _FakeOAuth()
         self.logger = _Log()
         self.saved = 0
+        self.kill_switch = False
+        self.config_lock = threading.RLock()
+
+    def _get_config_lock(self):
+        return self.config_lock
 
     def save_config(self):
         self.saved += 1

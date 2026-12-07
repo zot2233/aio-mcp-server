@@ -241,6 +241,13 @@ class OAuthManager:
             return {"provider": provider, "state": "unauthorized",
                     "expires_at": None, "seconds_left": None,
                     "has_refresh_token": False}
+        if rec.get("mode") == "static":
+            # 2026-12-07：手工录入的长期令牌（如 GitHub PAT）。没有过期时间，
+            # 不走刷新；status 永远 authorized，直到用户撤销或重新走 OAuth。
+            return {"provider": provider, "state": "authorized",
+                    "expires_at": None, "seconds_left": None,
+                    "has_refresh_token": False, "mode": "static",
+                    "scopes": rec.get("scopes") or []}
         exp = rec.get("expires_at")
         now = time.time()
         left = None if exp is None else int(exp - now)
@@ -297,45 +304,55 @@ class OAuthManager:
         return self.status(provider)
 
     def refresh(self, provider):
-        rec = self.records.get(provider)
-        if not rec or not rec.get("refresh_ref"):
-            rec = dict(rec or {})
-            rec["state"] = "needs_reauth"
-            raise CredentialError("no refresh token; re-authorization required")
-        refresh_token = self.store.resolve(rec["refresh_ref"])
-        cfg = rec.get("cfg") or {}
-        # 记录本次尝试时间：needs_reauth 的瞬时故障自动重试有 5 分钟冷却，
-        # 避免上游每 3 秒重连就打一次 token 端点。
-        rec["last_refresh_attempt_at"] = time.time()
-        self.records.upsert(provider, rec)
-        data = urllib.parse.urlencode({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": cfg.get("client_id", ""),
-        }).encode()
-        try:
-            tok = self._token_request(cfg["token_url"], data,
-                                      cfg.get("client_secret_ref"))
-        except CredentialError as e:
-            # 只有 token 端点明确拒绝（HTTP 400/401，invalid_grant 等）才是真的需要重新授权；
-            # URLError / 超时 / 5xx 属于瞬时网络或服务端故障，保留原记录与 refresh token，
-            # 下次启动可自动重试。否则一次断网就把状态永久打成 needs_reauth。
-            msg = str(e)
-            permanent = ("HTTP 400" in msg or "HTTP 401" in msg
-                         or "invalid_grant" in msg or "invalid_token" in msg)
-            if permanent:
+        # 与 access_token 共用同一把 provider 锁（RLock，可嵌套）。
+        # 否则 admin/set_enabled 直接调用 refresh() 会与 access_token 的刷新并发，
+        # 旧请求的失败结果可能把刚写入的新令牌覆盖回 needs_reauth。
+        with self._refresh_lock(provider):
+            rec = self.records.get(provider)
+            if not rec or not rec.get("refresh_ref"):
+                rec = dict(rec or {})
                 rec["state"] = "needs_reauth"
-                self.records.upsert(provider, rec)
-            raise
-        self._save_tokens(provider, cfg, tok)
-        return self.status(provider)
+                raise CredentialError("no refresh token; re-authorization required")
+            refresh_token = self.store.resolve(rec["refresh_ref"])
+            cfg = rec.get("cfg") or {}
+            # 记录本次尝试时间：needs_reauth 的瞬时故障自动重试有 5 分钟冷却，
+            # 避免上游每 3 秒重连就打一次 token 端点。
+            rec["last_refresh_attempt_at"] = time.time()
+            self.records.upsert(provider, rec)
+            data = urllib.parse.urlencode({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": cfg.get("client_id", ""),
+            }).encode()
+            try:
+                tok = self._token_request(cfg["token_url"], data,
+                                          cfg.get("client_secret_ref"))
+            except CredentialError as e:
+                # 只有 token 端点明确拒绝（HTTP 400/401，invalid_grant 等）才是真的需要重新授权；
+                # URLError / 超时 / 5xx 属于瞬时网络或服务端故障，保留原记录与 refresh token，
+                # 下次启动可自动重试。否则一次断网就把状态永久打成 needs_reauth。
+                msg = str(e)
+                permanent = ("HTTP 400" in msg or "HTTP 401" in msg
+                             or "invalid_grant" in msg or "invalid_token" in msg)
+                if permanent:
+                    rec["state"] = "needs_reauth"
+                    self.records.upsert(provider, rec)
+                raise
+            self._save_tokens(provider, cfg, tok)
+            return self.status(provider)
 
     def access_token(self, provider):
         """每次调用重新解析；临近过期自动刷新。不返回给日志。"""
         with self._refresh_lock(provider):
+            rec = self.records.get(provider)
+            if rec and rec.get("mode") == "static":
+                if not rec.get("access_ref"):
+                    raise CredentialError("access token ref missing")
+                return self.store.resolve(rec["access_ref"])
             st = self.status(provider)
             if st["state"] == "unauthorized":
                 raise CredentialError("not authorized")
+            refreshed = False
             if st["state"] == "needs_reauth":
                 # 旧版本可能把一次瞬时网络错误误标成 needs_reauth。
                 # 只要 refresh token 还在，每 5 分钟允许自动重试一次；
@@ -345,9 +362,12 @@ class OAuthManager:
                 if rec.get("refresh_ref") and time.time() - last > 300:
                     self.refresh(provider)
                     st = self.status(provider)
+                    refreshed = True
                 else:
                     raise CredentialError("re-authorization required")
-            if st["state"] == "expiring" and st.get("has_refresh_token"):
+            # 同一次调用只刷新一次：刚换到的新令牌即使 expires_in <= 300
+            # 也直接返回，避免 needs_reauth → expiring 连打两次 token 端点。
+            if not refreshed and st["state"] == "expiring" and st.get("has_refresh_token"):
                 self.refresh(provider)
                 st = self.status(provider)
             rec = self.records.get(provider)
@@ -366,6 +386,34 @@ class OAuthManager:
                 if parsed and parsed[0] == "keychain":
                     self.store.keychain_delete(parsed[1], parsed[2])
         self.records.remove(provider)
+        return self.status(provider)
+
+    def set_static_token(self, provider, token, scopes=None):
+        """手工录入长期令牌（如 GitHub PAT）：只存钥匙串，记录不带过期时间。
+
+        之前 OAuth 流程留下的 refresh token 一并清掉，避免记录回退到 OAuth
+        模式时拿旧 refresh 去自动刷新。用户在 GUI 重新走 OAuth 会覆盖本记录。
+        """
+        token = (token or "").strip()
+        if not token:
+            raise CredentialError("empty token")
+        rec = self.records.get(provider) or {}
+        account = f"{provider}-access"
+        self.store.keychain_set(self.store.service, account, token)
+        ref = rec.get("refresh_ref")
+        parsed = self.store.parse_ref(ref) if ref else None
+        if parsed and parsed[0] == "keychain":
+            self.store.keychain_delete(parsed[1], parsed[2])
+        self.records.upsert(provider, {
+            "provider": provider,
+            "mode": "static",
+            "access_ref": self.store.ref_for(account),
+            "refresh_ref": None,
+            "expires_at": None,
+            "scopes": list(scopes or rec.get("scopes") or []),
+            "cfg": rec.get("cfg") or {},
+            "updated_at": time.time(),
+        })
         return self.status(provider)
 
     # ---------- 内部 ----------
@@ -397,6 +445,12 @@ class OAuthManager:
             raise CredentialError(f"token endpoint failed: {type(e).__name__}")
 
     def _save_tokens(self, provider, cfg, tok):
+        existing = self.records.get(provider) or {}
+        if existing.get("mode") == "static":
+            # 2026-12-07：已有手工录入的长期令牌（PAT）时，OAuth 完成不得覆盖它。
+            # 实测 GUI 里再点一次「授权」就把 PAT 记录换成了 8 小时令牌，重启又要授权。
+            # 要换回 OAuth 模式，先在 GUI 撤销（删除记录），再重新授权。
+            return self.status(provider)
         now = time.time()
         expires_in = tok.get("expires_in")
         expires_at = now + float(expires_in) if expires_in else None

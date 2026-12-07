@@ -88,6 +88,22 @@ enum IconAssetsTestMain {
             }
         }
 
+        // 描述表驱动：每个声明的浅/深资源都必须在 gui/Resources 里真实存在。
+        for name in IDEIconStyle.allResourceNames {
+            let url = resources.appendingPathComponent("\(name).png")
+            check(fm.fileExists(atPath: url.path),
+                  "\(name).png exists for the declared descriptor")
+        }
+        // 目录里每个带品牌素材的 key，浅深两张都要能在盘上找到（缺一半会掉回占位图）。
+        for entry in ClientCatalog.entries {
+            let descriptor = IDEIconStyle.descriptor(for: entry.key)
+            guard let light = descriptor.light, let dark = descriptor.dark else { continue }
+            check(fm.fileExists(atPath: resources.appendingPathComponent("\(light).png").path),
+                  "\(entry.key) light artwork exists")
+            check(fm.fileExists(atPath: resources.appendingPathComponent("\(dark).png").path),
+                  "\(entry.key) dark artwork exists")
+        }
+
         // MiniMax：深色版必须保留蓝色图形的完整轮廓。
         // 旧缺陷是把浅蓝高光当成底板压成深灰，蓝色主体被咬出黑洞。
         if let light = bitmaps["ide-minimax.png"], let dark = bitmaps["ide-minimax-dark.png"] {
