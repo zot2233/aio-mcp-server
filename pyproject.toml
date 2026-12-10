@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aio-mcp-server"
-version = "0.1.0"
+version = "0.1.1"
 description = "AIO MCP: local-first MCP gateway, proxy, aggregator, hub and manager for macOS — 127 tools, Unix socket, OAuth 2.1, SwiftUI GUI."
 readme = "README.md"
 requires-python = ">=3.11"
