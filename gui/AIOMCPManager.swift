@@ -1345,8 +1345,6 @@ struct ContentView: View {
     // 下游 IDE 胶囊 n 选 1：nil=默认跟随「正在亮的第一个」；用户点选后按所选显示。
     // 2026-12-07：信息区固定显示——再点当前图标不再收起，点其它图标只切换显示对象。
     @State private var expandedIDE: String?
-    /// 下游底框实测宽度：图标行按固定槽宽居中，名称/工具行左缘跟着第 1 个图标走。
-    @State private var downstreamCardWidth: CGFloat = 0
     @State private var deviceModel = ""
     @State private var statusTimer: Timer?
     @State private var logTimer: Timer?
@@ -1571,15 +1569,11 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 // 底框卡片：一排图标 n 选 1；默认展示「正在亮的第一个」的名称与子项，
                 // 用户点选其它图标即切换。信息区固定显示，再点当前图标不会收起。
                 VStack(alignment: .leading, spacing: 6) {
-                    // 2026-12-10 用户令：图标固定槽宽、同间距，但按图标个数整体居中——
-                    // 不足 6 个时左右空档相等，不再出现右侧空一大截；名称/工具行左缘跟第 1 个图标走。
-                    // 行高锁 32pt（方形图标的显示边长），否则占位块会跟着竖直方向撑开，把整张卡片拉高。
-                    let dockSlot = SidebarGrid.dockSlotWidth(cardWidth: max(downstreamCardWidth, 1))
-                    let dockCount = CGFloat(visibleDownstreamIDEs.count)
-                    let dockLeading = max(0, (max(downstreamCardWidth, 1) - dockSlot * dockCount) / 2)
-                    let dockGlyphInset = dockLeading + max(0, (dockSlot - IDEIconStyle.squareDisplaySize) / 2)
+                    // 2026-12-10 用户令：不强求 6 格；图标统一 32pt，左右边距相等；
+                    // 首图标左缘与上方 MCP 图标列左缘对齐；图标之间用等宽 Spacer 均分，间距自然一致。
+                    // 行高锁 32pt，避免占位块把整张卡片拉高。
                     HStack(spacing: 0) {
-                        ForEach(visibleDownstreamIDEs) { d in
+                        ForEach(Array(visibleDownstreamIDEs.enumerated()), id: \.element.id) { index, d in
                             let online = ideIsOnline(d)
                             let showing = displayedIDE?.key == d.key
                             Button {
@@ -1590,7 +1584,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                                 // 图标已裁掉透明留白；方形图标画到 32pt（IDEIconStyle.visualSize），
                                 // 与上游 MCP 图标同列对比时不显小。图标本身不改颜色、不改材质。
                                 IDEIcon(key: d.key, label: d.name, online: online, size: 28)
-                                    .frame(width: dockSlot, height: 32)
+                                    .frame(width: IDEIconStyle.squareDisplaySize, height: 32)
                             }
                             .buttonStyle(.plain)
                             .help("\(d.name) · \(online ? "online" : "offline")")
@@ -1598,9 +1592,12 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                             .accessibilityIdentifier("aio.sidebar.downstream.\(d.key)")
                             .accessibilityValue(Text(online ? T("connected") : T("disconnected")))
                             .accessibilityAddTraits(showing ? AccessibilityTraits.isSelected : AccessibilityTraits())
+                            if index < visibleDownstreamIDEs.count - 1 {
+                                Spacer(minLength: 0)
+                            }
                         }
                     }
-                    .padding(.leading, dockLeading)
+                    .padding(.horizontal, SidebarGrid.dockTextInset)
                     .frame(height: 32)
                     if let d = displayedIDE {
                         VStack(alignment: .leading, spacing: 7) {
@@ -1639,15 +1636,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                         }
                         // 卡片内不再展示上游来源行。
                         .padding(.top, 2)
-                        .padding(.leading, dockGlyphInset)
+                        .padding(.leading, SidebarGrid.dockTextInset)
                         .padding(.trailing, 20)
                         .transition(.opacity)
                     }
-                }
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.width
-                } action: { width in
-                    downstreamCardWidth = width
                 }
                 // 卡片左右边与上方 MCP 列表行同宽（同走侧栏 12pt 内距），圆角 14 与窗口同心。
                 .padding(.vertical, 6)

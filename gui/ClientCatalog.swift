@@ -158,6 +158,9 @@ enum ClientCatalog {
                                                    "router", "gateway", "shim", "hook", "executor",
                                                    "terminal"]
 
+    /// 用户明确拉黑的客户端 key：即使曾自报身份也不进下游面板（2026-12-10 用户令：Xcode）。
+    private static let blacklistedKeys: Set<String> = ["xcode"]
+
     /// 传输/代理层与终端宿主都不是终端客户端。
     static func isInfrastructureClient(_ name: String) -> Bool {
         infraMemo.value(name) {
@@ -189,6 +192,7 @@ enum ClientCatalog {
             let low = c.lowercased()
             // 无身份证据的调用不当作客户端，避免下游面板出现「未知客户端」卡片。
             if low == "unknown" { return false }
+            if let hit = match(c), blacklistedKeys.contains(hit.key) { return false }
             if isOwnClient(c) || isAutomationClient(c) || isInfrastructureClient(c) {
                 return false
             }

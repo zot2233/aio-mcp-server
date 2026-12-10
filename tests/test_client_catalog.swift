@@ -33,7 +33,6 @@ enum ClientCatalogTestMain {
             ("Kilo Code", "kilo"),
             ("kimi-code", "kimi"),
             ("QwenWorkCN", "qwen"),
-            ("Xcode", "xcode"),
         ]
         for (raw, key) in visibleCases {
             check(ClientCatalog.isVisibleDownstream(raw), "visible: \(raw)")
@@ -42,6 +41,8 @@ enum ClientCatalogTestMain {
         }
 
         let hidden = ["kc-via-aio", "kc-via-aio:session-1", "KimiCU", "kimi-cu-browser",
+                      // 2026-12-10 用户令：Xcode 进黑名单，不再作为下游客户端展示。
+                      "Xcode",
                       "kimi_cu_js", "Kimi Computer Use", "Kimi 浏览器", "kimi-browser",
                       "aio-mcp-manager", "verify-client",
                       "quest-mcp-adaptor", "mcp-proxy", "claude-code-bridge",
