@@ -4,16 +4,89 @@
 2026-12-05: 收起侧栏功能移除——侧栏固定展开，系统 sidebar toggle 在窗口层隐藏。
 2026-12-06: 返回/主页移到侧栏顶部，详情列不再用全局 toolbar 占位。
 """
+import fnmatch
 from pathlib import Path
+import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SWIFT = ROOT / "gui" / "AIOMCPManager.swift"
+CATALOG_SWIFT = ROOT / "gui" / "ClientCatalog.swift"
+ICON_STYLE_SWIFT = ROOT / "gui" / "IDEIconStyle.swift"
+RESOURCES = ROOT / "gui" / "Resources"
+BUILD_SCRIPT = ROOT / "build_gui.sh"
+
+
+def swift_calls(text, callee):
+    """Yield (call match, balanced argument source) without locking line layout."""
+    for match in re.finditer(rf"\b{re.escape(callee)}\s*\(", text):
+        start = match.end()
+        depth = 1
+        index = start
+        in_string = False
+        while index < len(text) and depth:
+            char = text[index]
+            if char == '"' and (index == start or text[index - 1] != "\\"):
+                in_string = not in_string
+            elif not in_string:
+                if char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+            index += 1
+        if depth:
+            raise AssertionError(f"unclosed Swift call: {callee}")
+        yield match, text[start:index - 1]
+
+
+def swift_argument(arguments, label):
+    match = re.search(rf"\b{re.escape(label)}\s*:\s*(nil|\"(?:[^\"\\]|\\.)*\")", arguments)
+    if not match:
+        raise AssertionError(f"missing Swift argument {label}: {arguments}")
+    value = match.group(1)
+    return None if value == "nil" else value[1:-1]
 
 
 class SidebarContractTests(unittest.TestCase):
     def setUp(self):
         self.text = SWIFT.read_text(encoding="utf-8")
+
+    def icon_descriptors(self):
+        source = ICON_STYLE_SWIFT.read_text(encoding="utf-8")
+        descriptors = {}
+        unknown = None
+        for match, arguments in swift_calls(source, "Descriptor"):
+            descriptor = (
+                swift_argument(arguments, "light"),
+                swift_argument(arguments, "dark"),
+                swift_argument(arguments, "symbol"),
+            )
+            key_match = re.search(r'"([^"]+)"\s*:\s*$', source[:match.start()])
+            if key_match:
+                key = key_match.group(1)
+                self.assertNotIn(key, descriptors, f"duplicate icon descriptor for {key}")
+                descriptors[key] = descriptor
+            elif "unknownDescriptor" in source[max(0, match.start() - 100):match.start()]:
+                unknown = descriptor
+        self.assertIsNotNone(unknown, "unknownDescriptor must be declared")
+        return source, descriptors, unknown
+
+    def catalog_keys(self):
+        source = CATALOG_SWIFT.read_text(encoding="utf-8")
+        initializers = re.findall(
+            r"(?:\.init|ClientCatalogEntry)\(\s*key\s*:\s*\"([^\"]+)\"", source)
+        self.assertGreater(len(initializers), 20, "catalog key extraction found too few entries")
+        self.assertEqual(len(initializers), len(set(initializers)),
+                         "ClientCatalog keys must be unique")
+        return set(initializers)
+
+    def assertBuildCopies(self, resource_name, build):
+        filename = f"{resource_name}.png"
+        explicit = re.findall(r"^\s*cp\s+(?:\S*/)*([^\s/]+\.png)\s+", build, re.MULTILINE)
+        globs = re.findall(r"for\s+\w+\s+in\s+gui/Resources/([^\s;]+\.png)\s*;", build)
+        self.assertTrue(
+            filename in explicit or any(fnmatch.fnmatch(filename, pattern) for pattern in globs),
+            f"build_gui.sh does not copy declared resource {filename}")
 
     def test_sidebar_is_always_visible(self):
         self.assertIn("NavigationSplitView(columnVisibility: .constant(.all))", self.text)
@@ -96,9 +169,25 @@ class SidebarContractTests(unittest.TestCase):
         self.assertNotIn("Image(systemName: expandedToolDescriptions.contains(t.name)", self.text)
 
     def test_unidentified_clients_use_app_intent_icon(self):
-        self.assertIn('private static let unidentifiedIcon: NSImage? = loadBundledPNG("appintent")', self.text)
+        source, _, unknown = self.icon_descriptors()
+        light, dark, symbol = unknown
+        self.assertEqual(light, "appintent")
+        self.assertEqual(dark, "appintent-dark")
+        self.assertEqual(symbol, "questionmark.app.dashed")
+        self.assertRegex(
+            source,
+            r'if\s+key\s*==\s*"unknown"\s*\|\|\s*key\.hasPrefix\("x-"\)\s*\{\s*'
+            r'return\s+unknownDescriptor\s*\}')
+        self.assertRegex(
+            source,
+            r'return\s+descriptors\[key\]\s*\?\?\s*unknownDescriptor')
+        self.assertIn("IDEIconStyle.descriptor(for: key)", self.text)
         self.assertNotIn('Image(systemName: "questionmark.app.dashed")', self.text)
-        self.assertTrue((ROOT / "gui" / "Resources" / "appintent.png").is_file())
+        build = BUILD_SCRIPT.read_text(encoding="utf-8")
+        for resource_name in (light, dark):
+            resource = RESOURCES / f"{resource_name}.png"
+            self.assertTrue(resource.is_file(), f"missing {resource.name}")
+            self.assertBuildCopies(resource_name, build)
 
     def test_fullscreen_constraints_are_deferred_until_animation_ends(self):
         self.assertIn("windowWillEnterFullScreen", self.text)
@@ -150,23 +239,66 @@ class SidebarContractTests(unittest.TestCase):
         self.assertIn(".frame(width: columns.client, alignment: .leading)", self.text)
 
     def test_ide_icon_keys_are_registered_and_bundled(self):
-        for key in ("trae", "workbuddy", "kimi", "qodercn", "qoder",
-                    "minimax", "zcode", "t3code", "doubao", "qwen", "xcode"):
-            self.assertTrue((ROOT / "gui" / "Resources" / f"ide-{key}.png").is_file(),
-                            f"missing ide-{key}.png")
-            # 图标本体裁边版：运行时按 -trim 加载，缺失会回退成更小的原图。
-            self.assertTrue((ROOT / "gui" / "Resources" / f"ide-{key}-trim.png").is_file(),
-                            f"missing ide-{key}-trim.png")
-        self.assertIn('"qodercn": loadBundledPNG("ide-qodercn-trim")', self.text)
-        self.assertIn('"qoder": loadBundledPNG("ide-qoder-trim")', self.text)
-        self.assertIn('"qwen": loadBundledPNG("ide-qwen-trim")', self.text)
-        self.assertIn('"xcode": loadBundledPNG("ide-xcode-trim")', self.text)
-        # 夜间版同样走裁边资源。
-        self.assertIn('loadBundledPNG("ide-trae-dark-trim")', self.text)
-        build = (ROOT / "build_gui.sh").read_text(encoding="utf-8")
+        source, descriptors, unknown = self.icon_descriptors()
+        catalog_keys = self.catalog_keys()
+        missing_descriptors = sorted(catalog_keys - descriptors.keys())
+        self.assertEqual(missing_descriptors, [],
+                         "every ClientCatalog key needs an explicit IDEIconStyle descriptor")
+        self.assertEqual(len(descriptors), len(catalog_keys),
+                         "descriptor table and ClientCatalog should not drift")
+
+        build = BUILD_SCRIPT.read_text(encoding="utf-8")
         # 通配符复制：新增 ide-*.png 不再需要手工维护清单。
         self.assertIn("for f in gui/Resources/ide-*.png; do", build)
         self.assertIn('for f in gui/Resources/*-dark.png; do', build)
+
+        for key in sorted(catalog_keys):
+            light, dark, symbol = descriptors[key]
+            self.assertTrue(symbol, f"{key} needs an SF Symbol fallback")
+            self.assertEqual(light is None, dark is None,
+                             f"{key} light/dark resources must be paired")
+            for resource_name in (light, dark):
+                if resource_name is None:
+                    continue
+                resource = RESOURCES / f"{resource_name}.png"
+                self.assertTrue(resource.is_file(),
+                                f"{key} references missing {resource.name}")
+                self.assertBuildCopies(resource_name, build)
+                self.assertNotIn("intl", resource_name,
+                                 f"{key} must not bind the qoder international artwork")
+
+        # 保留原 11 个品牌的原图与裁边素材检查；深色原图/裁边图也必须成套。
+        branded_keys = ("trae", "workbuddy", "kimi", "qodercn", "qoder",
+                        "minimax", "zcode", "t3code", "doubao", "qwen", "xcode")
+        for key in branded_keys:
+            for suffix in ("", "-trim", "-dark", "-dark-trim"):
+                filename = f"ide-{key}{suffix}.png"
+                self.assertTrue((RESOURCES / filename).is_file(), f"missing {filename}")
+
+        qoder = descriptors["qoder"]
+        qodercn = descriptors["qodercn"]
+        self.assertEqual(qoder[:2], ("ide-qoder-trim", "ide-qoder-dark-trim"))
+        self.assertEqual(qodercn[:2], ("ide-qodercn-trim", "ide-qodercn-dark-trim"))
+        self.assertNotEqual(qoder[:2], qodercn[:2])
+        self.assertEqual(descriptors["qwen"][:2],
+                         ("ide-qwen-trim", "ide-qwen-dark-trim"))
+        self.assertEqual(descriptors["xcode"][:2],
+                         ("ide-xcode-trim", "ide-xcode-dark-trim"))
+        self.assertEqual(descriptors["trae"][1], "ide-trae-dark-trim")
+
+        # 国际版没有独立 catalog key：四张素材继续保留，但不能进入描述表或预加载。
+        for filename in ("ide-qoder-intl.png", "ide-qoder-intl-trim.png",
+                         "ide-qoder-intl-dark.png", "ide-qoder-intl-dark-trim.png"):
+            self.assertTrue((RESOURCES / filename).is_file(),
+                            f"international artwork must be retained: {filename}")
+        all_declared_names = [name for descriptor in descriptors.values()
+                              for name in descriptor[:2] if name]
+        all_declared_names.extend(name for name in unknown[:2] if name)
+        self.assertFalse(any("intl" in name for name in all_declared_names))
+        preload = re.search(
+            r"static\s+let\s+allResourceNames[\s\S]*?return\s+names", source)
+        self.assertIsNotNone(preload, "IDEIconStyle.allResourceNames must build its list")
+        self.assertNotIn("intl", preload.group(0))
 
     def test_menubar_icon_is_template_and_has_menu(self):
         app = (ROOT / "gui" / "AIOMCPManagerApp.swift").read_text(encoding="utf-8")

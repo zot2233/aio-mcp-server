@@ -27,7 +27,8 @@ enum ClientCatalogTestMain {
             ("qoder_cn", "qodercn"),
             ("qodercli-cn", "qodercn"),
             ("qoder", "qoder"),
-            ("DeepSeek Harness", "deepseek"),
+            ("DeepSeek Harness", "dsh"),
+            ("dsh-mcp-client", "dsh"),
             ("Harness AI", "harness"),
             ("Kilo Code", "kilo"),
             ("kimi-code", "kimi"),
@@ -115,11 +116,12 @@ enum ClientCatalogTestMain {
             history: history,
             presence: [DownstreamPresence(key: "trae", name: "Trae", initializedAt: now - 7200)],
             now: now, onlineWindow: 300, hideWindow: 1800)
-        check(withTrae.count == 5, "presence plus recent history stays under the cap")
-        check(withTrae.first?.key == "trae" && withTrae.first?.present == true,
-              "current Trae connection stays first despite old handshake")
-        check(withTrae.contains(where: { $0.key == "minimax" }),
-              "fourth recent history item is kept now that the cap is six")
+        // 2026-12-10：只连上、从未调用过的客户端不再进下游列表（否则亮着但工具区只剩「—」）。
+        check(withTrae.count == 4, "presence without any call history is not shown")
+        check(!withTrae.contains(where: { $0.key == "trae" }),
+              "connected-but-silent client is hidden from the downstream dock")
+        check(withTrae.first?.key == "doubao",
+              "recent history keeps its order when a silent connection is filtered")
 
         let many = (0..<8).map { ide("c\($0)", now - Double($0 + 1) * 10) }
         let capped = DownstreamVisibility.topVisible(

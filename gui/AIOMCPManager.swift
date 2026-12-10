@@ -15,8 +15,11 @@ enum RefreshGate {
         pausedUntil = max(pausedUntil, Date().addingTimeInterval(seconds))
     }
 
+    /// 相位信号不能直接关闸：键盘滚动每一步动画结束都会报 .idle，若此时立刻放行，
+    /// 定时器正好落地一次整树重算（实测滚动中每几步一次 6–7ms 满帧）。
+    /// 统一改为「有活动就置滚动中，静止 0.3 秒后才解除」。
     static func setScrolling(_ value: Bool) {
-        scrolling = value
+        if value { noteScrollActivity() } else { scheduleScrollReset() }
     }
 
     /// 键盘翻页/滚轮惯性滚动不一定产生相位变化，按内容偏移变化判定：
@@ -24,6 +27,9 @@ enum RefreshGate {
     private static var scrollResetWork: DispatchWorkItem?
     static func noteScrollActivity() {
         scrolling = true
+        scheduleScrollReset()
+    }
+    private static func scheduleScrollReset() {
         scrollResetWork?.cancel()
         let work = DispatchWorkItem { scrolling = false }
         scrollResetWork = work
@@ -31,6 +37,18 @@ enum RefreshGate {
     }
 
     static var isPaused: Bool { Date() < pausedUntil || scrolling }
+}
+
+// TEMP-CLICK-PROBE：定位后立即删除。
+enum ClickProbe {
+    static func log(_ s: String) {
+        let line = "\(Date().timeIntervalSince1970) \(s)\n"
+        if let h = FileHandle(forWritingAtPath: "/tmp/aio_click_probe.log") {
+            h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
+        } else {
+            try? line.write(toFile: "/tmp/aio_click_probe.log", atomically: true, encoding: .utf8)
+        }
+    }
 }
 
 // MARK: - Model
@@ -94,7 +112,7 @@ struct HubStatus: Decodable {
     let health: ServerHealthSnapshot?
 }
 
-struct ToolItem: Decodable, Identifiable {
+struct ToolItem: Decodable, Identifiable, Equatable {
     let name: String
     let description: String
     let enabled: Bool?
@@ -1305,6 +1323,10 @@ struct ContentView: View {
     @State private var refreshError: String?
     // 刷新代次：旧请求的 15 秒超时回调不能把已经恢复的界面重新标成“请求超时”。
     @State private var refreshSeq = 0
+    /// 窗口尺寸动画进行中：隐藏的首页面板钉在原尺寸，不参与每帧重排。
+    @State private var frameAnimating = false
+    @State private var contentSizeBox = ContentSizeBox()
+    @State private var resizeResetBox = ResizeResetBox()
     @State private var clientCallsScanSeq = 0
     /// 2026-12-07：下游调用记录每 3 个 1 秒 tick 才落地一次，避免整树每秒重算。
     @State private var clientCallsTick = 0
@@ -1323,6 +1345,8 @@ struct ContentView: View {
     // 下游 IDE 胶囊 n 选 1：nil=默认跟随「正在亮的第一个」；用户点选后按所选显示。
     // 2026-12-07：信息区固定显示——再点当前图标不再收起，点其它图标只切换显示对象。
     @State private var expandedIDE: String?
+    /// 下游底框实测宽度：图标行按固定槽宽居中，名称/工具行左缘跟着第 1 个图标走。
+    @State private var downstreamCardWidth: CGFloat = 0
     @State private var deviceModel = ""
     @State private var statusTimer: Timer?
     @State private var logTimer: Timer?
@@ -1500,6 +1524,13 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             startTimers()
         }
         .onDisappear { stopTimers() }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSizeBox.size = $0 }
+        // 窗口尺寸变化期间（双击最大化动画、拖拽缩放）隐藏首页不参与每帧重排；
+        // 尺寸停止变化 0.15 秒后恢复跟随。
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { _ in
+            frameAnimating = true
+            resizeResetBox.schedule { frameAnimating = false }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             ideNow = Date()
             refreshClientCalls()
@@ -1540,41 +1571,36 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 // 底框卡片：一排图标 n 选 1；默认展示「正在亮的第一个」的名称与子项，
                 // 用户点选其它图标即切换。信息区固定显示，再点当前图标不会收起。
                 VStack(alignment: .leading, spacing: 6) {
-                    // 2026-12-07：图标在底框内平均分布——底框固定分成 6 个等宽位置，
-                    // 不足 6 个时后面留空，图标只占前几格（不拉伸铺满）。
-                    // 第 1 格中心钉在上方 MCP 图标列中心（同 x）。行高锁 32pt（方形图标的显示边长），
-                    // 否则占位块会跟着竖直方向撑开，把整张卡片拉高。
-                    GeometryReader { geo in
-                        let slot = SidebarGrid.dockSlotWidth(cardWidth: geo.size.width)
-                        HStack(spacing: 0) {
-                            ForEach(visibleDownstreamIDEs) { d in
-                                let online = ideIsOnline(d)
-                                let showing = displayedIDE?.key == d.key
-                                Button {
-                                    // 不用位移动画：底部面板高度变化会推动上方 ScrollView，
-                                    // 在分屏滚动时表现为侧栏整体拉伸/抖动。状态直接切换。
-                                    expandedIDE = d.key
-                                } label: {
-                                    // 图标已裁掉透明留白；方形图标画到 32pt（IDEIconStyle.visualSize），
-                                    // 与上游 MCP 图标同列对比时不显小。图标本身不改颜色、不改材质。
-                                    IDEIcon(key: d.key, label: d.name, online: online, size: 28)
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(.plain)
-                                .help("\(d.name) · \(online ? "online" : "offline")")
-                                .accessibilityLabel(Text(d.name))
-                                .accessibilityIdentifier("aio.sidebar.downstream.\(d.key)")
-                                .accessibilityValue(Text(online ? T("connected") : T("disconnected")))
-                                .accessibilityAddTraits(showing ? AccessibilityTraits.isSelected : AccessibilityTraits())
+                    // 2026-12-10 用户令：图标固定槽宽、同间距，但按图标个数整体居中——
+                    // 不足 6 个时左右空档相等，不再出现右侧空一大截；名称/工具行左缘跟第 1 个图标走。
+                    // 行高锁 32pt（方形图标的显示边长），否则占位块会跟着竖直方向撑开，把整张卡片拉高。
+                    let dockSlot = SidebarGrid.dockSlotWidth(cardWidth: max(downstreamCardWidth, 1))
+                    let dockCount = CGFloat(visibleDownstreamIDEs.count)
+                    let dockLeading = max(0, (max(downstreamCardWidth, 1) - dockSlot * dockCount) / 2)
+                    let dockGlyphInset = dockLeading + max(0, (dockSlot - IDEIconStyle.squareDisplaySize) / 2)
+                    HStack(spacing: 0) {
+                        ForEach(visibleDownstreamIDEs) { d in
+                            let online = ideIsOnline(d)
+                            let showing = displayedIDE?.key == d.key
+                            Button {
+                                // 不用位移动画：底部面板高度变化会推动上方 ScrollView，
+                                // 在分屏滚动时表现为侧栏整体拉伸/抖动。状态直接切换。
+                                expandedIDE = d.key
+                            } label: {
+                                // 图标已裁掉透明留白；方形图标画到 32pt（IDEIconStyle.visualSize），
+                                // 与上游 MCP 图标同列对比时不显小。图标本身不改颜色、不改材质。
+                                IDEIcon(key: d.key, label: d.name, online: online, size: 28)
+                                    .frame(width: dockSlot, height: 32)
                             }
-                            // 补足 6 格：多余的位置留空，保证每格等宽；高度锁定 32pt，
-                            // 否则占位块会跟着竖直方向撑开，把整张卡片拉高。
-                            ForEach(visibleDownstreamIDEs.count..<Int(SidebarGrid.ideSlots), id: \.self) { _ in
-                                Color.clear.frame(maxWidth: .infinity).frame(height: 32)
-                            }
+                            .buttonStyle(.plain)
+                            .help("\(d.name) · \(online ? "online" : "offline")")
+                            .accessibilityLabel(Text(d.name))
+                            .accessibilityIdentifier("aio.sidebar.downstream.\(d.key)")
+                            .accessibilityValue(Text(online ? T("connected") : T("disconnected")))
+                            .accessibilityAddTraits(showing ? AccessibilityTraits.isSelected : AccessibilityTraits())
                         }
-                        .padding(.leading, SidebarGrid.dockColumnCenter - slot / 2)
                     }
+                    .padding(.leading, dockLeading)
                     .frame(height: 32)
                     if let d = displayedIDE {
                         VStack(alignment: .leading, spacing: 7) {
@@ -1613,10 +1639,15 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                         }
                         // 卡片内不再展示上游来源行。
                         .padding(.top, 2)
-                        .padding(.leading, SidebarGrid.dockTextInset)
+                        .padding(.leading, dockGlyphInset)
                         .padding(.trailing, 20)
                         .transition(.opacity)
                     }
+                }
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { width in
+                    downstreamCardWidth = width
                 }
                 // 卡片左右边与上方 MCP 列表行同宽（同走侧栏 12pt 内距），圆角 14 与窗口同心。
                 .padding(.vertical, 6)
@@ -1903,6 +1934,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                               onRefresh: { done in refresh(completion: done) },
                               onRefreshLogs: { refreshLogs() },
                               onSelectUpstream: { navigate(to: $0) })
+                    // 2026-12-07：首页以 opacity 0 常驻内存；窗口尺寸动画期间若跟着每帧
+                    // 重排，会占掉动画期主线程的大头。动画中把它钉在动画开始时的尺寸。
+                    .frame(width: frameAnimating ? contentSizeBox.size.width : nil,
+                           height: frameAnimating ? contentSizeBox.size.height : nil)
                     .padding(.horizontal, 12)
                     .padding(.top, WindowLayout.detailTopInset(safeAreaTop: safeTop))
                     .padding(.bottom, WindowLayout.detailBottomInset(safeAreaBottom: safeBottom))
@@ -2254,6 +2289,8 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
         private var minimumWidthConstraint: NSLayoutConstraint?
         private var minimumHeightConstraint: NSLayoutConstraint?
         private var doubleClickMonitor: Any?
+        /// 快照动画期间脱离窗口的真实内容视图；无论动画如何被打断，结束都必须装回。
+        private var detachedContent: NSView?
 
         deinit {
             if let doubleClickMonitor { NSEvent.removeMonitor(doubleClickMonitor) }
@@ -2515,16 +2552,59 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             let duration = WindowLayout.frameAnimationDuration(
                 from: start, to: target, visibleFrame: visible)
             RefreshGate.pause(duration + 0.15)
+            // 2026-12-07：照备忘录的做法——动画期间不逐帧重排 SwiftUI 页面，而是缩放一张快照。
+            // 此前 animator().setFrame(display: true) 让整页每帧重排：窗口边框平滑、里面的内容
+            // 却一格一格地跳，右侧贴边的开关列与窗口右缘节奏对不上，144Hz 下还大量掉帧。
+            // 现在开始时把内容视图换成「快照图层」，真实内容脱离窗口（不重排），结束后再装回，
+            // 只排版一次。
+            var realContent = window.contentView
+            let snapshot = realContent.flatMap { Self.snapshot(of: $0) }
+            // 上一轮若被回落/平铺逻辑打断，先把它的真实内容装回，再开始本轮。
+            if let pending = detachedContent {
+                window.contentView = pending
+                detachedContent = nil
+            }
+            if let realContent, let snapshot {
+                let container = NSView(frame: realContent.frame)
+                let imageView = NSImageView(image: snapshot)
+                imageView.imageScaling = .scaleAxesIndependently
+                imageView.frame = container.bounds
+                imageView.autoresizingMask = [.width, .height]
+                container.addSubview(imageView)
+                window.contentView = container
+                detachedContent = realContent
+            } else {
+                realContent = nil
+            }
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = duration
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 window.animator().setFrame(target, display: true)
             } completionHandler: { [weak self] in
-                guard let self, self.frameAnimationGeneration == generation else { return }
+                guard let self else { return }
+                // 装回真实内容与代次无关：回落/平铺逻辑可能已推进代次，但快照图层不能留在窗口里。
+                if let pending = self.detachedContent {
+                    window.contentView = pending
+                    self.detachedContent = nil
+                }
+                guard self.frameAnimationGeneration == generation else { return }
                 self.isAnimatingFrame = false
                 self.frameAnimationTarget = nil
                 self.restoreMinimumConstraintsIfNeeded(window)
             }
+        }
+
+        /// 把当前内容视图画成位图：用 AppKit 的 cacheDisplay，方向由系统处理（实测对
+        /// SwiftUI 托管视图正立、完整；手写 CGContext 翻转在真机上得到过镜像图）。
+        private static func snapshot(of view: NSView) -> NSImage? {
+            let bounds = view.bounds
+            guard bounds.width > 1, bounds.height > 1,
+                  let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
+            view.cacheDisplay(in: bounds, to: rep)
+            rep.size = bounds.size
+            let image = NSImage(size: bounds.size)
+            image.addRepresentation(rep)
+            return image
         }
 
         /// 回落落定后装回最小尺寸约束。
@@ -3456,6 +3536,7 @@ struct HomeDashboard: View {
                 .fill(Color.primary.opacity(0.07))
                 .frame(height: 0.5)
                 .padding(.horizontal, 2)
+                .allowsHitTesting(false)
         }
         .background(isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -3505,6 +3586,22 @@ struct HomeDashboard: View {
 }
 
 // MARK: - Detail
+
+/// 内容区最近一次尺寸的引用盒（写入不触发视图更新）。
+private final class ContentSizeBox {
+    var size: CGSize = CGSize(width: 1100, height: 820)
+}
+
+/// 窗口尺寸停止变化后的延迟恢复（去抖），避免每帧写 @State。
+private final class ResizeResetBox {
+    private var work: DispatchWorkItem?
+    func schedule(_ reset: @escaping () -> Void) {
+        work?.cancel()
+        let item = DispatchWorkItem(block: reset)
+        work = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
+    }
+}
 
 private final class PageIdentity {
     var upstreamName = ""
@@ -3586,17 +3683,9 @@ struct UpstreamDetail: View {
     @State private var copied = ""
     @State private var hoveredTool: String?
     @State private var hoveredOAuth = false
-    @State private var enabledOverrides: [String: Bool] = [:]
-    @State private var limitOverrides: [String: Int] = [:]
     // 引用盒保存当前上游名。Swift 闭包捕获的是旧 struct 值，不能用 self.up.name 防串页。
     @State private var pageIdentity = PageIdentity()
-    @State private var limitNote: [String: String] = [:]
-    @State private var toolNote: [String: String] = [:]
     // 工具行选中与描述展开分开记录：点行只选中，点描述/箭头才展开全文。
-    @State private var pickerTool: String?
-    @State private var selectedToolName: String?
-    @State private var expandedToolDescriptions: Set<String> = []
-    @State private var toolVisibleCount = ToolListLimit.initialCount
     // 窗口是否在前台：失焦时选中行不留蓝底。
     @State private var windowActive = NSApplication.shared.isActive
     // 标题改名：draftName 为编辑缓冲，显示统一走 displayName；up.name 始终只用于路由。
@@ -3661,7 +3750,11 @@ struct UpstreamDetail: View {
                             .id("detail-top")
                         liveStats
                         controls
-                        toolsCard
+                        ToolsCard(client: client, upstreamName: up.name, upstreamMode: up.mode,
+                                  upstreamMaxConcurrency: up.max_concurrency, tools: tools,
+                                  globalMax: globalMax, toolLimits: logScan.toolLimits,
+                                  windowActive: windowActive, onChanged: onChanged)
+                            .equatable()
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.bottom, 24)
@@ -3700,14 +3793,6 @@ struct UpstreamDetail: View {
             enabledOverride = nil
             enabledMessage = ""
             awaitingOAuth = false
-            enabledOverrides.removeAll()
-            limitOverrides.removeAll()
-            limitNote.removeAll()
-            toolNote.removeAll()
-            pickerTool = nil
-            selectedToolName = nil
-            expandedToolDescriptions.removeAll()
-            toolVisibleCount = ToolListLimit.initialCount
         }
         .onChange(of: up.displayLabel) { _, new in
             if new == displayNameOverride { displayNameOverride = nil }
@@ -3736,15 +3821,7 @@ struct UpstreamDetail: View {
         // 服务端队列真值变化（任意一项）时跟随刷新本地输入框。
         // 用 onChange 传入的 new 快照驱动，不依赖闭包里读到的 up。
         .onChange(of: serverQueue) { _, newQueue in
-            // 上游模式/并发上限改变后，旧的工具 effective 数字可能已失效；以服务端最新目录为准。
-            if newQueue.mode != lastServerQueue.mode
-               || newQueue.maxConcurrency != lastServerQueue.maxConcurrency {
-                limitOverrides.removeAll()
-            }
             syncQueueFieldsFromServer(newQueue)
-        }
-        .onChange(of: globalMax) { _, _ in
-            limitOverrides.removeAll()
         }
     }
 
@@ -4238,277 +4315,6 @@ struct UpstreamDetail: View {
             onChanged()
         }
     }
-
-
-    private var toolsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(T("tools.title")).font(.system(size: 15, weight: .semibold))
-                Spacer()
-            }
-            // 首屏只创建前 5 行，之后不依赖滚动自动分批追加（每 120ms 一页），
-            // 直到全部工具都进入列表；滚到尾部触发的追加仍保留作为补充。
-            // 2026-12-07 用户口径：工具可以慢慢加载，但不能只保留几行。
-            LazyVStack(spacing: 10) {
-                ForEach(ToolListLimit.visible(tools, count: toolVisibleCount)) { t in
-                    toolRow(t)
-                }
-                if toolVisibleCount < tools.count {
-                    Color.clear
-                        .frame(height: 1)
-                        .onAppear {
-                            toolVisibleCount = ToolListLimit.nextCount(current: toolVisibleCount,
-                                                                       total: tools.count)
-                        }
-                }
-            }
-            .task(id: "\(up.name)|\(tools.count)") {
-                // 切换上游会把 toolVisibleCount 重置为 5，task 随 id 变化重新开始。
-                while toolVisibleCount < tools.count {
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                    toolVisibleCount = ToolListLimit.nextCount(current: toolVisibleCount,
-                                                               total: tools.count)
-                }
-            }
-        }
-        // 水平内距 14 与头部卡一致：行右末开关与总开关同一 x（右缘 14pt）。
-        .padding(.vertical, 20)
-        .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        // 超长列表卡不用背景模糊：几千点高的 glass 会让滚动每帧重算，改轻量填充。
-        .softTile(Radii.card)
-    }
-
-    private func toolRow(_ t: ToolItem) -> some View {
-        let enabled = enabledOverrides[t.name] ?? t.isEnabled
-        let cap = max(1, min(up.mode == "off" ? (globalMax ?? 8) : up.max_concurrency,
-                             globalMax ?? 8))
-        let configuredLimit = limitOverrides[t.name] ?? t.configuredLimit
-        // 按钮显示“实际生效值”，不是用户写入的配置值。配置为 0 时继承上游；
-        // 配置为正数但高于 cap 时，服务端同样会钳到 cap。
-        let limit: Int
-        if let configuredLimit, configuredLimit > 0 {
-            limit = min(configuredLimit, cap)
-        } else {
-            limit = t.effectiveLimit ?? toolLimit(t.name)
-        }
-        let isSelected = selectedToolName == t.name
-        // 窗口或列表不在焦点时，选中行退回中性灰，不留常驻蓝底。
-        let selectedActive = isSelected && windowActive
-        return VStack(alignment: .leading, spacing: 8) {
-            // 第一行：工具名 + Limit + 开关。工具名通常很短，右侧留白正好放控件；
-            // 描述移到第二行并占满整行宽度，不再被控件挤到截断。
-            HStack(alignment: .center, spacing: 12) {
-                // 2026-12-04 审查 P3-2：所属上游掉线时给该行加一枚灰色「上游未就绪」小标，
-                // 与「已关闭工具」区分开——工具仍在目录里，但调用必返 UPSTREAM_NOT_READY。
-                if !t.isUpstreamReady {
-                    Text(T("tools.upstream_off"))
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.07), in: Capsule())
-                        .help(T("tools.upstream_off_help"))
-                        .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name).upstream_off")
-                        .accessibilityLabel(Text(T("tools.upstream_off")))
-                }
-                Text(t.displayName).font(.system(size: 13, weight: .bold, design: .monospaced))
-                    .lineLimit(1).truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 12)
-                    .contentShape(Rectangle())
-                    .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name).name")
-                // 并发控件：标签在外、数字胶囊为下拉锚点；与开关拉开 16pt。
-                HStack(spacing: 8) {
-                    Text(T("tools.limit_label"))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Button { pickerTool = t.name } label: {
-                        HStack(spacing: 3) {
-                            // 中文「继承」不要走 monospaced：中文回退字体 + 等宽设计会触发
-                            // 合成加粗，视觉上出现重影（用户反馈的「加粗 bug」）。
-                            if configuredLimit == 0 {
-                                Text(T("tools.inherit_short"))
-                                    .font(.system(size: 12, weight: .medium))
-                                Text("\(limit)")
-                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                    .monospacedDigit()
-                            } else {
-                                Text("\(limit)")
-                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                    .monospacedDigit()
-                            }
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 7, weight: .bold))
-                        }
-                        // 非常驻蓝底：只有选择器弹出（正在交互）时才用蓝底白字。
-                        .foregroundStyle(pickerTool == t.name ? Color.white : Color.primary)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(pickerTool == t.name
-                                    ? (controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55))
-                                    : Color.primary.opacity(0.08), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08),
-                                                        lineWidth: 0.5))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name).limit")
-                    .accessibilityLabel(Text(T("tools.limit_label") + " " + (configuredLimit == 0
-                        ? T("tools.inherit_value", limit) : "\(limit)")))
-                    .modifier(HoverBubble(text: configuredLimit == 0
-                          ? T("tools.inherit_help", limit)
-                          : (configuredLimit ?? limit) > limit
-                            ? T("tools.clamped_help", configuredLimit ?? limit, limit) : ""))
-                    .popover(isPresented: Binding(
-                        get: { pickerTool == t.name },
-                        set: { if !$0 { pickerTool = nil } }), arrowEdge: .bottom) {
-                        ToolLimitPicker(cap: cap,
-                                        current: min(max(0, configuredLimit ?? 0), cap),
-                                        effective: limit,
-                                        accessibilityID: "aio.detail.\(up.name).tool.\(t.name).limit") { n in
-                            setToolLimit(t.name, n)
-                            pickerTool = nil
-                        }
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
-
-                // 启用开关统一行右末列：与头部总开关同列；与 Limit 拉开间距。
-                // 2026-12-04：开关必须写回后端（admin/set_tool_enabled），
-                // 否则只在本地集合里改，服务端 tool_switches.disabled 恒为空，
-                // IDE 侧工具实际从未被关闭。
-                Toggle("", isOn: Binding(
-                    get: { enabled },
-                    set: { v in
-                        enabledOverrides[t.name] = v
-                        let identity = pageIdentity
-                        let requestGeneration = identity.generation
-                        client.call("admin/set_tool_enabled",
-                                    ["tool": t.name, "enabled": v]) { resp in
-                            guard identity.generation == requestGeneration else { return }
-                            if let err = resp["error"] as? [String: Any] {
-                                enabledOverrides[t.name] = !v
-                                toolNote[t.name] = (err["message"] as? String)
-                                    ?? T("tools.switch_failed")
-                            } else {
-                                enabledOverrides[t.name] = nil
-                                toolNote[t.name] = nil
-                                onChanged()
-                            }
-                        }
-                    }))
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .tint(Brand.blue)
-                .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name).toggle")
-                .accessibilityLabel(Text(T("enable") + " " + t.displayName))
-                .padding(.trailing, 8)
-                .help(T("tools.switch_help"))
-            }
-            // 描述固定在第二行并占满整行；点击描述本身展开/收起，不再放右侧箭头占位。
-            if !t.flatDescription.isEmpty {
-                Button {
-                    if expandedToolDescriptions.contains(t.name) {
-                        expandedToolDescriptions.remove(t.name)
-                    } else {
-                        expandedToolDescriptions.insert(t.name)
-                    }
-                } label: {
-                    Text(t.flatDescription)
-                        .font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(expandedToolDescriptions.contains(t.name) ? nil : 2)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .padding(.leading, 12)
-                .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name).description")
-                .accessibilityLabel(Text(t.flatDescription))
-                .accessibilityValue(Text(expandedToolDescriptions.contains(t.name)
-                                         ? T("tools.description_expanded")
-                                         : T("tools.description_collapsed")))
-                .accessibilityHint(Text(expandedToolDescriptions.contains(t.name)
-                                        ? T("tools.description_collapse_help")
-                                        : T("tools.description_expand_help")))
-            }
-            if let note = limitNote[t.name] {
-                Text(note)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .padding(.leading, 12)
-            }
-            if let note = toolNote[t.name] {
-                Text(note)
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-                    .padding(.leading, 12)
-            }
-        }
-        .padding(.vertical, 12)
-        // 左右内距由 toolsCard 统一提供（14），行内不再叠加，保证开关与头部卡右缘同列。
-        // 蓝底只在窗口聚焦且该行被鼠标选中时出现；失焦或仅悬停时是中性灰。
-        .background(selectedActive ? Color.accentColor.opacity(0.05)
-                    : Color.primary.opacity(0.04),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(selectedActive ? Color.accentColor.opacity(0.18)
-                              : Color.primary.opacity(0.07), lineWidth: 0.5)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            selectedToolName = selectedToolName == t.name ? nil : t.name
-        }
-        // 开关/选中/悬停的变化动画在这里显式声明：LazyVStack 下父级不保证重建，
-        // 依赖隐式动画会被吞掉。
-        .animation(Motion.smooth(0.2), value: enabled)
-        .animation(Motion.smooth(0.18), value: selectedActive)
-        // 描述展开/收起也走同一套平滑过渡，避免高度突变。
-        .animation(Motion.smooth(0.22),
-                   value: expandedToolDescriptions.contains(t.name))
-        .id(t.name)
-        .accessibilityIdentifier("aio.detail.\(up.name).tool.\(t.name)")
-        .accessibilityLabel(Text(t.displayName))
-        .accessibilityValue(Text([T("tools.limit_label") + " \(limit)",
-                                  enabled ? T("a11y.on") : T("a11y.off"),
-                                  t.isUpstreamReady ? "" : T("tools.upstream_off")]
-                                 .filter { !$0.isEmpty }.joined(separator: " · ")))
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction {
-            selectedToolName = selectedToolName == t.name ? nil : t.name
-        }
-    }
-
-    private func setToolLimit(_ tool: String, _ wanted: Int) {
-        let cap = max(1, min(up.mode == "off" ? (globalMax ?? 8) : up.max_concurrency,
-                             globalMax ?? 8))
-        // 0 是服务端的合法配置值：继承上游。只有正数才需要夹到 [1, cap]。
-        let value = wanted == 0 ? 0 : min(max(1, wanted), cap)
-        limitOverrides[tool] = value
-        // 成功不显示任何提示（用户明确去掉「已生效」）；只有被上游上限钳制时才说明原因。
-        limitNote[tool] = wanted > cap ? T("tools.clamped", max(1, value), cap) : nil
-        let identity = pageIdentity
-        let requestGeneration = identity.generation
-        client.call("admin/set_tool_limit",
-                    ["tool": tool, "max_concurrency": value]) { resp in
-                        guard identity.generation == requestGeneration else { return }
-                        if let err = resp["error"] as? [String: Any] {
-                            limitOverrides[tool] = nil
-                            toolNote[tool] = (err["message"] as? String)
-                                ?? T("tools.limit_failed")
-                        } else if let info = resp["result"] as? [String: Any] {
-                            // 请求成功即结束乐观显示；后续以 admin/tools 快照为唯一真值。
-                            // 不在这里保留 configured/effective，否则外部后续变更会被旧值挡住。
-                            limitOverrides[tool] = nil
-                            // 成功回执不再显示「已生效」；空文案即清掉提示行。
-                            let message = (info["message"] as? String) ?? ""
-                            limitNote[tool] = message.isEmpty ? nil : message
-                            toolNote[tool] = nil
-                            onChanged()
-                        }
-                    }
-    }
-
-
 
 
     private var normName: String { normUpstream(up.name) }
@@ -5112,6 +4918,429 @@ private struct TipArrow: Shape {
         p.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
         p.closeSubpath()
         return p
+    }
+}
+
+// MARK: - 工具列表（独立 Equatable 子视图）
+
+/// 2026-12-07：工具列表从 UpstreamDetail 抽成独立 Equatable 子视图。
+/// 详情页每 2–3 秒因 status/logs/clientCalls 更新整页重算，46 行工具行跟着重建
+/// （实测约 50ms，静止时周期性掉帧）。现在只有目录、队列上限、工具实际上限或
+/// 窗口焦点变化时才重建；并发弹窗与悬停气泡也收成列表级单例。
+private struct ToolsCard: View, Equatable {
+    let client: HubClient
+    let upstreamName: String
+    let upstreamMode: String
+    let upstreamMaxConcurrency: Int
+    let tools: [ToolItem]
+    let globalMax: Int?
+    /// 每工具实际上限（日志扫描的派生值）；只有它变化才需要重建行。
+    let toolLimits: [String: Int]
+    let windowActive: Bool
+    let onChanged: () -> Void
+
+    static func == (a: ToolsCard, b: ToolsCard) -> Bool {
+        a.client === b.client && a.upstreamName == b.upstreamName
+            && a.upstreamMode == b.upstreamMode
+            && a.upstreamMaxConcurrency == b.upstreamMaxConcurrency
+            && a.tools == b.tools && a.globalMax == b.globalMax
+            && a.toolLimits == b.toolLimits && a.windowActive == b.windowActive
+    }
+
+    @Environment(\.controlActiveState) private var controlActiveState
+    @State private var enabledOverrides: [String: Bool] = [:]
+    @State private var limitOverrides: [String: Int] = [:]
+    @State private var limitNote: [String: String] = [:]
+    @State private var toolNote: [String: String] = [:]
+    @State private var pickerTool: String?
+    @State private var selectedToolName: String?
+    @State private var expandedToolDescriptions: Set<String> = []
+    @State private var toolVisibleCount = ToolListLimit.initialCount
+    @State private var pageIdentity = PageIdentity()
+    /// 帮助文案与几何帧放引用盒：行布局回调写入不触发视图重算。
+    @State private var helpFrames = HelpFrameBox()
+    @State private var hoverHelp: String?
+    @State private var hoverPoint: CGPoint = .zero
+
+    /// 2026-12-07：并发弹窗改为列表级单例——只挂一个 .popover 在列表容器上，用被点胶囊
+    /// 的几何帧（tools-list 坐标系）做锚点，因此仍能贴着那一行弹出。此前「只给选中行挂
+    /// popover」的写法在这个行结构里不会呈现。
+    private var pickerAnchor: CGRect {
+        helpFrames.frames[pickerTool ?? ""] ?? .zero
+    }
+
+    /// 弹窗需要的三元组：上限、服务端配置值、实际生效值（与行内显示一致）。
+    private func pickerValues(for t: ToolItem) -> (cap: Int, current: Int, effective: Int) {
+        let cap = max(1, min(upstreamMode == "off" ? (globalMax ?? 8) : upstreamMaxConcurrency,
+                             globalMax ?? 8))
+        let configuredLimit = limitOverrides[t.name] ?? t.configuredLimit
+        let effective: Int
+        if let configuredLimit, configuredLimit > 0 {
+            effective = min(configuredLimit, cap)
+        } else {
+            effective = t.effectiveLimit ?? toolLimits[t.name] ?? upstreamMaxConcurrency
+        }
+        return (cap, min(max(0, configuredLimit ?? 0), cap), effective)
+    }
+
+    var body: some View {
+        toolsCard
+            .onAppear { pageIdentity.begin(upstreamName) }
+            .onChange(of: upstreamName) { _, new in
+                pageIdentity.begin(new)
+                enabledOverrides.removeAll()
+                limitOverrides.removeAll()
+                limitNote.removeAll()
+                toolNote.removeAll()
+                pickerTool = nil
+                selectedToolName = nil
+                expandedToolDescriptions.removeAll()
+                toolVisibleCount = ToolListLimit.initialCount
+            }
+            .onChange(of: upstreamMode) { _, _ in limitOverrides.removeAll() }
+            .onChange(of: upstreamMaxConcurrency) { _, _ in limitOverrides.removeAll() }
+            .onChange(of: globalMax) { _, _ in limitOverrides.removeAll() }
+    }
+
+    private var toolsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(T("tools.title")).font(.system(size: 15, weight: .semibold))
+                Spacer()
+            }
+            // 首屏只创建前 5 行，之后不依赖滚动自动分批追加（每 120ms 一页），
+            // 直到全部工具都进入列表；滚到尾部触发的追加仍保留作为补充。
+            // 2026-12-07 用户口径：工具可以慢慢加载，但不能只保留几行。
+            // 2026-12-07：改回积极 VStack。LazyVStack 把每行 5–7ms 的实例化成本摊在滚动
+            // 过程中，144Hz（6.9ms/帧）下每滚进一行就掉一帧；现在行只在下方 .task 分批
+            // 加载时建一次（打开页面后约 0.6s 内建完），滚动本身零实例化。
+            VStack(spacing: 10) {
+                ForEach(ToolListLimit.visible(tools, count: toolVisibleCount)) { t in
+                    toolRow(t)
+                }
+                if toolVisibleCount < tools.count {
+                    Color.clear
+                        .frame(height: 1)
+                        .onAppear {
+                            toolVisibleCount = ToolListLimit.nextCount(current: toolVisibleCount,
+                                                                       total: tools.count)
+                        }
+                }
+            }
+            .coordinateSpace(.named("tools-list"))
+            // 列表级唯一悬停跟踪：按指针位置命中某行的并发胶囊，再显示唯一一个气泡。
+            .onContinuousHover(coordinateSpace: .named("tools-list")) { phase in
+                // TEMP-HOVER-DISABLE
+                switch phase {
+                case .active(let location):
+                    hoverPoint = location
+                default:
+                    hoverHelp = nil
+                }
+            }
+            .popover(isPresented: Binding(get: { pickerTool != nil },
+                                         set: { if !$0 { pickerTool = nil } }),
+                     attachmentAnchor: .rect(.rect(pickerAnchor)), arrowEdge: .bottom) {
+                if let tool = pickerTool, let t = tools.first(where: { $0.name == tool }) {
+                    let v = pickerValues(for: t)
+                    ToolLimitPicker(cap: v.cap, current: v.current, effective: v.effective,
+                                   accessibilityID: "aio.detail.\(upstreamName).tool.\(tool).limit") { n in
+                        setToolLimit(tool, n)
+                        pickerTool = nil
+                    }
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if let text = hoverHelp {
+                    HelpBubble(text: text)
+                        .allowsHitTesting(false)
+                        .alignmentGuide(.leading) { d in
+                            min(max(0, hoverPoint.x - d.width / 2), max(0, 1100 - d.width))
+                        }
+                        .alignmentGuide(.top) { _ in hoverPoint.y - 42 }
+                }
+            }
+            .task(id: "\(upstreamName)|\(tools.count)") {
+                // 切换上游会把 toolVisibleCount 重置为 5，task 随 id 变化重新开始。
+                // 每批只加 4 行（约 20ms）：一批 10 行要 50ms，在 144Hz 下是连续掉 7 帧。
+                while toolVisibleCount < tools.count {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    toolVisibleCount = min(tools.count, toolVisibleCount + 4)
+                }
+            }
+        }
+        // 水平内距 14 与头部卡一致：行右末开关与总开关同一 x（右缘 14pt）。
+        .padding(.vertical, 20)
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // 超长列表卡不用背景模糊：几千点高的 glass 会让滚动每帧重算，改轻量填充。
+        .softTile(Radii.card)
+    }
+
+    private func toolRow(_ t: ToolItem) -> some View {
+        let enabled = enabledOverrides[t.name] ?? t.isEnabled
+        let cap = max(1, min(upstreamMode == "off" ? (globalMax ?? 8) : upstreamMaxConcurrency,
+                             globalMax ?? 8))
+        let configuredLimit = limitOverrides[t.name] ?? t.configuredLimit
+        // 按钮显示“实际生效值”，不是用户写入的配置值。配置为 0 时继承上游；
+        // 配置为正数但高于 cap 时，服务端同样会钳到 cap。
+        let limit: Int
+        if let configuredLimit, configuredLimit > 0 {
+            limit = min(configuredLimit, cap)
+        } else {
+            limit = t.effectiveLimit ?? toolLimits[t.name] ?? upstreamMaxConcurrency
+        }
+        let isSelected = selectedToolName == t.name
+        // 窗口或列表不在焦点时，选中行退回中性灰，不留常驻蓝底。
+        let selectedActive = isSelected && windowActive
+        return VStack(alignment: .leading, spacing: 8) {
+            // 第一行：工具名 + Limit + 开关。工具名通常很短，右侧留白正好放控件；
+            // 描述移到第二行并占满整行宽度，不再被控件挤到截断。
+            HStack(alignment: .center, spacing: 12) {
+                // 2026-12-04 审查 P3-2：所属上游掉线时给该行加一枚灰色「上游未就绪」小标，
+                // 与「已关闭工具」区分开——工具仍在目录里，但调用必返 UPSTREAM_NOT_READY。
+                if !t.isUpstreamReady {
+                    Text(T("tools.upstream_off"))
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                        .help(T("tools.upstream_off_help"))
+                        .accessibilityIdentifier("aio.detail.\(upstreamName).tool.\(t.name).upstream_off")
+                        .accessibilityLabel(Text(T("tools.upstream_off")))
+                }
+                Text(t.displayName).font(.system(size: 13, weight: .bold, design: .monospaced))
+                    .lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 12)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(Motion.smooth(0.18)) {
+                            selectedToolName = selectedToolName == t.name ? nil : t.name
+                        }
+                    }
+                    .accessibilityIdentifier("aio.detail.\(upstreamName).tool.\(t.name).name")
+                // 并发控件：标签在外、数字胶囊为下拉锚点；与开关拉开 16pt。
+                HStack(spacing: 8) {
+                    Text(T("tools.limit_label"))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Button { ClickProbe.log("LIMIT action \(t.name) before=\(pickerTool ?? "nil")"); pickerTool = t.name } label: {
+                        HStack(spacing: 3) {
+                            // 中文「继承」不要走 monospaced：中文回退字体 + 等宽设计会触发
+                            // 合成加粗，视觉上出现重影（用户反馈的「加粗 bug」）。
+                            if configuredLimit == 0 {
+                                Text(T("tools.inherit_short"))
+                                    .font(.system(size: 12, weight: .medium))
+                                Text("\(limit)")
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                            } else {
+                                Text("\(limit)")
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                            }
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 7, weight: .bold))
+                        }
+                        // 非常驻蓝底：只有选择器弹出（正在交互）时才用蓝底白字。
+                        .foregroundStyle(pickerTool == t.name ? Color.white : Color.primary)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(pickerTool == t.name
+                                    ? (controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55))
+                                    : Color.primary.opacity(0.08), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08),
+                                                        lineWidth: 0.5))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("aio.detail.\(upstreamName).tool.\(t.name).limit")
+                    .accessibilityLabel(Text(T("tools.limit_label") + " " + (configuredLimit == 0
+                        ? T("tools.inherit_value", limit) : "\(limit)")))
+                    // 2026-12-07：每行一个悬停跟踪区会拖慢整表重排；改为登记文案与几何帧，
+                    // 由 LazyVStack 上唯一的 onContinuousHover 统一命中并显示一个气泡。
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("tools-list")) } action: { f in
+                        helpFrames.frames[t.name] = f
+                        helpFrames.texts[t.name] = configuredLimit == 0
+                            ? T("tools.inherit_help", limit)
+                            : (configuredLimit ?? limit) > limit
+                                ? T("tools.clamped_help", configuredLimit ?? limit, limit) : ""
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                // 启用开关统一行右末列：与头部总开关同列；与 Limit 拉开间距。
+                // 2026-12-04：开关必须写回后端（admin/set_tool_enabled），
+                // 否则只在本地集合里改，服务端 tool_switches.disabled 恒为空，
+                // IDE 侧工具实际从未被关闭。
+                Toggle("", isOn: Binding(
+                    get: { enabled },
+                    set: { v in
+                        ClickProbe.log("TOGGLE action \(t.name) v=\(v)")
+                        // 2026-12-07：行上的隐式 .animation 修饰符每个都是一帧内的 AttributeGraph
+                        // 节点，46 行滚入时逐行付费；改为在状态变更点显式动画。
+                        withAnimation(Motion.smooth(0.2)) { enabledOverrides[t.name] = v }
+                        let identity = pageIdentity
+                        let requestGeneration = identity.generation
+                        client.call("admin/set_tool_enabled",
+                                    ["tool": t.name, "enabled": v]) { resp in
+                            guard identity.generation == requestGeneration else { return }
+                            if let err = resp["error"] as? [String: Any] {
+                                enabledOverrides[t.name] = !v
+                                toolNote[t.name] = (err["message"] as? String)
+                                    ?? T("tools.switch_failed")
+                            } else {
+                                enabledOverrides[t.name] = nil
+                                toolNote[t.name] = nil
+                                onChanged()
+                            }
+                        }
+                    }))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .tint(Brand.blue)
+                .accessibilityIdentifier("aio.detail.\(upstreamName).tool.\(t.name).toggle")
+                .accessibilityLabel(Text(T("enable") + " " + t.displayName))
+                .padding(.trailing, 8)
+            }
+            // 描述固定在第二行并占满整行；点击描述本身展开/收起，不再放右侧箭头占位。
+            if !t.flatDescription.isEmpty {
+                Button {
+                    ClickProbe.log("DESC action \(t.name) expanded=\(expandedToolDescriptions.contains(t.name))")
+                    withAnimation(Motion.smooth(0.22)) {
+                        if expandedToolDescriptions.contains(t.name) {
+                            expandedToolDescriptions.remove(t.name)
+                        } else {
+                            expandedToolDescriptions.insert(t.name)
+                        }
+                    }
+                } label: {
+                    Text(t.flatDescription)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(expandedToolDescriptions.contains(t.name) ? nil : 2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 12)
+                .accessibilityIdentifier("aio.detail.\(upstreamName).tool.\(t.name).description")
+                .accessibilityLabel(Text(t.flatDescription))
+                .accessibilityValue(Text(expandedToolDescriptions.contains(t.name)
+                                         ? T("tools.description_expanded")
+                                         : T("tools.description_collapsed")))
+                .accessibilityHint(Text(expandedToolDescriptions.contains(t.name)
+                                        ? T("tools.description_collapse_help")
+                                        : T("tools.description_expand_help")))
+            }
+            if let note = limitNote[t.name] {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .padding(.leading, 12)
+            }
+            if let note = toolNote[t.name] {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .padding(.leading, 12)
+            }
+        }
+        .padding(.vertical, 12)
+        // 左右内距由 toolsCard 统一提供（14），行内不再叠加，保证开关与头部卡右缘同列。
+        // 蓝底只在窗口聚焦且该行被鼠标选中时出现；失焦或仅悬停时是中性灰。
+        .background(selectedActive ? Color.accentColor.opacity(0.05)
+                    : Color.primary.opacity(0.04),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        // 2026-12-07：装饰性 Shape（描边/发丝线）默认参与命中测试，会盖住行内的按钮与开关，
+        // 表现为点胶囊、开关、描述都没反应，只有整行点选有效。装饰层一律不接收事件。
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(selectedActive ? Color.accentColor.opacity(0.18)
+                              : Color.primary.opacity(0.07), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
+        // 2026-12-07：行级 .contentShape + .onTapGesture 会把行内按钮/开关的点击全部截走
+        //（最小复现：有行手势时胶囊与开关点击都变成「行被点」）。点选改为只挂在工具名与
+        // 描述区域，右侧并发胶囊和开关保留自己的事件。
+        .id(t.name)
+        .accessibilityIdentifier("aio.detail.\(upstreamName).tool.\(t.name)")
+        .accessibilityLabel(Text(t.displayName))
+        .accessibilityValue(Text([T("tools.limit_label") + " \(limit)",
+                                  enabled ? T("a11y.on") : T("a11y.off"),
+                                  t.isUpstreamReady ? "" : T("tools.upstream_off")]
+                                 .filter { !$0.isEmpty }.joined(separator: " · ")))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            withAnimation(Motion.smooth(0.18)) {
+                selectedToolName = selectedToolName == t.name ? nil : t.name
+            }
+        }
+    }
+
+    private func setToolLimit(_ tool: String, _ wanted: Int) {
+        let cap = max(1, min(upstreamMode == "off" ? (globalMax ?? 8) : upstreamMaxConcurrency,
+                             globalMax ?? 8))
+        // 0 是服务端的合法配置值：继承上游。只有正数才需要夹到 [1, cap]。
+        let value = wanted == 0 ? 0 : min(max(1, wanted), cap)
+        limitOverrides[tool] = value
+        // 成功不显示任何提示（用户明确去掉「已生效」）；只有被上游上限钳制时才说明原因。
+        limitNote[tool] = wanted > cap ? T("tools.clamped", max(1, value), cap) : nil
+        let identity = pageIdentity
+        let requestGeneration = identity.generation
+        client.call("admin/set_tool_limit",
+                    ["tool": tool, "max_concurrency": value]) { resp in
+                        guard identity.generation == requestGeneration else { return }
+                        if let err = resp["error"] as? [String: Any] {
+                            limitOverrides[tool] = nil
+                            toolNote[tool] = (err["message"] as? String)
+                                ?? T("tools.limit_failed")
+                        } else if let info = resp["result"] as? [String: Any] {
+                            // 请求成功即结束乐观显示；后续以 admin/tools 快照为唯一真值。
+                            // 不在这里保留 configured/effective，否则外部后续变更会被旧值挡住。
+                            limitOverrides[tool] = nil
+                            // 成功回执不再显示「已生效」；空文案即清掉提示行。
+                            let message = (info["message"] as? String) ?? ""
+                            limitNote[tool] = message.isEmpty ? nil : message
+                            toolNote[tool] = nil
+                            onChanged()
+                        }
+                    }
+    }
+
+}
+
+/// 帮助文案与几何帧的引用盒（写入不触发视图更新）。
+private final class HelpFrameBox {
+    var frames: [String: CGRect] = [:]
+    var texts: [String: String] = [:]
+    func text(at point: CGPoint) -> String? {
+        for (name, frame) in frames where frame.contains(point) {
+            return texts[name]
+        }
+        return nil
+    }
+}
+
+/// 列表级悬停气泡：样式沿用原行内气泡（圆角底 + 下指小三角）。
+private struct HelpBubble: View {
+    let text: String
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(text)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+            TipArrow()
+                .fill(Color(nsColor: .controlBackgroundColor))
+                .frame(width: 10, height: 5)
+        }
+        .fixedSize()
     }
 }
 

@@ -33,8 +33,8 @@ enum WindowLayoutTestMain {
               "ordinary large window")
         check(WindowLayout.minimumContentSize == CGSize(width: 1100, height: 820),
               "minimum content size is 1100x820")
-        // 2026-12-06 用户指定：全屏/最小化切换单次动画锁定在 150–250ms，
-        // 且时长随切换距离自适应（距离越远越长，但不越界）。
+        // 2026-12-06 用户指定 150–250ms；2026-12-07 用户反馈「太快」，改为 280–450ms。
+        // 时长随切换距离自适应（距离越远越长，但不越界）。
         let screenVisible = CGRect(x: 0, y: 0, width: 2560, height: 1410)
         let minimum = CGRect(x: 730, y: 290, width: 1100, height: 820)
         let near = CGRect(x: 735, y: 295, width: 1105, height: 825)
@@ -45,14 +45,14 @@ enum WindowLayoutTestMain {
             from: minimum, to: far, visibleFrame: screenVisible)
         check(nearDuration >= WindowLayout.frameAnimationMinDuration
               && nearDuration <= WindowLayout.frameAnimationMaxDuration,
-              "short travel duration stays within 150-250ms")
+              "short travel duration stays within 280-450ms")
         check(farDuration >= WindowLayout.frameAnimationMinDuration
               && farDuration <= WindowLayout.frameAnimationMaxDuration,
-              "long travel duration stays within 150-250ms")
+              "long travel duration stays within 280-450ms")
         check(farDuration > nearDuration, "longer travel takes longer")
-        check(WindowLayout.frameAnimationMinDuration == 0.15
-              && WindowLayout.frameAnimationMaxDuration == 0.25,
-              "duration bounds are 150ms and 250ms")
+        check(WindowLayout.frameAnimationMinDuration == 0.28
+              && WindowLayout.frameAnimationMaxDuration == 0.45,
+              "duration bounds are 280ms and 450ms")
         // 连续切换：以逻辑目标为当前帧反复调用，奇偶次必须严格交替，不产生中间态漂移。
         var current = minimum
         var toggled: [CGRect] = []

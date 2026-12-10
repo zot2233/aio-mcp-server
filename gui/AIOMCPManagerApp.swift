@@ -1,6 +1,92 @@
 import SwiftUI
 import AppKit
 
+/// 主窗口打开/恢复时的纯几何修正。只在顶部拖动区域不足以抓取时移动窗口，
+/// 不改变尺寸；屏幕内且标题栏可抓的 frame 必须逐点保持不变。
+enum MainWindowVisibility {
+    static let dragWidth: CGFloat = 220
+    static let dragHeight: CGFloat = 28
+
+    static func adjustedFrame(_ frame: CGRect, visibleFrames: [CGRect]) -> CGRect {
+        let screens = visibleFrames.filter { $0.width > 0 && $0.height > 0 }
+        guard !screens.isEmpty else { return frame }
+        // 任一屏幕已有完整可拖动区域就不动，避免跨屏窗口被强行拉回主屏。
+        if screens.contains(where: { hasUsableDragRegion(frame, in: $0) }) {
+            return frame
+        }
+        let screen = preferredScreen(for: frame, in: screens)
+        var result = frame
+        if !hasUsableLeadingEdge(frame, in: screen) {
+            let requiredWidth = min(dragWidth, frame.width, screen.width)
+            if frame.width <= screen.width {
+                result.origin.x = clamp(frame.minX, screen.minX, screen.maxX - frame.width)
+            } else {
+                // 窗口比屏幕宽时仍把左上角拖动区留在屏内。
+                result.origin.x = clamp(frame.minX, screen.minX,
+                                        screen.maxX - requiredWidth)
+            }
+        }
+        if !hasUsableTopEdge(frame, in: screen) {
+            if frame.height <= screen.height {
+                result.origin.y = clamp(frame.minY, screen.minY, screen.maxY - frame.height)
+            } else {
+                // 窗口比屏幕高时顶边对齐 visibleFrame.maxY，确保标题栏仍可拖动。
+                result.origin.y = screen.maxY - frame.height
+            }
+        }
+        return result
+    }
+
+    private static func hasUsableDragRegion(_ frame: CGRect, in screen: CGRect) -> Bool {
+        hasUsableLeadingEdge(frame, in: screen) && hasUsableTopEdge(frame, in: screen)
+    }
+
+    private static func hasUsableLeadingEdge(_ frame: CGRect, in screen: CGRect) -> Bool {
+        let requiredWidth = min(dragWidth, frame.width, screen.width)
+        guard requiredWidth > 0 else { return false }
+        let leading = CGRect(x: frame.minX, y: screen.minY,
+                             width: min(dragWidth, frame.width), height: screen.height)
+        let visibleWidth = leading.intersection(screen).width
+        return !leading.intersection(screen).isNull
+            && visibleWidth + 0.5 >= requiredWidth
+    }
+
+    private static func hasUsableTopEdge(_ frame: CGRect, in screen: CGRect) -> Bool {
+        let requiredHeight = min(dragHeight, frame.height, screen.height)
+        guard requiredHeight > 0 else { return false }
+        let top = CGRect(x: screen.minX, y: frame.maxY - min(dragHeight, frame.height),
+                         width: screen.width, height: min(dragHeight, frame.height))
+        let intersection = top.intersection(screen)
+        return !intersection.isNull
+            && intersection.height + 0.5 >= requiredHeight
+    }
+
+    private static func preferredScreen(for frame: CGRect, in screens: [CGRect]) -> CGRect {
+        screens.max { lhs, rhs in
+            let lhsArea = overlapArea(frame, lhs)
+            let rhsArea = overlapArea(frame, rhs)
+            if lhsArea != rhsArea { return lhsArea < rhsArea }
+            return distance(from: frame, to: lhs) > distance(from: frame, to: rhs)
+        } ?? screens[0]
+    }
+
+    private static func overlapArea(_ frame: CGRect, _ screen: CGRect) -> CGFloat {
+        let intersection = frame.intersection(screen)
+        guard !intersection.isNull else { return 0 }
+        return max(0, intersection.width) * max(0, intersection.height)
+    }
+
+    private static func distance(from frame: CGRect, to screen: CGRect) -> CGFloat {
+        let dx = max(screen.minX - frame.maxX, frame.minX - screen.maxX, 0)
+        let dy = max(screen.minY - frame.maxY, frame.minY - screen.maxY, 0)
+        return hypot(dx, dy)
+    }
+
+    private static func clamp(_ value: CGFloat, _ lower: CGFloat, _ upper: CGFloat) -> CGFloat {
+        min(max(value, lower), max(lower, upper))
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 菜单栏模板图标：由 SwiftUI ImageRenderer 渲染 AIOMMark，模板色随系统明暗自动反色。
@@ -13,8 +99,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return image
     }()
 
+    static let mainWindowIdentifier = "aio.main-window"
+
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
+    /// orderOut 后 canBecomeMain 会变为 false；引用与 identifier 才是窗口仍存在的依据。
+    private var mainWindow: NSWindow?
+    private weak var originalMainWindowDelegate: NSWindowDelegate?
+    /// 测试可替换内容工厂，避免为验证窗口生命周期而启动 hub 或创建真实 ContentView。
+    var makeMainContent: () -> AnyView = { AnyView(ContentView()) }
+    var windowCandidates: (() -> [NSWindow])?
+    var visibleFrames: (() -> [CGRect])?
+
+    @discardableResult
+    private func claimMainWindow(_ w: NSWindow) -> NSWindow {
+        if w.delegate !== self {
+            originalMainWindowDelegate = w.delegate
+            w.delegate = self
+        }
+        mainWindow = w
+        w.identifier = NSUserInterfaceItemIdentifier(Self.mainWindowIdentifier)
+        return w
+    }
+
+    override func responds(to aSelector: Selector!) -> Bool {
+        if super.responds(to: aSelector) { return true }
+        // 只转发 NSWindowDelegate 回调；NSApplicationDelegate 方法不受影响。
+        if NSStringFromSelector(aSelector).hasPrefix("window"),
+           let original = originalMainWindowDelegate {
+            return original.responds(to: aSelector)
+        }
+        return false
+    }
+
+    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        if NSStringFromSelector(aSelector).hasPrefix("window"),
+           let original = originalMainWindowDelegate,
+           original.responds(to: aSelector) {
+            return original
+        }
+        return super.forwardingTarget(for: aSelector)
+    }
+
+    /// 只在首次发现系统已经创建的 WindowGroup 时用 canBecomeMain 找窗口；
+    /// 已记录的窗口即使 orderOut 隐藏，也直接复用，不以可见性判断存在。
+    private func existingMainWindow() -> NSWindow? {
+        if let mainWindow { return mainWindow }
+        let candidates = windowCandidates?() ?? NSApp.windows
+        if let identified = candidates.first(where: {
+            $0.identifier?.rawValue == Self.mainWindowIdentifier
+        }) {
+            return claimMainWindow(identified)
+        }
+        if let window = candidates.first(where: {
+            $0.canBecomeMain || ($0.title == appDisplayName && $0.contentView != nil)
+        }) {
+            return claimMainWindow(window)
+        }
+        return nil
+    }
+
+    func resolveMainWindow() -> NSWindow {
+        if let existing = existingMainWindow() { return existing }
+        return createFallbackWindow()
+    }
 
     private func configureWindow(_ w: NSWindow) {
         // AX 自动化按窗口标题定位：标题栏视觉隐藏，但 AX 标题必须非空。
@@ -55,22 +203,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 2026-12-08：定位为 always-on 中转站的菜单栏常驻体。
+        // .accessory = 无 Dock 图标、不进 ⌘Tab，只有 menubar 图标；启动不弹主窗口。
+        NSApp.setActivationPolicy(.accessory)
         installMenuBarIcon()
         removeSidebarToggle()
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            if NSApp.windows.isEmpty { self.createFallbackWindow() }
-            // 2026-12-07：NSApp.windows 里也有菜单栏状态项自己的窗口（每块屏一个，2560×30）。
-            // 旧循环把它们一并 configureWindow → isOpaque=true + windowBackgroundColor，
-            // 菜单栏图标后面因此常驻一块通栏白底。状态项窗口不能成为主窗口，按此过滤。
-            for w in NSApp.windows where w.canBecomeMain {
-                self.configureWindow(w)
-                w.makeKeyAndOrderFront(nil)
-            }
-            NSApp.activate(ignoringOtherApps: true)
-        }
     }
+
+    /// 关掉主窗口不退出：中转站要一直在线，menubar 图标本身即在线状态。
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     /// 菜单栏入口：自绘视图，绕开 macOS 27 给自定义图像状态按钮自动加的玻璃底。
     /// 左键直接打开主窗口，右键才弹菜单（打开/退出）。
@@ -99,34 +240,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 4), in: view)
     }
 
-    @objc private func openMainWindow() {
-        NSApp.setActivationPolicy(.regular)
-        if let w = NSApp.windows.first {
-            w.makeKeyAndOrderFront(nil)
-        } else {
-            createFallbackWindow()
+    private func presentMainWindow(_ w: NSWindow) {
+        claimMainWindow(w)
+        configureWindow(w)
+        if !w.styleMask.contains(.fullScreen) {
+            // 同步执行一次；不做延迟 setFrame，避免覆盖用户随后的移动或缩放。
+            let screens = visibleFrames?() ?? NSScreen.screens.map(\.visibleFrame)
+            let safeFrame = MainWindowVisibility.adjustedFrame(w.frame,
+                                                               visibleFrames: screens)
+            if safeFrame != w.frame { w.setFrame(safeFrame, display: true) }
         }
+        if w.isMiniaturized { w.deminiaturize(nil) }
+        w.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func openMainWindow() {
+        // 恒为 .accessory：切回 .regular 会让 Dock 图标重新冒出来，违背菜单栏常驻定位。
+        // 主窗口只在点菜单栏图标时出现，关掉即回后台，进程与菜单栏图标不消失。
+        NSApp.setActivationPolicy(.accessory)
+        let window = resolveMainWindow()
+        presentMainWindow(window)
+        removeSidebarToggle(retries: 2)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// 关闭最后一个窗口后，点击 Dock 或再次打开应用应恢复主窗口。
+    /// 菜单栏是唯一入口，⌘Tab / Dock 里都没有本 app，重开一律走 openMainWindow。
+    /// 返回 false 阻止系统在 delegate 之后再创建一个新的 WindowGroup 实例。
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag && sender.windows.isEmpty { createFallbackWindow() }
-        return true
+        openMainWindow()
+        return false
     }
 
-    private func createFallbackWindow() {
-        // 正常 SwiftUI WindowGroup 已建窗时不重复创建；关窗后每次重开都可再建。
-        guard NSApp.windows.isEmpty else { return }
+    private func createFallbackWindow() -> NSWindow {
+        // 正常 SwiftUI WindowGroup 已建窗时不重复创建；关窗后仍复用同一实例。
+        // 菜单栏状态项自身也有窗口（每块屏一个），不能用 windows.isEmpty 判空。
+        if let existing = existingMainWindow() { return existing }
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 820),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         win.title = appDisplayName
-        win.contentView = NSHostingView(rootView: ContentView())
+        win.contentView = NSHostingView(rootView: makeMainContent())
+        // 关闭钮/⌘W 只收起窗口，不销毁不退出；中转站常驻由窗口委托兜住。
+        win.isReleasedWhenClosed = false
         win.center()
-        configureWindow(win)
-        win.makeKeyAndOrderFront(nil)
+        return claimMainWindow(win)
+    }
+}
+
+extension AppDelegate: NSWindowDelegate {
+    /// 红点与 ⌘W 一律降级为「藏到后台」：窗口留着，menubar 图标继续代表在线。
+    /// 真退出只走菜单栏右键「退出 AIO MCP」。
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.orderOut(nil)
+        return false
     }
 }
 
@@ -203,17 +370,21 @@ final class StatusMarkView: NSView {
     }
 }
 
+#if !AIO_WINDOW_TESTING
 @main
 struct AIOMCPManagerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup(appDisplayName) {
+        WindowGroup(appDisplayName, id: AppDelegate.mainWindowIdentifier) {
             ContentView()
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1100, height: 820)
         .windowResizability(.contentMinSize)
         .restorationBehavior(.disabled)
+        // 启动不呈现窗口：本 app 是菜单栏常驻体，主窗口由 createFallbackWindow 按需手建。
+        .defaultLaunchBehavior(.suppressed)
     }
 }
+#endif

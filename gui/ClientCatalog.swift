@@ -25,6 +25,7 @@ enum ClientCatalog {
         .init(key: "t3code", label: "T3 Code", needles: ["t3 code", "t3-code", "t3code"]),
         .init(key: "minimax", label: "MiniMax", needles: ["minimax", "mavis"]),
         .init(key: "zcode", label: "ZCode", needles: ["zcode", "z code", "z-code"]),
+        .init(key: "dsh", label: "DSH", needles: ["dsh", "dsh-mcp-client", "deepseek harness", "deepseek-harness"]),
         .init(key: "deepseek", label: "DeepSeek", needles: ["deepseek", "deep seek"]),
         .init(key: "harness", label: "Harness", needles: ["harness"]),
         .init(key: "kilo", label: "Kilo", needles: ["kilo"]),
@@ -296,6 +297,14 @@ enum DownstreamVisibility {
         for item in history { merged[item.key] = item }
         for item in presence {
             let old = merged[item.key]
+            // 2026-12-10 用户令：只连上、从未调用过的客户端不进下游列表——
+            // 亮着却没有任何工具调用记录（卡片只见「—」）是误导性在线态。
+            // 已有调用历史的空闲连接仍按 2026-12-07 口径保留（连接不吃 30 分钟隐藏窗）。
+            let hasCallEvidence = (old?.lastCall ?? 0) > 0
+                || old?.latestTool != nil
+                || !(old?.recentTools.isEmpty ?? true)
+                || !(old?.upstreams.isEmpty ?? true)
+            guard hasCallEvidence else { continue }
             merged[item.key] = DownstreamIDE(
                 key: item.key,
                 name: item.name,

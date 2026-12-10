@@ -28,5 +28,10 @@
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <!-- 常驻菜单栏的后台 agent：不占 Dock、不进 ⌘Tab，只在 menubar 显示在线状态。
+         与代码里的 NSApp.setActivationPolicy(.accessory) 双保险，
+         Dock 里永不出现图标即由这一键保证。 -->
+    <key>LSUIElement</key>
+    <true/>
 </dict>
 </plist>

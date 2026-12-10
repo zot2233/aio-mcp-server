@@ -56,6 +56,7 @@ enum IDEIconStyle {
         "grok": Descriptor(light: nil, dark: nil, symbol: "xmark.circle"),
         "cursor": Descriptor(light: nil, dark: nil, symbol: "cursorarrow"),
         "codex": Descriptor(light: nil, dark: nil, symbol: "chevron.left.forwardslash.chevron.right"),
+        "dsh": Descriptor(light: "ide-dsh-trim", dark: "ide-dsh-dark-trim", symbol: "shippingbox"),
         "deepseek": Descriptor(light: nil, dark: nil, symbol: "water.waves"),
         "harness": Descriptor(light: nil, dark: nil, symbol: "shippingbox"),
         "kilo": Descriptor(light: nil, dark: nil, symbol: "k.circle"),

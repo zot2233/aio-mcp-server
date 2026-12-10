@@ -23,9 +23,11 @@ enum WindowLayout {
         max(12, safeAreaBottom + 8)
     }
 
-    /// 全屏/最大化与最小窗口互切的动画时长区间（2026-12-06 用户指定 150–250ms）。
-    static let frameAnimationMinDuration: TimeInterval = 0.15
-    static let frameAnimationMaxDuration: TimeInterval = 0.25
+    /// 全屏/最大化与最小窗口互切的动画时长区间。
+    /// 2026-12-06 用户指定 150–250ms；2026-12-07 用户反馈「太快」，放慢到 280–450ms。
+    static let frameAnimationMinDuration: TimeInterval = 0.28
+    static let frameAnimationMaxDuration: TimeInterval = 0.45
+
 
     /// 按切换距离自适应时长：位移越大时长越长，整体锁定在 150–250ms。
     /// 取左右、上下、宽、高四项位移的最大值，除以可见区域对角线归一化，
