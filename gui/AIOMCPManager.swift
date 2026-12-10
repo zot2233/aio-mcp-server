@@ -569,16 +569,11 @@ private enum SidebarGrid {
     static let dotSlot: CGFloat = 16                    // 绿点槽（居中放 8pt 点）
     static let iconSlot: CGFloat = 40                   // 图标槽（放大一倍：32pt 图标）
     static let textGap: CGFloat = 8                     // 图标槽→文字固定间距
-    /// 下游客户端底框固定分成 6 个等宽位置（不足 6 个时后面留空）。
-    static let ideSlots: CGFloat = 6
 
     /// 下游卡片几何（x 相对卡片左缘；卡片与上方 MCP 列表行同宽）。
-    /// 2026-12-07 用户令「左下块对齐」：图标行第 1 格的中心与上方每行的图标槽中心同 x；
-    /// 6 格从「该中心减半格」起排，一直排到卡片右缘。
+    /// 2026-12-07 用户令「左下块对齐」：下游图标行第 1 格的中心与上方每行的图标槽中心同 x。
+    /// 槽位数与槽间距见 `DownstreamDockLayout`（固定 5 格，不满时右侧留空槽）。
     static let dockColumnCenter: CGFloat = rowInset + dotSlot + iconSlot / 2
-    static func dockSlotWidth(cardWidth: CGFloat) -> CGFloat {
-        (cardWidth - dockColumnCenter) / (ideSlots - 0.5)
-    }
     /// 名称行、工具组件行的左缘：与第 1 格方形图标的左缘同 x。
     static let dockTextInset: CGFloat = dockColumnCenter - IDEIconStyle.squareDisplaySize / 2
 }
@@ -1569,30 +1564,25 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 // 底框卡片：一排图标 n 选 1；默认展示「正在亮的第一个」的名称与子项，
                 // 用户点选其它图标即切换。信息区固定显示，再点当前图标不会收起。
                 VStack(alignment: .leading, spacing: 6) {
-                    // 2026-12-10 用户令：不强求 6 格；图标统一 32pt，左右边距相等；
-                    // 首图标左缘与上方 MCP 图标列左缘对齐；图标之间用等宽 Spacer 均分，间距自然一致。
+                    // 2026-12-10 用户令（第二轮）：下游图标改成「固定槽位」——共 5 格，
+                    // 客户端从最左格起依次占位，不足 5 个时右侧留空槽。
+                    // 这样亮起第 4、5 个客户端时，前 3 个图标不会重排（旧版按人数均分 Spacer）。
+                    // 几何：卡片内容宽 184 = 5×32 + 4×6；首格左缘即 dockTextInset(28)，
+                    // 首格中心 x=56 与上方 MCP 图标中心同线；左右边距恒为 28/28。
                     // 行高锁 32pt，避免占位块把整张卡片拉高。
                     HStack(spacing: 0) {
-                        ForEach(Array(visibleDownstreamIDEs.enumerated()), id: \.element.id) { index, d in
-                            let online = ideIsOnline(d)
-                            let showing = displayedIDE?.key == d.key
-                            Button {
-                                // 不用位移动画：底部面板高度变化会推动上方 ScrollView，
-                                // 在分屏滚动时表现为侧栏整体拉伸/抖动。状态直接切换。
-                                expandedIDE = d.key
-                            } label: {
-                                // 图标已裁掉透明留白；方形图标画到 32pt（IDEIconStyle.visualSize），
-                                // 与上游 MCP 图标同列对比时不显小。图标本身不改颜色、不改材质。
-                                IDEIcon(key: d.key, label: d.name, online: online, size: 28)
-                                    .frame(width: IDEIconStyle.squareDisplaySize, height: 32)
+                        ForEach(0..<DownstreamDockLayout.slotCount, id: \.self) { slot in
+                            Group {
+                                if slot < visibleDownstreamIDEs.count {
+                                    downstreamDockButton(visibleDownstreamIDEs[slot])
+                                } else {
+                                    // 空槽只占位、不可点：后出现的客户端不会挪动已有图标。
+                                    Color.clear
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .help("\(d.name) · \(online ? "online" : "offline")")
-                            .accessibilityLabel(Text(d.name))
-                            .accessibilityIdentifier("aio.sidebar.downstream.\(d.key)")
-                            .accessibilityValue(Text(online ? T("connected") : T("disconnected")))
-                            .accessibilityAddTraits(showing ? AccessibilityTraits.isSelected : AccessibilityTraits())
-                            if index < visibleDownstreamIDEs.count - 1 {
+                            .frame(width: IDEIconStyle.squareDisplaySize,
+                                   height: IDEIconStyle.squareDisplaySize)
+                            if slot < DownstreamDockLayout.slotCount - 1 {
                                 Spacer(minLength: 0)
                             }
                         }
@@ -1650,6 +1640,30 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         .padding(.vertical, 2)
         .onAppear(perform: loadDeviceModel)
+    }
+
+    /// 下游图标行的一个格子：图标 + 点击切换信息区 + 无障碍标签。
+    /// 槽位宽度由调用方用 `.frame` 统一固定，这里只负责内容，避免各图标自带宽度差异。
+    private func downstreamDockButton(_ d: DownstreamIDE) -> some View {
+        let online = ideIsOnline(d)
+        let showing = displayedIDE?.key == d.key
+        return Button {
+            // 不用位移动画：底部面板高度变化会推动上方 ScrollView，
+            // 在分屏滚动时表现为侧栏整体拉伸/抖动。状态直接切换。
+            expandedIDE = d.key
+        } label: {
+            // 图标已裁掉透明留白；方形图标画到 32pt（IDEIconStyle.visualSize），
+            // 与上游 MCP 图标同列对比时不显小。图标本身不改颜色、不改材质。
+            IDEIcon(key: d.key, label: d.name, online: online, size: 28)
+                .frame(width: IDEIconStyle.squareDisplaySize,
+                       height: IDEIconStyle.squareDisplaySize)
+        }
+        .buttonStyle(.plain)
+        .help("\(d.name) · \(online ? "online" : "offline")")
+        .accessibilityLabel(Text(d.name))
+        .accessibilityIdentifier("aio.sidebar.downstream.\(d.key)")
+        .accessibilityValue(Text(online ? T("connected") : T("disconnected")))
+        .accessibilityAddTraits(showing ? AccessibilityTraits.isSelected : AccessibilityTraits())
     }
 
     /// 单个下游 IDE 是否处于 5 分钟在线窗。

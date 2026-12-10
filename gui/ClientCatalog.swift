@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// 下游 MCP 客户端的显示目录。
@@ -288,15 +289,32 @@ enum PriorityScale {
     }
 }
 
+/// 下游图标行的「固定槽位」几何（纯数值，供侧栏视图与 Swift 用例共用）。
+///
+/// 2026-12-10 用户令：图标占固定位——客户端从最左格起依次填充，不足 5 个时右侧留空槽；
+/// 亮起第 4、5 个客户端不得让前几个图标位移（旧版按人数均分 Spacer，3→4 个时全部重排）。
+/// 卡片内容宽 184pt = 5×32pt 图标 + 4×6pt 间隙，左右边距各 28pt。
+enum DownstreamDockLayout {
+    /// 固定槽位数，同时也是下游图标的显示上限（与 `DownstreamVisibility.topVisible` 上限一致）。
+    static let slotCount = 5
+    /// 槽间距：内容宽恰为 184pt 时成立。实际布局用等宽 Spacer 自适应，
+    /// 卡片变宽/变窄时各间隙等比伸缩，左右边距仍相等、首格位置不变。
+    static let slotGap: CGFloat = 6
+    /// 第 index 格左缘相对卡片内容左缘的 x（内容宽 184 时依次为 0 / 38 / 76 / 114 / 152）。
+    static func slotLeft(_ index: Int) -> CGFloat {
+        CGFloat(index) * (IDEIconStyle.squareDisplaySize + slotGap)
+    }
+}
+
 enum DownstreamVisibility {
     /// 只保留仍在离线时间阈值内的客户端（或当前已连接），在线优先；
-    /// 最多展示 maxCount 个，默认上限 6。
+    /// 最多展示 maxCount 个，默认上限 5（侧栏固定 5 个槽位）。
     static func topVisible(history: [DownstreamIDE],
                            presence: [DownstreamPresence],
                            now: Double,
                            onlineWindow: Double,
                            hideWindow: Double,
-                           maxCount: Int = 6) -> [DownstreamIDE] {
+                           maxCount: Int = DownstreamDockLayout.slotCount) -> [DownstreamIDE] {
         var merged: [String: DownstreamIDE] = [:]
         for item in history { merged[item.key] = item }
         for item in presence {

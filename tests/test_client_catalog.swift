@@ -128,9 +128,23 @@ enum ClientCatalogTestMain {
         let capped = DownstreamVisibility.topVisible(
             history: many, presence: [], now: now,
             onlineWindow: 300, hideWindow: 1800)
-        check(capped.count == 6, "icon list never exceeds six entries")
-        check(capped.map(\.key) == ["c0", "c1", "c2", "c3", "c4", "c5"],
-              "cap keeps the six most recent clients")
+        check(capped.count == DownstreamDockLayout.slotCount,
+              "icon list never exceeds the fixed dock slot count")
+        check(capped.count == 5, "dock keeps five fixed slots")
+        check(capped.map(\.key) == ["c0", "c1", "c2", "c3", "c4"],
+              "cap keeps the five most recent clients")
+
+        // 固定槽位几何（2026-12-10 用户令）：5 格 + 32pt 图标 + 6pt 间隙 = 184pt 内容宽，
+        // 客户端从最左格起占位，第 1 格中心与上方 MCP 图标列同线。
+        check(DownstreamDockLayout.slotCount == 5, "dock uses five fixed slots")
+        check(DownstreamDockLayout.slotGap == 6, "dock slot gap is 6pt at the standard card width")
+        check(DownstreamDockLayout.slotLeft(0) == 0, "first slot starts at the content left edge")
+        check(DownstreamDockLayout.slotLeft(1) == 38, "second slot is one pitch right of the first")
+        check(DownstreamDockLayout.slotLeft(2) == 76, "third slot keeps a fixed pitch")
+        check(DownstreamDockLayout.slotLeft(4) == 152, "last slot keeps a fixed pitch")
+        let contentWidth = CGFloat(DownstreamDockLayout.slotCount) * IDEIconStyle.squareDisplaySize
+            + CGFloat(DownstreamDockLayout.slotCount - 1) * DownstreamDockLayout.slotGap
+        check(contentWidth == 184, "five 32pt slots plus four 6pt gaps fill 184pt exactly")
 
         let toolHistory = [DownstreamIDE(key: "trae", name: "Trae", upstreams: ["github"],
                                          lastCall: now - 30, latestTool: "mcp_github_search")]
