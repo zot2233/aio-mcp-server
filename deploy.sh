@@ -96,6 +96,19 @@ if [ -S "$SOCK" ]; then
   OLD_INODE="$(ls -i "$SOCK" 2>/dev/null | awk '{print $1}' || true)"
 fi
 
+# 2026-12-11：重启前先保证工具清单快照存在。
+#   理由：server 0.1.3 起 tools/list 在重启窗口期靠 <配置目录>/tool_manifest.json 补位；
+#   该文件缺失时窗口内工具表会退化（下游可把缺项记成 unknown tool，实测 KimiCU 断链）。
+#   已有快照则不动；缺失就在旧进程还活着时从在役中枢播种，播种失败只告警不阻断部署。
+if [ -S "$SOCK" ] && [ ! -f "$DST/tool_manifest.json" ]; then
+  if "$PY" "$SRC/scripts/seed_tool_manifest.py" >/tmp/aio_seed_manifest.out 2>&1; then
+    echo "tool_manifest_seeded=$(sed -n '2p' /tmp/aio_seed_manifest.out)"
+  else
+    echo "warn: tool_manifest.json 缺失且播种失败（重启窗口期 tools/list 可能缺项）：" >&2
+    tail -3 /tmp/aio_seed_manifest.out >&2 || true
+  fi
+fi
+
 # P3：kickstart 与 load 都失败 → 立即非零退出，不再空跑整个健康检查等待。
 if ! launchctl kickstart -k "gui/$(id -u)/$LABEL" 2>/dev/null; then
   if ! launchctl load -w "$HOME/Library/LaunchAgents/$LABEL.plist"; then
