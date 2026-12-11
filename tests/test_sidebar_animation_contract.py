@@ -312,7 +312,11 @@ class SidebarContractTests(unittest.TestCase):
         # （macOS 27 会给挂菜单的自定义图像状态项加玻璃底）。
         self.assertIn("item.view = view", app)
         self.assertNotIn("item.menu = menu", app)
-        self.assertIn("打开 AIO MCP", app)
+        # 2026-12-10：右键菜单只留「退出」，打开主窗口唯一路径是左键点击菜单栏图标。
+        # 旧断言要求菜单里含「打开 AIO MCP」，与现行产品口径相反，已作废。
+        self.assertNotIn('NSMenuItem(title: "打开 AIO MCP"', app)
+        self.assertIn('NSMenuItem(title: "退出 AIO MCP"', app)
+        self.assertIn("view.onClick", app)
         self.assertIn("var monochrome: Bool = false", self.text)
 
     def test_oauth_waiting_and_activation_refresh_exist(self):
