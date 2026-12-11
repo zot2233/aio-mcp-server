@@ -18,7 +18,7 @@ Most MCP clients want their own server entries, their own credentials and their 
 
 ## Features
 
-- **MCP gateway / aggregator**: merges `tools/list` from every upstream; name conflicts get a stable prefix and a recorded mapping. The default install exposes **131 tools**: 89 upstream, 39 process and 3 native (`aio_cancel`, `aio_task_status`, `aio_queue_stats`).
+- **MCP gateway / aggregator**: merges `tools/list` from every upstream; name conflicts get a stable prefix and a recorded mapping. The default install exposes **137 tools**: 94 upstream, 39 process and 4 native (`aio_cancel`, `aio_task_status`, `aio_task_result`, `aio_queue_stats`). Every discovery is snapshotted to `tool_manifest.json` next to the config, so `tools/list` stays complete while upstreams are still starting after a hub restart (until each upstream is ready its tools are listed with `_meta.upstream_ready=false`, and calls answer `UPSTREAM_NOT_READY`, retryable).
 - **MCP proxy with queue policies**: per-upstream `off`, `fifo` or `limit` with configurable concurrency, timeout and priority.
 - **Local-first auth**: IDE connects over a Unix domain socket (directory `700`, socket `600`, kernel peer-uid check). No token in IDE config.
 - **OAuth 2.1 + PKCE**: the hub is the OAuth client. Authorization-code with loopback callback, refresh tokens in the macOS Keychain, automatic refresh before expiry.

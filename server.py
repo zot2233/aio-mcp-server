@@ -36,7 +36,7 @@ import http_transport
 
 HOME = os.path.expanduser("~")
 BASE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 # 2026-12-04 审查 A2：initialize 曾原样回显客户端上报的 protocolVersion——中枢实际只
 # 实现了到 2025-06-18 的 result._meta 语义，且不支持 roots/elicitation（listChanged=false）。
 # 客户端声称任意未来版本时中枢默认"全支持"，行为会漂。协商规则：白名单内 → 回该值；
@@ -47,6 +47,10 @@ DEFAULT_CONFIG = os.path.join(BASE, "upstreams.json")
 DEFAULT_SOCK = os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock")
 FALLBACK_LOG_DIR = os.path.join(HOME, ".config/aisandbox/aio-mcp/logs")
 FALLBACK_PROC = os.path.join(BASE, "process_tools.json")
+# 2026-12-11：工具清单快照文件名。落盘在配置文件同目录（生产即
+# ~/.config/aisandbox/aio-mcp/tool_manifest.json），供重启窗口期补齐 tools/list。
+TOOL_MANIFEST_NAME = "tool_manifest.json"
+TOOL_MANIFEST_VERSION = 1
 
 TASKS = {}
 TASKS_LOCK = threading.Lock()
@@ -1016,6 +1020,9 @@ class Upstream:
         self.tools = []
         self.routes = {}
         self.exposed_tools = []
+        # 2026-12-11：上次落盘的工具清单（重启窗口期的补全来源）。
+        # 只在 ever_ready=False 时参与 tools/list，真身就绪后由 exposed_tools 接管。
+        self.manifest_tools = []
         self.on_ready = None
         self.waiting = []
         self.active = None
@@ -1706,6 +1713,9 @@ class AioServer:
             settings["log_dir"] = log_dir_override
         self.settings = settings
         self.logger = Logger(settings)
+        self.manifest_path = os.path.join(
+            os.path.dirname(os.path.abspath(self.cfg_path)), TOOL_MANIFEST_NAME)
+        self.manifest_lock = threading.Lock()
         self.sock_path = sock_path
         self._instance_lock_fd = None
         self.wait_limit = float(settings.get("wait_limit_sec", 60))
@@ -1769,8 +1779,104 @@ class AioServer:
             self._load_process_tools(p)
         for _u in self.upstreams:
             _u.on_ready = self._rebuild_exposed_tools
+        # 先载入上次的工具清单，再开始监听/拉起上游：重启窗口内 tools/list 也完整。
+        self._load_tool_manifest()
         self.prune_thread = threading.Thread(target=self._prune_loop, daemon=True)
         self.prune_thread.start()
+
+    # ---------- 工具清单快照 ----------
+    def _load_tool_manifest(self):
+        """载入上次落盘的工具清单，供未就绪上游在 tools/list 中补位。
+
+        背景（2026-12-11 实测）：中枢重启后串行拉起 11 个上游约需 70 秒，
+        这段时间 tools/list 只能看到已就绪的上游（tools_list 以 ever_ready 过滤）。
+        下游 IDE 若恰在窗口内重新拉取工具表，就会永久缺项——实测
+        `mcp__aio-mcp__kimi_cu_js` 报 unknown tool，KimiCU 整条链断掉。
+        快照让这些工具始终可见并标 upstream_ready=false，调用走既有的
+        UPSTREAM_NOT_READY（retryable=true）分支，不再退化成未知工具。
+        """
+        path = getattr(self, "manifest_path", "")
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f) or {}
+        except Exception as e:
+            self.logger.log(f"tool manifest load fail: {type(e).__name__}: {e}")
+            return
+        if not isinstance(data, dict):
+            return
+        by_name = {u.name: u for u in self.upstreams}
+        loaded_ups = 0
+        loaded_tools = 0
+        for name, blob in (data.get("upstreams") or {}).items():
+            u = by_name.get(name)
+            if u is None or not isinstance(blob, dict):
+                continue
+            tools = []
+            for t in blob.get("tools") or []:
+                if not isinstance(t, dict):
+                    continue
+                tool_name = t.get("name")
+                if not isinstance(tool_name, str) or not tool_name:
+                    continue
+                tools.append({
+                    "name": tool_name,
+                    "description": t.get("description") or "",
+                    "inputSchema": t.get("inputSchema") or
+                                   {"type": "object", "properties": {}},
+                })
+            if tools:
+                u.manifest_tools = tools
+                loaded_ups += 1
+                loaded_tools += len(tools)
+        if loaded_tools:
+            self.logger.log(f"tool manifest loaded upstreams={loaded_ups} "
+                            f"tools={loaded_tools} path={path}")
+
+    def _save_tool_manifest(self):
+        """把当前工具清单原子写盘；已就绪上游取真实清单，未就绪沿用旧快照。"""
+        path = getattr(self, "manifest_path", "")
+        if not path:
+            return
+        lock = getattr(self, "manifest_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self.manifest_lock = lock
+        with lock:
+            ups = {}
+            for u in self.upstreams:
+                if not u.enabled:
+                    continue
+                if u.ever_ready and u.exposed_tools:
+                    tools = [{
+                        "name": exposed,
+                        "description": t.get("description") or "",
+                        "inputSchema": t.get("inputSchema") or
+                                       {"type": "object", "properties": {}},
+                    } for exposed, t in u.exposed_tools]
+                else:
+                    tools = list(getattr(u, "manifest_tools", []))
+                if tools:
+                    ups[u.name] = {"tools": tools}
+            payload = {
+                "version": TOOL_MANIFEST_VERSION,
+                "updated_at": _dt.datetime.now().astimezone().isoformat(
+                    timespec="seconds"),
+                "upstreams": ups,
+            }
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=1)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+            except Exception as e:
+                self.logger.log(f"tool manifest save fail: {type(e).__name__}: {e}")
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     # ---------- 配置与鉴权 ----------
     def _make_http_token_provider(self):
@@ -2069,6 +2175,8 @@ class AioServer:
                     self.logger.log(f"tool name collision up={c['upstream']} "
                                     f"tool={c['tool']} wanted={c['wanted']} "
                                     f"exposed={c['exposed']}")
+        # 清单变化后立即落盘（只在启停/发现阶段触发，不在热路径）。
+        self._save_tool_manifest()
         return renamed, collisions
 
     def tools_list(self, ignore_switches=False):
@@ -2095,6 +2203,24 @@ class AioServer:
                 if not u.ready:
                     item["_meta"] = {"upstream_ready": False}
                 out.append(item)
+        # 2026-12-11：重启窗口期补位。本轮还没就绪的上游，用上次落盘清单把工具
+        # 列出（标 upstream_ready=false），避免下游在这段时间拉到残缺工具表后
+        # 把缺项当成 unknown tool 永久拉黑（实测 KimiCU 的 kimi_cu_js 就这样断链）。
+        for u in self.upstreams:
+            if not u.enabled or u.ever_ready:
+                continue
+            for t in getattr(u, "manifest_tools", []):
+                name = t.get("name")
+                if not name or name in seen or switched_off(name):
+                    continue
+                seen.add(name)
+                out.append({
+                    "name": name,
+                    "description": t.get("description") or "",
+                    "inputSchema": t.get("inputSchema") or
+                                   {"type": "object", "properties": {}},
+                    "_meta": {"upstream_ready": False},
+                })
         return out
 
     def tool_owner(self, name):
@@ -2106,6 +2232,12 @@ class AioServer:
         for u in self.upstreams:
             if name in u.routes:
                 return u.name
+        # 清单补位工具：上游还没就绪也先认领，调用回 UPSTREAM_NOT_READY（可重试），
+        # 不能落到 UNKNOWN_TOOL 让客户端把工具从注册表里删掉。
+        for u in self.upstreams:
+            for t in getattr(u, "manifest_tools", []):
+                if t.get("name") == name:
+                    return u.name
         up = self._upstream_for_tool(name)
         return up.name if up else None
 
@@ -2138,6 +2270,8 @@ class AioServer:
         for u in self.upstreams:
             # 停用上游已发现的工具也允许在管理面预设开关；调用仍受上游停用限制。
             names += [exposed for exposed, _ in u.exposed_tools]
+            names += [t.get("name") for t in getattr(u, "manifest_tools", [])
+                      if t.get("name")]
         return sorted(set(names))
 
     def persist_tool_switches(self):

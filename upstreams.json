@@ -13,7 +13,7 @@
     "process_concurrency": 4,
     "process_tools_enabled": true,
     "process_manifest": "process_tools.json",
-    "log_dir": "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/logs/aio-mcp",
+    "log_dir": "/Applications/aisandboxlocal/logs/aio-mcp",
     "log_keep_days": 14,
     "log_max_total_mb": 50
   },
@@ -172,7 +172,7 @@
       "prefix": "motrix_",
       "command": "~/.local/aria2-mcp-venv/bin/python",
       "args": [
-        "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/tools/motrix-mcp/server.py"
+        "/Applications/aisandboxlocal/tools/motrix-mcp/server.py"
       ],
       "timeout_sec": 180,
       "enabled": true,
@@ -189,7 +189,7 @@
       "prefix": "sop_minimal_fix_",
       "command": "~/.local/node/bin/node",
       "args": [
-        "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/tools/sop-minimal-fix-mcp/server.js"
+        "/Applications/aisandboxlocal/tools/sop-minimal-fix-mcp/server.js"
       ],
       "timeout_sec": 180,
       "enabled": true,
@@ -247,7 +247,7 @@
       "prefix": "session_hub_",
       "command": "/Users/pcrzot/.local/bin/python3",
       "args": [
-        "/Users/pcrzot/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/session_hub/mcp_server.py"
+        "/Applications/aisandboxlocal/session_hub/mcp_server.py"
       ],
       "env": {
         "HUB_CLIENT_ID": "minimax"
