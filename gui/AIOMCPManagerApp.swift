@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ServiceManagement
 
 /// 主窗口打开/恢复时的纯几何修正。只在顶部拖动区域不足以抓取时移动窗口，
 /// 不改变尺寸；屏幕内且标题栏可抓的 frame 必须逐点保持不变。
@@ -181,11 +182,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.titleVisibility = .hidden
         w.titlebarSeparatorStyle = .none
         w.hasShadow = true
+        // 2026-12-11 用户令：去掉全屏模式、不准缩放，窗口固定 1100×820。
+        // - 摘掉 .resizable：没有绿色缩放钮、不能拖边改尺寸；
+        // - fullScreenNone：⌃⌘F、双击标题栏、绿色钮都进不了全屏；
+        // - 顺手藏掉绿色钮（有些系统版本即使不可缩放仍会显示它）。
+        // 固定尺寸还有一个副作用是好的：窗口不会再触发 SwiftUI 重建 toolbar，
+        // 系统侧栏开关钮（com.apple.SwiftUI.navigationSplitView.toggleSidebar）不会因此回来。
+        w.styleMask.remove(.resizable)
+        w.collectionBehavior.remove(.fullScreenPrimary)
+        w.collectionBehavior.insert(.fullScreenNone)
+        w.standardWindowButton(.zoomButton)?.isHidden = true
+        // 2026-12-11 用户令：系统侧栏开关钮（号志「Hide Sidebar」）不许再出现。
+        // 只摘 item 会在窗口重新成为 key 时被 SwiftUI 重插（实测会回来）；把整条 toolbar
+        // 隐藏后实测多轮激活/失活都不再出现，也不影响内容布局对齐（侧栏与详情同幅上移）。
+        // 另保留 removeSidebarToggle 的按标识摘除 + 事件兜底，防以后 SwiftUI 把 toolbar 重新显示。
+        w.toolbar?.isVisible = false
     }
 
     /// 2026-12-07：侧栏固定展开，不再保留系统侧栏钮。
-    /// `.toolbar(removing:)` 在 hiddenTitleBar 下不生效，改从窗口 toolbar 摘除；
-    /// SwiftUI 的 item 标识可能带命名空间，因此按包含匹配并在窗口建好后重试几次。
+    /// 2026-12-11 用户令：这个钮必须彻底消失、不许再出现；下面按标识摘除并加事件兜底。
+    /// `.toolbar(removing: .sidebarToggle)` 在 hiddenTitleBar 下不生效，SwiftUI 仍会往窗口
+    /// toolbar 里插 `com.apple.SwiftUI.navigationSplitView.toggleSidebar`（label "Hide Sidebar"）。
+    /// 这里按标识前缀（小写包含 togglesidebar）摘除；窗口成为 key、缩放结束、退出全屏后
+    /// SwiftUI 可能重新插入，所以这些事件后再摘一次。窗口已改为固定尺寸、禁用全屏（见
+    /// configureWindow），正常情况下只在建窗时插一次。
     private func removeSidebarToggle(retries: Int = 8) {
         for w in NSApp.windows {
             guard let toolbar = w.toolbar else { continue }
@@ -195,6 +215,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     toolbar.removeItem(at: idx)
                 }
             }
+            // SwiftUI 若把 toolbar 重新显示出来，连 bar 一起藏回去（否则 item 会随之再出现）。
+            if toolbar.isVisible { toolbar.isVisible = false }
         }
         guard retries > 0 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -208,13 +230,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         installMenuBarIcon()
         removeSidebarToggle()
+        // 侧栏开关钮的兜底摘除：SwiftUI 在窗口状态变化后会重插该 item。
+        let center = NotificationCenter.default
+        for name in [NSWindow.didBecomeKeyNotification,
+                     NSWindow.didEndLiveResizeNotification,
+                     NSWindow.didExitFullScreenNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.removeSidebarToggle(retries: 2)
+            }
+        }
+        registerLoginItem()
+    }
+
+    /// 2026-12-10：开机自启。SMAppService 主应用登录项，系统设置→通用→登录项可关。
+    /// 结果写探针日志 ~/Library/Logs/AIOMCPManager.log，无界面也能排障。
+    private func registerLoginItem() {
+        let service = SMAppService.mainApp
+        let statusText: String
+        switch service.status {
+        case .enabled: statusText = "enabled"
+        case .requiresApproval: statusText = "requiresApproval"
+        case .notRegistered: statusText = "notRegistered"
+        case .notFound: statusText = "notFound"
+        @unknown default: statusText = "unknown(\(service.status.rawValue))"
+        }
+        guard service.status != .enabled else {
+            probe("autostart already enabled")
+            return
+        }
+        do {
+            try service.register()
+            probe("autostart register ok, status=\(statusText)->\(service.status == .enabled ? "enabled" : statusText)")
+        } catch {
+            probe("autostart register failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func probe(_ line: String) {
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/AIOMCPManager.log")
+        let stamped = "\(Date().description(with: .current)) [autostart] \(line)\n"
+        if let fh = FileHandle(forWritingAtPath: path.path) {
+            defer { try? fh.close() }
+            fh.seekToEndOfFile()
+            if let data = stamped.data(using: .utf8) { fh.write(data) }
+        } else {
+            try? stamped.write(to: path, atomically: true, encoding: .utf8)
+        }
     }
 
     /// 关掉主窗口不退出：中转站要一直在线，menubar 图标本身即在线状态。
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     /// 菜单栏入口：自绘视图，绕开 macOS 27 给自定义图像状态按钮自动加的玻璃底。
-    /// 左键直接打开主窗口，右键才弹菜单（打开/退出）。
+    /// 左键直接打开主窗口（唯一打开路径），右键只弹退出，不再放「打开」项。
     private func installMenuBarIcon() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let height = NSStatusBar.system.thickness
@@ -224,12 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.onRightClick = { [weak self] in self?.showStatusMenu() }
         item.view = view
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "打开 AIO MCP", action: #selector(openMainWindow), keyEquivalent: ""))
-        menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "退出 AIO MCP", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
-        for entry in menu.items where entry.action == #selector(openMainWindow) {
-            entry.target = self
-        }
         statusMenu = menu
         statusItem = item
     }
@@ -243,6 +307,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func presentMainWindow(_ w: NSWindow) {
         claimMainWindow(w)
         configureWindow(w)
+        // 显示前先摘一次侧栏开关钮，避免窗口弹出来时它先闪一下。
+        removeSidebarToggle(retries: 0)
         if !w.styleMask.contains(.fullScreen) {
             // 同步执行一次；不做延迟 setFrame，避免覆盖用户随后的移动或缩放。
             let screens = visibleFrames?() ?? NSScreen.screens.map(\.visibleFrame)
@@ -260,7 +326,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         let window = resolveMainWindow()
         presentMainWindow(window)
-        removeSidebarToggle(retries: 2)
+        // 2026-12-11 用户令：侧栏开关钮不许出现。建窗后 SwiftUI 可能晚一点才插入该 item，
+        // 这里把重试窗口拉长到 5 秒，确保它被摘掉；窗口显示前的第一次摘除在 presentMainWindow 内。
+        removeSidebarToggle(retries: 10)
         NSApp.activate(ignoringOtherApps: true)
     }
 

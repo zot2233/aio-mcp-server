@@ -99,6 +99,25 @@ class SidebarContractTests(unittest.TestCase):
         self.assertNotIn("com.apple.SwiftUI.navigationSplitView.toggleSidebar", self.text)
         self.assertNotIn("aio.toolbar.sidebar", self.text)
 
+    def test_sidebar_toggle_cannot_come_back(self):
+        # 2026-12-11 用户令：系统侧栏开关钮（Hide Sidebar）不许再出现。
+        # SwiftUI 会在窗口重新成为 key 时重插 item，所以隐藏整条 toolbar + 按标识摘除 + 事件兜底。
+        app = (ROOT / "gui" / "AIOMCPManagerApp.swift").read_text(encoding="utf-8")
+        self.assertIn("w.toolbar?.isVisible = false", app)
+        self.assertIn("item.itemIdentifier.rawValue.lowercased().contains(\"togglesidebar\")", app)
+        self.assertIn("NSWindow.didBecomeKeyNotification", app)
+        self.assertIn("toolbar.isVisible = false", app)
+
+    def test_window_is_fixed_size_without_fullscreen_or_zoom(self):
+        # 2026-12-11 用户令：去掉全屏模式、不准缩放，窗口固定 1100×820。
+        app = (ROOT / "gui" / "AIOMCPManagerApp.swift").read_text(encoding="utf-8")
+        self.assertIn("w.styleMask.remove(.resizable)", app)
+        self.assertIn("w.collectionBehavior.remove(.fullScreenPrimary)", app)
+        self.assertIn("w.collectionBehavior.insert(.fullScreenNone)", app)
+        self.assertIn("w.standardWindowButton(.zoomButton)?.isHidden = true", app)
+        # 双击标题栏「铺满/收回」不再挂监听（实现留着，纯几何用例仍在测）。
+        self.assertIn("// installDoubleClickMonitor()", self.text)
+
     def test_back_lives_in_sidebar_not_detail_toolbar(self):
         start = self.text.index("private var sidebar: some View {")
         end = self.text.index("/// 侧栏导航圆钮", start)

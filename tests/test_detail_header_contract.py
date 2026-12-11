@@ -50,6 +50,16 @@ class DetailHeaderLayoutContractTest(unittest.TestCase):
         self.assertIn("guard value != up.displayLabel else {", block)
         self.assertNotIn("guard value != displayName else {", block)
 
+    def test_detail_width_is_pinned_to_outer_geometry(self):
+        # 回归（2026-12-11 用户报障）：点标题改名、回车提交时，详情里的文本框一聚焦，
+        # ScrollView 会把内容按「整个窗口宽度」重测一次（实测 812 → 1100），右侧状态胶囊
+        # 和启用开关被推到窗口外再弹回，整页向右抽搐。详情内容宽度必须用外层（稳定的）
+        # 详情区几何钉死，内部再怎么测都不能撑宽。
+        i = SRC.find("UpstreamDetail(client: client, up: up")
+        self.assertGreater(i, 0, "找不到 UpstreamDetail 调用")
+        block = SRC[i:i + 1600]
+        self.assertIn(".frame(width: max(0, geo.size.width - 24), alignment: .leading)", block)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,8 +51,8 @@
 ### 上游详情
 | Identifier | 角色 | 可读信息 |
 |---|---|---|
-| `aio.detail.<name>.rename` | `AXButton` | 显示名 + 改名提示 |
-| `aio.detail.<name>.rename.save` / `.cancel` | `AXButton` | 保存 / 取消 |
+| `aio.detail.<name>.rename` | `AXButton` | 显示名 + 改名提示，AXPress 进入编辑 |
+| `aio.detail.<name>.rename.input` | `AXTextField` | 编辑态输入框；回车或失焦提交（旧版 `.rename.save` / `.cancel` 已移除） |
 | `aio.detail.<name>.state` | `AXStaticText` | 空闲/占用/失败/停用 |
 | `aio.detail.<name>.oauth` | `AXButton` | 授权状态 / 授权按钮 |
 | `aio.detail.<name>.enable` | `AXCheckBox/AXToggle` | `启用 <名称>` |

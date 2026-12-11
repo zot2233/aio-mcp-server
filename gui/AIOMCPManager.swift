@@ -1320,6 +1320,8 @@ struct ContentView: View {
     @State private var refreshSeq = 0
     /// 窗口尺寸动画进行中：隐藏的首页面板钉在原尺寸，不参与每帧重排。
     @State private var frameAnimating = false
+    /// 首次启动已完成：内容视图重挂后的再次 onAppear 不再重置页面与定时器。
+    @State private var didBootstrap = false
     @State private var contentSizeBox = ContentSizeBox()
     @State private var resizeResetBox = ResizeResetBox()
     @State private var clientCallsScanSeq = 0
@@ -1511,6 +1513,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         // 去掉系统侧栏开关：侧栏固定展开，不再提供收起入口（纯 SwiftUI 修饰符）。
         .toolbar(removing: .sidebarToggle)
         .onAppear {
+            // 快照动画会把内容视图临时换下再装回，onAppear 随之再触发一次；
+            // 再次出现不得把详情页重置回首页，也不得重复起一套定时器。
+            guard !didBootstrap else { return }
+            didBootstrap = true
             selected = HomeKey.id
             refresh()
             refreshLogs()
@@ -1960,6 +1966,11 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                                         get: { self.limitConcurrencyByUpstream[up.name] },
                                         set: { self.limitConcurrencyByUpstream[up.name] = $0 }),
                                        onChanged: { refresh() })
+                            // 详情内容宽度钉在外层（稳定的）详情区几何上，不允许内部再按别的宽度重测。
+                            // 2026-12-11 用户报障修复：点标题改名、回车提交时，详情里的文本框一聚焦，
+                            // ScrollView 会把内容按「整个窗口宽度」重测一次（812 → 1100），右侧状态胶囊
+                            // 和启用开关被推到窗口外再弹回，整页看起来向右抽搐。钉死后实测不再出现 1100 那一帧。
+                            .frame(width: max(0, geo.size.width - 24), alignment: .leading)
                             .padding(.horizontal, 12)
                             .padding(.top, WindowLayout.detailTopInset(safeAreaTop: safeTop))
                             .padding(.bottom, WindowLayout.detailBottomInset(safeAreaBottom: safeBottom))
@@ -2312,6 +2323,7 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
                              NSWindow.willStartLiveResizeNotification,
                              NSWindow.didEndLiveResizeNotification,
                              NSWindow.willEnterFullScreenNotification,
+                             NSWindow.willCloseNotification,
                              NSWindow.didExitFullScreenNotification] {
                     center.removeObserver(self, name: name, object: old)
                 }
@@ -2325,7 +2337,10 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             wasTiled = isTiled(window)
             // 已平铺（分屏）时不装 1100 最小宽度约束，否则会和系统平铺动画互相拉扯。
             setMinimumConstraintsActive(!wasTiled, window: window)
-            installDoubleClickMonitor()
+            // 2026-12-11 用户令：窗口固定尺寸、不准缩放，双击标题栏的「铺满/收回」一并停用。
+            // 保留 installDoubleClickMonitor / animateFrame 的几何与动画实现（纯几何用例仍在测），
+            // 只是不再挂事件监听。
+            // installDoubleClickMonitor()
             center.addObserver(self, selector: #selector(windowDidMove(_:)),
                                name: NSWindow.didMoveNotification, object: window)
             center.addObserver(self, selector: #selector(windowDidResize(_:)),
@@ -2338,6 +2353,13 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
                                name: NSWindow.willEnterFullScreenNotification, object: window)
             center.addObserver(self, selector: #selector(windowDidExitFullScreen(_:)),
                                name: NSWindow.didExitFullScreenNotification, object: window)
+            center.addObserver(self, selector: #selector(windowWillClose(_:)),
+                               name: NSWindow.willCloseNotification, object: window)
+        }
+
+        /// 关窗后主窗口会被复用；此刻不装回真实内容，重开时显示的是上一轮的快照图。
+        @objc private func windowWillClose(_ note: Notification) {
+            invalidateFrameAnimation()
         }
 
         /// 双击顶部：最小/半屏 → 当前桌面可见区域铺满；再双击 → 最小。
@@ -2533,10 +2555,20 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
         }
 
         /// 作废当前 frame 动画状态：递增代次使旧完成回调失效，并清掉在飞目标。
+        /// 此刻真实内容可能还脱离着窗口；就地装回，不等可能不再到来的完成回调。
         private func invalidateFrameAnimation() {
             frameAnimationGeneration += 1
             isAnimatingFrame = false
             frameAnimationTarget = nil
+            if let window { restoreDetachedContent(in: window) }
+        }
+
+        /// 幂等装回真实内容：正常完成、取消、live resize、重入、关窗五条路径都走这里，
+        /// 保证窗口里不会长期留着快照 image view。
+        private func restoreDetachedContent(in window: NSWindow) {
+            guard let pending = detachedContent else { return }
+            window.contentView = pending
+            detachedContent = nil
         }
 
         /// 单次、统一时长的 frame 动画：四边使用同一进度，同时起止。
@@ -2563,13 +2595,13 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             // 却一格一格地跳，右侧贴边的开关列与窗口右缘节奏对不上，144Hz 下还大量掉帧。
             // 现在开始时把内容视图换成「快照图层」，真实内容脱离窗口（不重排），结束后再装回，
             // 只排版一次。
-            var realContent = window.contentView
-            let snapshot = realContent.flatMap { Self.snapshot(of: $0) }
             // 上一轮若被回落/平铺逻辑打断，先把它的真实内容装回，再开始本轮。
-            if let pending = detachedContent {
-                window.contentView = pending
-                detachedContent = nil
-            }
+            // 必须先装回再取快照：重入时 window.contentView 是上一轮的快照容器，
+            // 先取快照会把那张图当成 realContent 存进 detachedContent，本轮结束时窗口
+            // 装回的是一张静态图，真实界面永久消失（AX 树只剩 AXImage）。
+            restoreDetachedContent(in: window)
+            let realContent = window.contentView
+            let snapshot = realContent.flatMap { Self.snapshot(of: $0) }
             if let realContent, let snapshot {
                 let container = NSView(frame: realContent.frame)
                 let imageView = NSImageView(image: snapshot)
@@ -2579,8 +2611,6 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
                 container.addSubview(imageView)
                 window.contentView = container
                 detachedContent = realContent
-            } else {
-                realContent = nil
             }
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = duration
@@ -2589,10 +2619,7 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             } completionHandler: { [weak self] in
                 guard let self else { return }
                 // 装回真实内容与代次无关：回落/平铺逻辑可能已推进代次，但快照图层不能留在窗口里。
-                if let pending = self.detachedContent {
-                    window.contentView = pending
-                    self.detachedContent = nil
-                }
+                self.restoreDetachedContent(in: window)
                 guard self.frameAnimationGeneration == generation else { return }
                 self.isAnimatingFrame = false
                 self.frameAnimationTarget = nil
