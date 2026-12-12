@@ -4334,12 +4334,13 @@ struct UpstreamDetail: View {
     /// 2026-12-12 用户令：三个数字控件必须同一套外框（同宽同高同内距同箭头槽）。
     /// 宽度取「60 s ＋ 上下箭头」能完整容纳的安全值：值槽 30 + 间距 4×2 + 单位 8
     /// + 箭头槽 18 + 左右内距 8×2 = 88。三个字段共用这一个常量，禁各自写死。
-    private let policyFieldWidth: CGFloat = 88
+    private let policyFieldWidth: CGFloat = 96
 
     private var policyInline: some View {
         HStack(spacing: 6) {
             GlassNumberField(label: "", text: $concurrency,
                              minValue: 1, maxValue: max(1, globalMax ?? 8),
+                             unit: "个",
                              enabled: mode == "limit",
                              onCommit: { self.commitConcurrency() },
                              accessibilityID: "aio.detail.\(up.name).concurrency",
@@ -4351,6 +4352,7 @@ struct UpstreamDetail: View {
                              fixedWidth: policyFieldWidth)
             GlassNumberField(label: "", text: $priority,
                              minValue: PriorityScale.minValue, maxValue: PriorityScale.maxValue,
+                             unit: "级",
                              onCommit: { self.applyQueue(changed: [.priority]) },
                              accessibilityID: "aio.detail.\(up.name).priority",
                              fixedWidth: policyFieldWidth)
@@ -4358,7 +4360,7 @@ struct UpstreamDetail: View {
                            tags: ["off", "fifo", "limit"], selection: $mode,
                            onCommit: { applyQueue(mode: $0) },
                            accessibilityID: "aio.detail.\(up.name).mode")
-                .frame(width: 138, height: 28)
+                .frame(width: 118, height: 28)
         }
         .fixedSize()
     }
@@ -5313,7 +5315,7 @@ private struct GlassNumberField: View {
                 if editing {
                     TextField("", text: $text, selection: $selection)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .multilineTextAlignment(.trailing)
                         .foregroundStyle(Color.primary)
@@ -5323,7 +5325,7 @@ private struct GlassNumberField: View {
                 } else {
                     // 2026-12-12 用户令：禁用态只显示破折号，但不要整体变暗。
                     Text(enabled ? text : "—")
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundStyle(Color.primary)
                         .monospacedDigit()
                         // 与整体一致的 Liquid Glass 数值过渡：数字滚动而非硬切。
@@ -5339,14 +5341,15 @@ private struct GlassNumberField: View {
             // 固定数字槽：三位数（含 3600 四位）+ 光标不挤不裁；两态同宽同位置。
             // 点击热区覆盖整个 40×20 槽，而不是只包住数字字形。
             // 2026-12-12 用户令：禁用态破折号要居中，可用态数字仍右对齐。
-            .frame(width: 30, height: 20, alignment: enabled ? .trailing : .center)
+            .frame(width: 34, height: 20, alignment: enabled ? .trailing : .center)
             .contentShape(Rectangle())
             .onTapGesture { if enabled && !editing { beginEdit() } }
             if let unit {
                 Text(unit)
-                    .font(.system(size: 11, weight: .medium))
+                    // 2026-12-12 用户令：单位字号与数值一起调大，且三个字段都在右侧同一位置。
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 8, alignment: .leading)
+                    .frame(width: 10, alignment: .leading)
             }
             // 2026-12-12：钉死宽度后留出弹性间隔，箭头永远贴右缘——
             // 否则宽出来的部分会被居中分配，三个控件的箭头位置会各不相同。

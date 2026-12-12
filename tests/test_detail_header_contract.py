@@ -44,10 +44,13 @@ class DetailHeaderLayoutContractTest(unittest.TestCase):
     def test_policy_fields_share_one_frame(self):
         """三个数字控件必须共用同一外框常量；禁各自写死宽度（曾出现 88/96/88）。"""
         src = (ROOT / "gui" / "AIOMCPManager.swift").read_text(encoding="utf-8")
-        self.assertIn("private let policyFieldWidth: CGFloat = 88", src)
+        self.assertIn("private let policyFieldWidth: CGFloat = 96", src)
         self.assertEqual(src.count("fixedWidth: policyFieldWidth"), 3)
         for leftover in ("fixedWidth: 100", "fixedWidth: 96", "fixedWidth: 88"):
             self.assertNotIn(leftover, src)
+        # 2026-12-12 用户令：三个字段右侧都要有单位，位置一致。
+        for unit in ('unit: "个"', 'unit: "s"', 'unit: "级"'):
+            self.assertIn(unit, src)
         # 外框只由 fixedWidth 决定，且高度全等。
         self.assertIn(".frame(width: fixedWidth, height: 46)", src)
 
