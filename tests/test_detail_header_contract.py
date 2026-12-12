@@ -29,16 +29,31 @@ class DetailHeaderLayoutContractTest(unittest.TestCase):
         self.assertTrue(all(i >= 0 for i in (title, policy, state, oauth, toggle)))
         # 2026-12-12 用户令：排队策略并入标题卡第二行（第一行放不进：实测开关会溢出）。
         # 第一行仍是 标题 → 状态 → 授权 → 开关，控件行在其后。
-        self.assertLess(title, state)
+        # 2026-12-12 用户令：控件并入标题**同一行**，夹在标题与状态胶囊之间。
+        self.assertLess(title, policy)
+        self.assertLess(policy, state)
         self.assertLess(state, oauth)
         self.assertLess(oauth, toggle)
-        self.assertLess(toggle, policy)
-        self.assertIn("VStack(alignment: .leading, spacing: 8)", block)
+        self.assertNotIn("VStack(alignment: .leading, spacing: 8)", block)
         # 四个控件确实存在且带原判定（读写路径不变）。
         for ident in ("concurrency", "timeout", "priority", "mode"):
             self.assertIn(f"aio.detail.\\(up.name).{ident}", SRC)
         # 独立的排队策略卡已删除（标题文案不再被使用）。
         self.assertNotIn('Text(T("policy.title"))', SRC)
+
+    def test_segmented_hit_test_uses_real_geometry_and_no_double_animation(self):
+        """分段拖动命中必须扣掉内距与段间距；拖动期间不得叠第二层动画。"""
+        src = (ROOT / "gui" / "AIOMCPManager.swift").read_text(encoding="utf-8")
+        start = src.index("private struct GlassSegmented")
+        end = src.index("private struct GlassNumberField", start)
+        body = src[start:end]
+        # 段宽 = (轨道宽 - 2×内距 - (段数-1)×间距) / 段数
+        self.assertIn("let inner = max(1, trackWidth - inset * 2 - gap * (count - 1))", body)
+        self.assertIn("Int((x + gap / 2) / (segW + gap))", body)
+        self.assertNotIn("Int(value.location.x / segW)", body)
+        # 拖动期间关动画（body 上已有一条 .animation(value: selection)）
+        self.assertIn("t.disablesAnimations = true", body)
+        self.assertNotIn("withAnimation(Motion.smooth(0.14)) { selection = tags[idx] }", body)
 
     def test_title_has_max_width(self):
         self.assertIn("private let detailTitleMaxWidth: CGFloat = 320", SRC)

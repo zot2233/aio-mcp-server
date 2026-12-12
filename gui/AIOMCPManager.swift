@@ -5227,14 +5227,27 @@ private struct GlassSegmented: View {
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
                     guard tags.count > 1, trackWidth > 0 else { return }
-                    let segW = trackWidth / CGFloat(tags.count)
-                    let idx = min(tags.count - 1, max(0, Int(value.location.x / segW)))
+                    // 2026-12-12 用户反馈「滑动的地方与滑块不对应」：原式用
+                    // trackWidth / count 当段宽，把 4pt 内距和 2pt 段间距都算进段里，
+                    // 命中边界整体右移、末段窄一截。这里按 HStack 真实几何换算：
+                    // 内容宽 = 轨道宽 - 2×内距 - (段数-1)×间距。
+                    let inset: CGFloat = 4
+                    let gap: CGFloat = 2
+                    let count = CGFloat(tags.count)
+                    let inner = max(1, trackWidth - inset * 2 - gap * (count - 1))
+                    let segW = inner / count
+                    let x = value.location.x - inset
+                    let idx = min(tags.count - 1, max(0, Int((x + gap / 2) / (segW + gap))))
                     guard dragSegment != idx else { return }
                     if dragSegment == nil { pressStart = selection }
                     dragSegment = idx
-                    // 拖动过程中只移动本地高亮，用短动画跟手；不逐段写后端——
-                    // 经过三段就写三次会把主线程和后端一起拖慢（限流→直通最明显）。
-                    withAnimation(Motion.smooth(0.14)) { selection = tags[idx] }
+                    // 拖动过程中给本地高亮**关掉动画**：外面 body 上还有一条
+                    // .animation(spring, value: selection)，两条动画叠在同一个属性上
+                    // 会让胶囊一直追在手指后面（W-539 同款坑）。拖动要瞬跟手，
+                    // 松手后的位移仍由 body 那条弹簧负责。
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) { selection = tags[idx] }
                 }
                 .onEnded { _ in
                     defer { dragSegment = nil; pressStart = nil }
