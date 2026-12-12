@@ -449,41 +449,29 @@ enum LogTail {
     private static var readCacheOffset: UInt64 = 0
     private static var readCacheEvents: [LogEvent] = []
     private static var readCacheSkipLine = false
+    /// 已并入缓存的「上一天文件」路径；非空表示跨零点尾段已合并，不再重复读。
+    private static var readCachePrevPath = ""
     // 兜底 id 用的行序号必须单调递增：缓存裁剪后 count 会回落，直接用 count+1 会复用旧序号。
     private static var readCacheOrdinal = 0
     private static var readCacheBootID: String?
 
-    static func read(maxBytes: Int = 16 * 1024 * 1024) -> [LogEvent] {
-        guard let path = latestPath(in: directory()) else { return [] }
-        readLock.lock()
-        defer { readLock.unlock() }
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let sizeNum = attrs[.size] as? NSNumber else { return readCacheEvents }
-        let size = sizeNum.uint64Value
-        if path != readCachePath || size < readCacheOffset {
-            // 首次或日志轮转：从尾部窗口重建缓存。
-            readCachePath = path
-            readCacheEvents = []
-            readCacheBootID = nil
-            readCacheSkipLine = size > UInt64(maxBytes)
-            readCacheOffset = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
-        }
-        guard size > readCacheOffset, let fh = FileHandle(forReadingAtPath: path) else {
-            return readCacheEvents
-        }
-        defer { try? fh.close() }
-        let baseOffset = readCacheOffset
-        try? fh.seek(toOffset: baseOffset)
-        guard let data = try? fh.readToEnd(), !data.isEmpty else { return readCacheEvents }
-        // 偏移按实际消费的完整行推进（同 readClientCalls 的 P3-5 口径），避免重复解析。
-        guard let nl = data.lastIndex(of: 0x0A) else { return readCacheEvents }
+    /// 最近的日志文件（文件名倒序，最新在前）。
+    /// 日志按天切分：跨零点后「近 2 小时」必须能看到昨日尾段，只读最新一个文件会整段丢失。
+    private static func recentLogPaths(in dir: String, limit: Int) -> [String] {
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
+        let logs = items.filter {
+            $0.hasPrefix("aio-mcp-") && $0.hasSuffix(".log") && !$0.contains("legacy")
+        }.sorted(by: >)
+        return logs.prefix(limit).map { (dir as NSString).appendingPathComponent($0) }
+    }
+
+    /// 解析一段字节并追加到缓存，返回实际消费的完整行字节数（整段没有完整行时返回 nil）。
+    /// `skipFirstLine` 用于从文件中部起读时丢掉被截半的首行。
+    private static func parseEvents(_ data: Data, skipFirstLine: Bool) -> Int? {
+        guard let nl = data.lastIndex(of: 0x0A) else { return nil }
         let consumed = data.subdata(in: data.startIndex..<(nl + 1))
-        readCacheOffset = baseOffset + UInt64(consumed.count)
         var lines = String(decoding: consumed, as: UTF8.self).split(separator: "\n")
-        if readCacheSkipLine, !lines.isEmpty {
-            lines.removeFirst()
-            readCacheSkipLine = false
-        }
+        if skipFirstLine, !lines.isEmpty { lines.removeFirst() }
         for line in lines {
             guard let d = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
@@ -495,6 +483,11 @@ enum LogTail {
             ev.bootID = readCacheBootID ?? "boot-unknown"
             readCacheEvents.append(ev)
         }
+        return consumed.count
+    }
+
+    /// 只留近 2 小时、最多 6 万条：页面最大窗 2 小时，更早的行不会再被任何档位查到。
+    private static func trimReadCache() {
         let keepAfter = Date().timeIntervalSince1970 - 7200
         if let firstKeep = readCacheEvents.firstIndex(where: { $0.epoch >= keepAfter }),
            firstKeep > 0 {
@@ -503,6 +496,61 @@ enum LogTail {
         if readCacheEvents.count > 60000 {
             readCacheEvents.removeFirst(readCacheEvents.count - 60000)
         }
+    }
+
+    static func read(maxBytes: Int = 16 * 1024 * 1024) -> [LogEvent] {
+        let dir = directory()
+        // 取最新两个文件：最新的是今天，第二个是昨天。跨零点后「近 2 小时」要跨这两天取行。
+        let paths = recentLogPaths(in: dir, limit: 2)
+        guard let path = paths.first ?? latestPath(in: dir) else { return [] }
+        readLock.lock()
+        defer { readLock.unlock() }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let sizeNum = attrs[.size] as? NSNumber else { return readCacheEvents }
+        let size = sizeNum.uint64Value
+        if path != readCachePath || size < readCacheOffset {
+            // 首次或日志轮转：从尾部窗口重建缓存。
+            readCachePath = path
+            readCacheEvents = []
+            readCacheBootID = nil
+            readCachePrevPath = ""
+            // 跨零点：先把上一天文件的尾部并进缓存，否则 00:0x 时「近 2 小时」只剩几分钟的行。
+            // 只并一次（记进 readCachePrevPath）；之后只增量追加今天的新字节，不会重复解析。
+            if let prev = paths.dropFirst().first, prev != path,
+               let prevAttrs = try? FileManager.default.attributesOfItem(atPath: prev),
+               let prevSizeNum = prevAttrs[.size] as? NSNumber {
+                let prevSize = prevSizeNum.uint64Value
+                let tailBytes = min(prevSize, UInt64(maxBytes))
+                if tailBytes > 0, let fh = FileHandle(forReadingAtPath: prev) {
+                    defer { try? fh.close() }
+                    try? fh.seek(toOffset: prevSize - tailBytes)
+                    if let data = try? fh.readToEnd(), !data.isEmpty {
+                        _ = parseEvents(data, skipFirstLine: prevSize > tailBytes)
+                        readCachePrevPath = prev
+                    }
+                }
+            }
+            readCacheSkipLine = size > UInt64(maxBytes)
+            readCacheOffset = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
+        }
+        guard size > readCacheOffset, let fh = FileHandle(forReadingAtPath: path) else {
+            trimReadCache()
+            return readCacheEvents
+        }
+        defer { try? fh.close() }
+        let baseOffset = readCacheOffset
+        try? fh.seek(toOffset: baseOffset)
+        guard let data = try? fh.readToEnd(), !data.isEmpty else {
+            trimReadCache()
+            return readCacheEvents
+        }
+        // 偏移按实际消费的完整行推进（同 readClientCalls 的 P3-5 口径），避免重复解析。
+        guard let consumedBytes = parseEvents(data, skipFirstLine: readCacheSkipLine) else {
+            return readCacheEvents
+        }
+        readCacheSkipLine = false
+        readCacheOffset = baseOffset + UInt64(consumedBytes)
+        trimReadCache()
         return readCacheEvents
     }
 }
