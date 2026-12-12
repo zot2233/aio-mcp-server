@@ -4353,7 +4353,7 @@ struct UpstreamDetail: View {
                            tags: ["off", "fifo", "limit"], selection: $mode,
                            onCommit: { applyQueue(mode: $0) },
                            accessibilityID: "aio.detail.\(up.name).mode")
-                .frame(width: 150, height: 28)
+                .frame(width: 138, height: 28)
         }
         .fixedSize()
     }
@@ -4363,13 +4363,10 @@ struct UpstreamDetail: View {
     private let detailTitleMaxWidth: CGFloat = 320
 
     private var header: some View {
-        // 2026-12-12 用户令：排队策略并入标题卡。四个控件与标题/状态/授权/开关挤一行时，
-        // 实测开关右缘 1828 越过卡片内容右缘 1804（溢出）。改为本卡第二行放控件，
-        // 第一行只留标题与右侧状态，不溢出、不截断。
-        VStack(alignment: .leading, spacing: 8) {
-        HStack(alignment: .center, spacing: 16) {
-            // 与主界面 header 标题左缘对齐：主界面 logo 区实际视觉宽约 22pt（非 42）。
-            Color.clear.frame(width: 22)
+        // 2026-12-12 用户令：排队策略并入「上游标题行」，就是同一行。
+        // 之前单行溢出的原因是左侧 22pt 占位 + 行距 16 + 控件全宽；这里一并收紧。
+        HStack(alignment: .center, spacing: 10) {
+            // 2026-12-12：删掉这 22pt 占位——并入四控件后单行没有余量（实测正是它把开关顶出卡片）。
             // 标题留在左侧；状态胶囊和授权按钮由弹性间隔推到右侧开关旁边。
             HStack(spacing: 10) {
                 if editingName {
@@ -4411,7 +4408,9 @@ struct UpstreamDetail: View {
                     .accessibilityLabel(Text(displayName))
                     .accessibilityHint(Text(T("detail.rename_help")))
                 }
-                Spacer(minLength: 16)
+                Spacer(minLength: 10)
+                policyInline
+                Spacer(minLength: 10)
                 Text(state.label)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(state.color)
@@ -4567,16 +4566,12 @@ struct UpstreamDetail: View {
             // 与工具行开关同一内缩量：两者都往卡片内侧收 8pt，而不是贴边。
             .padding(.trailing, 8)
         }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            policyInline
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         // 与首页 PID 头部一致：常规态最小高度 64，内容垂直居中。
         // 2026-12-12 用户令：两行结构后仍要钉住高度——上限只比第一行高一点点，
         // 否则工具少的页面上它会把剩余空间吸走（实测曾涨到 273.5pt）。
-        .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 108, alignment: .center)
+        .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .center)
         // 2026-12-12 用户令：顶部标题卡改用原生同心形状，圆角由容器自动算。
         .concentricCard()
     }
