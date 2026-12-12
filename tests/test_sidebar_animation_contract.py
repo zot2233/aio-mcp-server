@@ -267,10 +267,15 @@ class SidebarContractTests(unittest.TestCase):
         self.assertNotIn(".frame(width: columns.result, alignment: .leading)", self.text)
         self.assertEqual(self.text.count(".frame(width: columns.time, alignment: .trailing)"), 1)
         self.assertIn(".frame(width: columns.client, alignment: .leading)", self.text)
-        # 表头必须撑满并左对齐：否则在居中的 VStack 里整体右移，与数据行错位。
+        # 表头与数据行共用同一把尺子：都钉在 track（六列 + 五道列距）上。
+        # 2026-12-12 实测：原来表头用 maxWidth:.infinity、数据行用列宽之和，
+        # 六次 floor 的零头全丢在行尾，行 777 / 表头 780，选中底色右缘对不上。
         start = self.text.index("// 表头与数据行共用同一组比例列。")
         end = self.text.index("Divider().opacity(0.25)", start)
-        self.assertIn(".frame(maxWidth: .infinity, alignment: .leading)", self.text[start:end])
+        self.assertIn(".frame(width: cols.track, alignment: .leading)", self.text[start:end])
+        self.assertIn(".frame(width: columns.track, alignment: .leading)", self.text)
+        self.assertIn("var track: CGFloat", self.text)
+        self.assertIn("widths.append(max(0, available - widths.reduce(0, +)))", self.text)
         # 结果列不逐项缩放：同列字号必须一致，超宽一律截断。
         row_start = self.text.index("private func callRow(")
         row_end = self.text.index("Text(clockText(", row_start)

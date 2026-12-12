@@ -3235,12 +3235,22 @@ struct HomeDashboard: View {
         let duration: CGFloat
         let spacing: CGFloat = 8
         let horizontalPadding: CGFloat = 4
+
+        /// 六列 + 五道列距的净宽：表头与数据行都钉死在这一宽上。
+        /// 2026-12-12 实测：只按比例 floor 分列会把六次取整的零头丢在行尾，
+        /// 行比卡片窄 3pt（AX 行 777 / 卡片 780），选中底色与列右缘对不上。
+        var track: CGFloat {
+            tool + client + result + time + upstream + duration + spacing * 5
+        }
     }
 
     private func callColumns(_ width: CGFloat) -> CallColumns {
         let ratios: [CGFloat] = [0.29, 0.22, 0.09, 0.10, 0.18, 0.12]
         let available = max(0, width - 5 * 8 - 2 * 4)
-        let widths = ratios.map { floor(available * $0) }
+        // 前五列按比例取整，最后一列吃掉全部零头：六列之和恒等于可用宽度，
+        // 任何窗口宽度下行、表头、选中底色三者右缘同一条线。
+        var widths = ratios.dropLast().map { floor(available * $0) }
+        widths.append(max(0, available - widths.reduce(0, +)))
         return CallColumns(tool: widths[0], client: widths[1], result: widths[2],
                            time: widths[3], upstream: widths[4], duration: widths[5])
     }
@@ -3758,6 +3768,12 @@ struct HomeDashboard: View {
         .accessibilityAddTraits(active ? AccessibilityTraits.isSelected : AccessibilityTraits())
     }
 
+    /// 时间窗文案：60 分钟以内按分钟，以上按小时（缓存上限 2 小时）。
+    private var logWindowLabel: String {
+        logWindow > 3600 ? T("filter.hours", logWindow / 3600)
+                         : T("filter.minutes", logWindow / 60)
+    }
+
     /// 筛选条件指纹：变化时解除冻结并从最新端重新展示。
     private var filterSignature: String {
         "\(resultFilter)|\(upstreamFilter)|\(clientFilter)|\(logWindow)"
@@ -3785,11 +3801,15 @@ struct HomeDashboard: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .padding(.trailing, 4)
-                filterMenu(T("filter.time"), value: T("filter.minutes", logWindow / 60),
+                filterMenu(T("filter.time"), value: logWindowLabel,
                            active: logWindow != 3600, id: "aio.home.filter.time") {
-                    // 「全部」档已删：去行数上限后无限时间窗会把大日志全量灌进列表。
-                    ForEach([300, 1800, 3600], id: \.self) { sec in
-                        menuItem(T("filter.minutes", sec / 60),
+                    // 「全部」档仍不提供：无限时间窗会把大日志全量灌进列表。
+                    // 上限对齐读取缓存（近 2 小时）：2 小时是内存里真实可用的全部数据，
+                    // 再长的档位只是空列表。2026-12-12 用户报“列多久滚不动”＝原来
+                    // 最长只到 60 分钟，窗口内确实没有更早的行；补 2 小时档后可继续下滚。
+                    ForEach([300, 1800, 3600, 7200], id: \.self) { sec in
+                        menuItem(sec > 3600 ? T("filter.hours", sec / 3600)
+                                            : T("filter.minutes", sec / 60),
                                  selected: logWindow == sec) { logWindow = sec }
                     }
                 }
@@ -3854,7 +3874,7 @@ struct HomeDashboard: View {
                     }
                     // 2026-12-12：表头必须撑满并左对齐——原来没撑满，在居中的 VStack 里
                     // 被整体右移，导致下游列比数据行偏 25.5pt（AX 实测）。
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(width: cols.track, alignment: .leading)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, cols.horizontalPadding)
@@ -3887,13 +3907,20 @@ struct HomeDashboard: View {
                             // calls 是「新→旧」倒序，最新一条在列表顶部。
                             // 记录用户是否停在最新端：只有停在顶部时才跟随新调用；
                             // 滚离顶部（去看旧记录）期间绝不抢滚动位置，回顶部自动恢复。
-                            .onScrollGeometryChange(for: Bool.self) { geo in
-                                geo.visibleRect.minY <= 8
-                            } action: { wasAtNewest, atNewest in
-                                followNewest = atNewest
-                                if wasAtNewest && !atNewest {
+                            // 0=贴顶跟随、1=过渡带、2=已滚离顶部。
+                            // 2026-12-12 实测：只判 minY<=8 时，启动瞬间的几何回调
+                            // 会从 0 跳到 8.5 就触发冻结；那一刻 calls 还没落地，
+                            // frozenCalls 被冻成空数组，之后筛选不变就永远解不开，
+                            // 列表表现成“只有一段、不再加行、也滚不动”。
+                            // 现在要滚过 24pt 才冻结，且只接受非空快照；回到顶部必解冻。
+                            .onScrollGeometryChange(for: Int.self) { geo in
+                                geo.visibleRect.minY <= 8 ? 0
+                                    : (geo.visibleRect.minY < 24 ? 1 : 2)
+                            } action: { oldZone, zone in
+                                followNewest = (zone == 0)
+                                if zone == 2, oldZone != 2, !calls.isEmpty {
                                     frozenCalls = calls
-                                } else if !wasAtNewest && atNewest {
+                                } else if zone == 0 {
                                     frozenCalls = nil
                                 }
                             }
@@ -4077,6 +4104,9 @@ struct HomeDashboard: View {
                 // 数值列统一右对齐：位数变化时个位仍对齐。
                 .frame(width: columns.duration, alignment: .trailing)
         }
+        // 行宽与表头共用同一把尺子：HStack 先钉到列净宽，再交给内距撑出整行宽。
+        // 行背景（选中底色）因此永远等于行框，不会出现内容越出底色的“多出来的一段”。
+        .frame(width: columns.track, alignment: .leading)
         .padding(.vertical, 5)
         .padding(.horizontal, columns.horizontalPadding)
         // 行间发丝线：密集列表靠横向分隔才追得住行，透明度过低等于没有。
