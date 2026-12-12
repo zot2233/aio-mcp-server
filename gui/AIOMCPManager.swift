@@ -658,6 +658,7 @@ private struct SoftTileModifier: ViewModifier {
 /// 外层卡片：只有一个 glassEffect，裁到圆角内，再统一加一档阴影。
 private struct GlassCardModifier: ViewModifier {
     var radius: CGFloat
+    @Environment(\.colorScheme) private var scheme
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         // 用户明确：卡片不用 Liquid Glass（大面积材质缩放掉帧、白底上与背景分不清）。
@@ -673,13 +674,14 @@ private struct GlassCardModifier: ViewModifier {
                     SidebarGlassBackground()
                     // 2026-12-12 用户反馈「透过度太高」：纱层 0.55 → 0.86，
                     // 卡片基本回到页面底色，只留一层极轻的材质透光。
-                    // 2026-12-12 实测：0.86 时卡片仍比页面亮约 20 级、暖冷仍可辨。
-                    // 收到 0.94，卡片基本等于页面底色，只留一丝材质感。
-                    Color(nsColor: .windowBackgroundColor).opacity(0.94)
+                    // 2026-12-12 用户反馈「深色模式卡片不可见」：0.94 把卡片压成与页面
+                    // 同一色。降到 0.62 让卡片比页面亮一档，深色再补 6% 白。
+                    Color(nsColor: .windowBackgroundColor).opacity(0.62)
+                    if scheme == .dark { Color.white.opacity(0.06) }
                 }
                 .clipShape(shape)
             }
-            .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.6))
             .clipShape(shape)
     }
 }
@@ -687,6 +689,7 @@ private struct GlassCardModifier: ViewModifier {
 /// 外层卡片（同心版）：用 SwiftUI 原生 ConcentricRectangle，圆角由所在容器自动计算，
 /// 不再写死数值。2026-12-12 用户令：顶部标题卡按苹果同心口径（内圆角 = 容器圆角 − 间距）。
 private struct ConcentricCardModifier: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
     func body(content: Content) -> some View {
         // 2026-12-12 用户令：内容退回工具栏下方（顶距 46pt），卡片不再位于窗口圆角区，
         // 同心值必然算成 0；按 WWDC25-356 的兜底口径统一取 8pt，四角一致、不再有"没对齐"感。
@@ -696,12 +699,12 @@ private struct ConcentricCardModifier: ViewModifier {
             .background {
                 ZStack {
                     SidebarGlassBackground()
-                    // 2026-12-12 用户反馈「透过度太高」：纱层 0.55 → 0.86（两处修饰器同口径）。
-                    Color(nsColor: .windowBackgroundColor).opacity(0.94)
+                    Color(nsColor: .windowBackgroundColor).opacity(0.62)
+                    if scheme == .dark { Color.white.opacity(0.06) }
                 }
                 .clipShape(shape)
             }
-            .overlay(shape.stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
+            .overlay(shape.stroke(Color.primary.opacity(0.16), lineWidth: 0.6))
             .clipShape(shape)
     }
 }
@@ -2182,7 +2185,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         .frame(minWidth: 800, maxWidth: .infinity)
         // 2026-12-12 用户令：只有卡片用侧栏色，页面保持原来的窗口底色。
-        .background(Color(nsColor: .windowBackgroundColor))
+        // 2026-12-12 用户令：右侧用与左侧侧栏**同一块玻璃材质**，接缝与刻度线才同源
+        // （原来是实心 windowBackgroundColor，和玻璃侧栏拼在一起会出现一条硬边）。
+        // 顶部要盖到标题栏区域，否则右侧顶端会留一条白色带（截图实测 y<60 泛白）。
+        .background(SidebarGlassBackground().ignoresSafeArea(edges: .top))
         // 2026-12-12：显式声明容器圆角 = 实测窗口圆角 17pt，ConcentricRectangle 才能算出 5pt。
         .containerShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
     }
