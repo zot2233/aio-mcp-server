@@ -5269,6 +5269,9 @@ private struct GlassNumberField: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1).minimumScaleFactor(0.7)
             }
+            // 2026-12-12 用户令：数字与 s 作为一组居中——左右各留一段弹性，
+            // 组整体落在「标签」与「箭头」之间的中点。
+            Spacer(minLength: 4)
             Group {
                 if editing {
                     TextField("", text: $text, selection: $selection)
@@ -5299,7 +5302,7 @@ private struct GlassNumberField: View {
             // 固定数字槽：三位数（含 3600 四位）+ 光标不挤不裁；两态同宽同位置。
             // 点击热区覆盖整个 40×20 槽，而不是只包住数字字形。
             // 2026-12-12 用户令：禁用态破折号要居中，可用态数字仍右对齐。
-            .frame(width: 26, height: 20, alignment: enabled ? .trailing : .center)
+            .fixedSize(horizontal: true, vertical: false)
             .contentShape(Rectangle())
             .onTapGesture { if enabled && !editing { beginEdit() } }
             // 2026-12-12 用户反馈「左右没对齐」：只有超时带 s 时，它的数字被顶左 10pt，
@@ -5308,7 +5311,7 @@ private struct GlassNumberField: View {
             Text(unit ?? "")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
-                .frame(width: 10, alignment: .leading)
+                .fixedSize()
             // 2026-12-12：钉死宽度后留出弹性间隔，箭头永远贴右缘——
             // 否则宽出来的部分会被居中分配，三个控件的箭头位置会各不相同。
             Spacer(minLength: 0)
