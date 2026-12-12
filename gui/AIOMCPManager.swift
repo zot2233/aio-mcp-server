@@ -1482,7 +1482,9 @@ struct ContentView: View {
     @State private var frameAnimating = false
     /// 首次启动已完成：内容视图重挂后的再次 onAppear 不再重置页面与定时器。
     @State private var didBootstrap = false
-    @State private var contentSizeBox = ContentSizeBox()
+    /// 详情列自身尺寸（不含侧栏）。首页面板在窗口尺寸动画期间钉这个宽度，
+    /// 钉窗口内容宽度会把 1100 塞进 812 的列里，整页被撑出去再弹回。
+    @State private var detailSizeBox = ContentSizeBox()
     @State private var resizeResetBox = ResizeResetBox()
     @State private var clientCallsScanSeq = 0
     /// 2026-12-07：下游调用记录每 3 个 1 秒 tick 才落地一次，避免整树每秒重算。
@@ -1716,10 +1718,13 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             stopTimers()
             if let m = scrollMonitor { NSEvent.removeMonitor(m); scrollMonitor = nil }
         }
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSizeBox.size = $0 }
         // 窗口尺寸变化期间（双击最大化动画、拖拽缩放）隐藏首页不参与每帧重排；
         // 尺寸停止变化 0.15 秒后恢复跟随。
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { _ in
+        // 只认主窗口自己的尺寸变化：菜单/气泡/截图等辅助窗口也会发 didResizeNotification，
+        // 不过滤的话点一次筛选胶囊就会把 frameAnimating 点亮，首页被钉成窗口内容宽度后撑出容器。
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)
+            .compactMap { $0.object as? NSWindow }
+            .filter { $0.identifier?.rawValue == AppDelegate.mainWindowIdentifier }) { _ in
             frameAnimating = true
             resizeResetBox.schedule { frameAnimating = false }
         }
@@ -2187,8 +2192,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                               onSelectUpstream: { navigate(to: $0) })
                     // 2026-12-07：首页以 opacity 0 常驻内存；窗口尺寸动画期间若跟着每帧
                     // 重排，会占掉动画期主线程的大头。动画中把它钉在动画开始时的尺寸。
-                    .frame(width: frameAnimating ? contentSizeBox.size.width : nil,
-                           height: frameAnimating ? contentSizeBox.size.height : nil)
+                    // 钉的是「详情列」尺寸（扣掉左右各 12 的页面边距），不是窗口内容尺寸：
+                    // 窗口内容宽含侧栏 263，直接钉上来会把首页撑得比列还宽。
+                    .frame(width: frameAnimating ? max(0, detailSizeBox.size.width - 24) : nil,
+                           height: frameAnimating ? detailSizeBox.size.height : nil)
                     .padding(.horizontal, 12)
                     .padding(.top, WindowLayout.detailTopInset(safeAreaTop: safeTop))
                     .padding(.bottom, WindowLayout.detailBottomInset(safeAreaBottom: safeBottom))
@@ -2230,6 +2237,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                     }
                 }
             }
+            // 详情列自身尺寸：首页在窗口尺寸动画期间钉这个宽度（见 HomeDashboard 的 .frame）。
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { detailSizeBox.size = $0 }
         }
         .frame(minWidth: 800, maxWidth: .infinity)
         // 2026-12-12 用户令：只有卡片用侧栏色，页面保持原来的窗口底色。

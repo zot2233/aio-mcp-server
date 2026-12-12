@@ -230,6 +230,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 外观核对钩子：AIO_APPEARANCE=light|dark 强制本 app 外观，只用于浅色/深色逐项核对。
+        // 不设该环境变量时完全跟随系统，行为与此前一致。
+        if let appearance = ProcessInfo.processInfo.environment["AIO_APPEARANCE"]?.lowercased() {
+            switch appearance {
+            case "light": NSApp.appearance = NSAppearance(named: .aqua)
+            case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+            default: break
+            }
+        }
         // 2026-12-08：定位为 always-on 中转站的菜单栏常驻体。
         // .accessory = 无 Dock 图标、不进 ⌘Tab，只有 menubar 图标；启动不弹主窗口。
         NSApp.setActivationPolicy(.accessory)
@@ -245,6 +254,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         registerLoginItem()
+        // 自动化核对钩子：AIO_OPEN_WINDOW=1 启动即打开主窗口。
+        // 菜单栏图标是自绘视图，AXPress 点不动，无头核对时用它进入界面。
+        if ProcessInfo.processInfo.environment["AIO_OPEN_WINDOW"] == "1" {
+            DispatchQueue.main.async { [weak self] in self?.openMainWindow() }
+        }
     }
 
     /// 2026-12-10：开机自启。SMAppService 主应用登录项，系统设置→通用→登录项可关。
