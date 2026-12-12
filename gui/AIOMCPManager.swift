@@ -3827,6 +3827,9 @@ struct HomeDashboard: View {
 
             GeometryReader { geo in
                 let cols = callColumns(geo.size.width)
+                // 2026-12-12（右下拉伸排查的加固）：把列宽签死的卡片内容显式钉在几何宽度上，
+                // 任何选择态/其他状态引起的重新测量都不会把这块撑到比卡片更宽；
+                // 再配 .clipped()，即便某帧被提议了窗口宽度也画不出卡片边界。
                 VStack(spacing: 6) {
                     // 表头与数据行共用同一组比例列。
                     HStack(spacing: cols.spacing) {
@@ -3915,7 +3918,9 @@ struct HomeDashboard: View {
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .frame(width: geo.size.width, alignment: .topLeading)
+                .frame(maxHeight: .infinity, alignment: .topLeading)
+                .clipped()
             }
         }
         .padding(16)
