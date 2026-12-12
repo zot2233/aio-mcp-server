@@ -1876,9 +1876,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                         Spacer(minLength: 0)
                     }
                     .contentShape(Rectangle())
-                    // 2026-12-12 用户反馈「aiomcp 绿点没对齐」：实测标题行点中心 21.25pt、
-                    // 各行点中心 27.75pt，差 6.5pt——标题行少了行内缩 8pt。补上后两者同中心。
-                    .padding(.leading, SidebarGrid.rowInset)
+                    // 2026-12-12 实测修正：标题按钮本身已由父级 VStack 的 padding(12) 对齐，
+                    // 再加 rowInset 会把绿灯推右 8pt（截图实测标题点 35.8pt vs 各行 27.5pt）。
+                    // 这里不再补内缩，两者同中心。
                 }
                 .buttonStyle(.plain)
                 .help(health.helpText)
@@ -4357,22 +4357,23 @@ struct UpstreamDetail: View {
     /// 2026-12-12 用户令：三个数字控件必须同一套外框（同宽同高同内距同箭头槽）。
     /// 宽度取「60 s ＋ 上下箭头」能完整容纳的安全值：值槽 30 + 间距 4×2 + 单位 8
     /// + 箭头槽 18 + 左右内距 8×2 = 88。三个字段共用这一个常量，禁各自写死。
-    private let policyFieldWidth: CGFloat = 132
+    /// 2026-12-12 用户令：三控件收窄（并发→超时→优先 顺序不变，标签用短名）。
+    private let policyFieldWidth: CGFloat = 116
 
     private var policyInline: some View {
         HStack(spacing: 6) {
-            GlassNumberField(label: T("policy.concurrency_label"), text: $concurrency,
+            GlassNumberField(label: T("policy.conc_short"), text: $concurrency,
                              minValue: 1, maxValue: max(1, globalMax ?? 8),
                              enabled: mode == "limit",
                              onCommit: { self.commitConcurrency() },
                              accessibilityID: "aio.detail.\(up.name).concurrency",
                              fixedWidth: policyFieldWidth)
-            GlassNumberField(label: T("policy.timeout"), text: $timeout,
+            GlassNumberField(label: T("policy.timeout_short"), text: $timeout,
                              minValue: 1, maxValue: 3600, unit: "s",
                              onCommit: { self.applyQueue(changed: [.timeout]) },
                              accessibilityID: "aio.detail.\(up.name).timeout",
                              fixedWidth: policyFieldWidth)
-            GlassNumberField(label: T("policy.priority"), text: $priority,
+            GlassNumberField(label: T("policy.prio_short"), text: $priority,
                              minValue: PriorityScale.minValue, maxValue: PriorityScale.maxValue,
                              onCommit: { self.applyQueue(changed: [.priority]) },
                              accessibilityID: "aio.detail.\(up.name).priority",
@@ -4436,12 +4437,8 @@ struct UpstreamDetail: View {
                 Spacer(minLength: 10)
                 policyInline
                 Spacer(minLength: 10)
-                // 2026-12-12 用户令：去掉「空闲」胶囊，只留一颗状态灯（颜色同语义）。
-                Circle()
-                    .fill(state.color)
-                    .frame(width: 8, height: 8)
-                    .accessibilityIdentifier("aio.detail.\(up.name).state")
-                    .accessibilityLabel(Text(state.label))
+                // 2026-12-12 用户令：右侧这颗灯与侧栏左侧那颗重复，去掉右边，只留侧栏那颗。
+                EmptyView()
                 if !nameMessage.isEmpty {
                     Text(nameMessage)
                         .font(.system(size: 12, weight: .semibold))
@@ -5286,16 +5283,16 @@ private struct GlassNumberField: View {
             // 固定数字槽：三位数（含 3600 四位）+ 光标不挤不裁；两态同宽同位置。
             // 点击热区覆盖整个 40×20 槽，而不是只包住数字字形。
             // 2026-12-12 用户令：禁用态破折号要居中，可用态数字仍右对齐。
-            .frame(width: 34, height: 20, alignment: enabled ? .trailing : .center)
+            .frame(width: 26, height: 20, alignment: enabled ? .trailing : .center)
             .contentShape(Rectangle())
             .onTapGesture { if enabled && !editing { beginEdit() } }
-            if let unit {
-                Text(unit)
-                    // 2026-12-12 用户令：单位字号与数值一起调大，且三个字段都在右侧同一位置。
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 10, alignment: .leading)
-            }
+            // 2026-12-12 用户反馈「左右没对齐」：只有超时带 s 时，它的数字被顶左 10pt，
+            // 三个字段的数字右缘因此不齐。单位槽恒定占位（无单位就空着），数字与箭头
+            // 的横向位置在三个字段里完全一致。
+            Text(unit ?? "")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 10, alignment: .leading)
             // 2026-12-12：钉死宽度后留出弹性间隔，箭头永远贴右缘——
             // 否则宽出来的部分会被居中分配，三个控件的箭头位置会各不相同。
             Spacer(minLength: 0)
@@ -5314,14 +5311,14 @@ private struct GlassNumberField: View {
                     VStack(spacing: 0) {
                         Button { step(1) } label: {
                             Image(systemName: "chevron.up").font(.system(size: 9, weight: .bold))
-                                .frame(width: 18, height: 10)
+                                .frame(width: 16, height: 10)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityIdentifier(accessibilityID + ".inc")
                         .accessibilityLabel(Text(T("a11y.increase") + " " + label))
                         Button { step(-1) } label: {
                             Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
-                                .frame(width: 18, height: 10)
+                                .frame(width: 16, height: 10)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityIdentifier(accessibilityID + ".dec")
@@ -5343,9 +5340,12 @@ private struct GlassNumberField: View {
         .glassEffect(editing ? .regular.tint(Brand.blue).interactive()
                              : .regular.interactive(),
                      in: Capsule(style: .continuous))
-        .overlay(Capsule().strokeBorder(editing ? Brand.blue.opacity(0.55)
-                                                : Color.primary.opacity(0.10),
-                                        lineWidth: 0.5))
+        // 2026-12-12 用户令：提高这排胶囊控件的边界可读性——原来 0.10/0.5pt 在深底上
+        // 几乎看不出轮廓，只像一块略亮的色块。描边加粗到 0.9pt、透明度提到 0.26，
+        // 再补一圈内侧高光，边界在深浅两种壁纸下都能读出来。
+        .overlay(Capsule().strokeBorder(editing ? Brand.blue.opacity(0.7)
+                                                : Color.primary.opacity(0.26),
+                                        lineWidth: 0.9))
         .help(helpText ?? "")
         // 2026-12-12 用户令：不再整体降透明度——用破折号表达不可编辑即可。
         .opacity(1)

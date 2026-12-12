@@ -89,6 +89,8 @@ enum L10n {
             "policy.off": "直通", "policy.fifo": "串行", "policy.limit": "限流",
             "policy.concurrency_label": "最大并发", "policy.max_concurrency": "最大并发 %d", "policy.timeout": "超时",
             "policy.priority": "优先级", "policy.apply": "应用",
+            // 2026-12-12 用户令：标题行三控件要更窄，标签用短名（顺序不变：并发→超时→优先）。
+            "policy.conc_short": "并发", "policy.timeout_short": "超时", "policy.prio_short": "优先",
             "policy.current": "当前：%@，并发上限 %d，排队 %d，执行中 %d",
             "copy.socket": "复制 socket", "copy.http": "复制 HTTP 地址",
             "copy.token": "复制令牌", "copy.tag": "已复制 %@", "copy.token_done": "令牌已复制",
@@ -207,6 +209,7 @@ enum L10n {
             "policy.off": "off", "policy.fifo": "fifo", "policy.limit": "limit",
             "policy.concurrency_label": "Concurrent", "policy.max_concurrency": "Concurrent %d", "policy.timeout": "Timeout",
             "policy.priority": "Priority", "policy.apply": "Apply",
+            "policy.conc_short": "Conc.", "policy.timeout_short": "Timeout", "policy.prio_short": "Prio",
             "policy.current": "Current: %@, limit %d, queued %d, running %d",
             "copy.socket": "Copy socket", "copy.http": "Copy HTTP address",
             "copy.token": "Copy token", "copy.tag": "Copied %@", "copy.token_done": "Token copied",
