@@ -2454,7 +2454,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         // 行容器，让这一行成为唯一拥有该 identifier 的可点元素，再挂按钮语义。
         // 2026-12-12 实测（ax_ids 按 kAXIdentifierAttribute 统计）：默认配置下
         // 该 identifier 落在 4 个 AXButton 子节点上（图标+三段文字），CUA 守卫因此
-        // 判「非唯一 target」。用 .combine 把子节点合成单一元素，让标识唯一。
+        // 判「非唯一 target」。三方案实测：默认 4 个 / .combine 1 个 / .ignore 1 个；
+        // 取 .combine——子节点文字仍并入行，读屏信息比 .ignore 更全。
         .accessibilityElement(children: .combine)
         // 2026-12-12：合成单元素后 CUA 仍报「no enabled target」，补上交互声明——
         // 这是 SwiftUI 让自定义行被 AX 判定为可交互元素的开关。
