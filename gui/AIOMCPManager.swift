@@ -1442,6 +1442,10 @@ struct ContentView: View {
     /// 2026-12-12 实测：一次右滑之后鼠标还会继续送 0.4–0.5s 的尾巴事件。
     /// 记下上一个滚动事件的时刻，用来区分「同一手势的尾巴」和「新手势」。
     @State private var lastScrollAt: Date = .distantPast
+    /// 当前这段滚动事件流是否已经结算过（置顶/展开/收回）。
+    /// 结算后行锁**不清**，后续尾巴全部绑定在这一行上被忽略；只有静默 ≥120ms 才解锁。
+    /// 这样既不会把尾巴算到相邻行（级联），也不会因为"判尾巴"丢掉真实新手势的起始帧。
+    @State private var swipeSpent = false
     /// 侧栏上游选中高亮的滑动锚点：切换上游时高亮块与模式分段按钮同样做平滑位移。
     @Namespace private var sidebarSelection
     // 导航历史：返回键按用户实际访问来源回退（首页/上游详情/日志页），不做固定跳转。
@@ -1852,6 +1856,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                         Spacer(minLength: 0)
                     }
                     .contentShape(Rectangle())
+                    // 2026-12-12 用户反馈「aiomcp 绿点没对齐」：实测标题行点中心 21.25pt、
+                    // 各行点中心 27.75pt，差 6.5pt——标题行少了行内缩 8pt。补上后两者同中心。
+                    .padding(.leading, SidebarGrid.rowInset)
                 }
                 .buttonStyle(.plain)
                 .help(health.helpText)
@@ -1954,7 +1961,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             toolbarCircleButton(symbol: "chevron.left", help: T("back"),
                                 identifier: "aio.toolbar.back") { goBack() }
                 .padding(.trailing, 8)
-                .padding(.top, 7.75)
+                // 2026-12-12 用户反馈返回键看着不圆：盘面实测 36×36pt、箭头已居中，
+                // 剩下的问题是圆边贴着标题栏顶（顶距只有 7.75pt），上弧读起来像被切。
+                // 下移 3pt 留出呼吸量，配合下面的 Circle 裁剪保证外轮廓恒为正圆。
+                .padding(.top, 10.75)
                 .ignoresSafeArea(edges: .top)
         }
         // min=ideal=max=264 会把系统分隔条锁死，拖拽时与约束冲突，表现为抖动/回弹。
@@ -1975,7 +1985,12 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 // 圆钮同为 36pt 但图标视觉重量差一档，字号 15 → 17 补齐。
                 .font(.system(size: 17, weight: .semibold))
                 .opacity(dimmed ? 0.35 : 1)
+                // 2026-12-12 用户令：外轮廓必须是视觉正圆、箭头居中。
+                // chevron.left 的墨迹中心比字形盒中心左 1.5pt（实测 57.0 vs 60.0），
+                // 右移 1 点让墨迹落在圆心；再加 Circle 裁剪兜底，材质外扩也不会变成椭圆。
+                .offset(x: 1)
                 .frame(width: 36, height: 36)
+                .clipShape(Circle())
                 .contentShape(Circle())
                 .glassEffect(.regular.interactive(), in: .circle)
         }
@@ -2154,7 +2169,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         let rightAmount = rightAccum[name] ?? 0
         rightAccum[name] = 0
         let current = rowOffsets[name] ?? 0
-        swipeRow = nil
+        // 行锁保留到事件流静默（见监听器里的 120ms 边界），尾巴因此只能落在这一行。
+        swipeSpent = true
         swipeCooldownUntil = Date().addingTimeInterval(0.35)
         // 阈值 8：妙控鼠标单次右滑每帧 8–14pt，累计远大于此；合成事件单帧也能过。
         if base >= -1, rightAmount > 8 {
@@ -2189,7 +2205,25 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             let now = Date()
             let sinceLast = now.timeIntervalSince(lastScrollAt)
             lastScrollAt = now
-            if swipeRow == nil, sinceLast < 0.12, event.phase != .began { return event }
+            // 事件流边界（2026-12-12 实测修正）：
+            // 之前按「相邻事件间隔 <120ms」判尾巴，实测会被主线程卡顿骗过——
+            // 置顶/重排会让下一帧晚到 >120ms，闸门误判成新手势，于是同一条尾巴把
+            // 三行一起改掉。改为「硬件 phase 权威」：
+            //   ① phase == .began → 必定是新手势，解锁；
+            //   ② 无 phase 的信号只能按静默判：静默 ≥250ms 且（上一段未结算 或 首帧 ≥6pt）
+            //      才算新手势；静默后的小帧一律当作卡顿补投的尾巴。
+            // 有 phase 的硬件：边界完全由 phase 决定（.began = 新手势），不看间隔，
+            // 因此主线程卡顿补投的尾巴不会解锁、慢速新手势也不会被丢。
+            // 只有完全没 phase 的信号才退回时间闸，且取 0.5s 抗卡顿。
+            let noPhase = event.phase == []
+            if event.phase == .began || (noPhase && sinceLast > 0.5) {
+                swipeRow = nil
+                swipeSpent = false
+                rightAccum.removeAll()
+            }
+            // 已结算的同一段事件流：一律忽略（事件仍交回系统，不影响列表滚动），
+            // 尾巴因此不可能落到相邻行上。
+            if swipeSpent { return event }
             guard now > swipeCooldownUntil,
                   abs(fingerDx) > 1.0,
                   abs(fingerDx) > abs(event.scrollingDeltaY) * 1.2 else { return event }
@@ -2207,6 +2241,17 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             } else {
                 return event
             }
+            // 2026-12-12 用户反馈：左滑已露出动作钮的行再右滑，会被「顺便置顶」。
+            // 口径与拖拽路径一致：已展开的行右滑只负责收回，不碰置顶。
+            if swipedRow == name, fingerDx > 1 {
+                withAnimation(Motion.spring(duration: 0.28, bounce: 0.12)) {
+                    rowOffsets[name] = 0
+                }
+                swipedRow = nil
+                swipeSpent = true
+                swipeCooldownUntil = now.addingTimeInterval(0.35)
+                return nil
+            }
             let base = rowOffsets[name] ?? 0
             // 2026-12-12：右滑允许 +28pt 实时跟随位移，否则置顶要等手势结束才有反馈，
             // 看起来像"卡一下才动"。左滑仍限制在 -96。
@@ -2222,7 +2267,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                     rightAccum[name] = 0
                     finalizeWork[name]?.cancel()
                     finalizeWork[name] = nil
-                    swipeRow = nil
+                    swipeSpent = true
                     swipeCooldownUntil = now.addingTimeInterval(0.35)
                     withAnimation(Motion.spring(duration: 0.34, bounce: 0.16)) {
                         rowOffsets[name] = 0
@@ -2328,7 +2373,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 .accessibilityLabel(Text("删除 MCP 条目"))
             }
             .padding(.trailing, 10)
-            .opacity(min(1, max(0, -offset / 40)))
+            // 2026-12-12 用户令：动作钮要「从右边出来」，不要随位移渐进淡入。
+            // 用宽度裁切代替透明度：宽度跟着露出量走，右对齐，读作从右缘滑出。
+            .frame(width: max(0, -offset), alignment: .trailing)
+            .clipped()
             .allowsHitTesting(revealed)
 
             HStack(alignment: .center, spacing: 0) {
@@ -2377,7 +2425,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             // 2026-12-12：去掉选中行的 0.5pt 描边——「备忘录」的选中胶囊是纯填充，没有边框。
             .contentShape(shape)
             .onTapGesture { navigate(to: up.name) }
-        .help(T("upstream.help", up.displayLabel))
+        // 2026-12-12 用户令：去掉侧栏行的「查看 X 详情」提示气泡（悬停会挡行）。
         .accessibilityIdentifier("aio.sidebar.upstream.\(up.name)")
         .accessibilityLabel(Text(up.displayLabel))
         .accessibilityValue(Text(sidebarStatus(up)))
@@ -3482,20 +3530,25 @@ struct HomeDashboard: View {
                 ZStack {
                     // 刷新期间用系统原生 ProgressView（官方无限旋转动画），
                     // 不再自绘圆环与角度计算。
+                    // 2026-12-12 用户令：起止改成整块瞬切。原来两枚字形成员各自挂
+                    // .transition(.opacity)，容器再挂 0.16s 隐式动画——起、止各有 0.16s
+                    // 让"旋转圆环"和"静态箭头"同时半透明叠在一格 36pt 里，观感就是
+                    // 重影与突变；瞬切后不存在任何中间帧。
                     if refreshing {
                         ProgressView()
                             .progressViewStyle(.circular)
                             .controlSize(.small)
-                            .tint(Color.white)
-                        .transition(.opacity)
+                            // 2026-12-12 实测：容器挂 glassEffect 时材质盖在内容之上，
+                            // 静止态白色箭头只有 max lum 153（返回/加号钮 255）。系统圆环
+                            // 却按 100% 白渲染（245），起转/停转就成了"亮一下再暗回去"。
+                            // 把圆环压到与箭头同一亮度，两态切换不再有亮度跳变。
+                            .tint(Color.white.opacity(0.62))
                     } else {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(Color.white)
-                            .transition(.opacity)
                     }
                 }
-                .animation(Motion.easeInOut(0.16), value: refreshing)
                 // 2026-12-07：macOS 27 SDK 的液态玻璃（带色），36pt 正圆，
                 // 与侧栏返回钮、加号同一规格；窗口不是最前面时褪成灰色。
                 .frame(width: 36, height: 36)
@@ -5524,8 +5577,11 @@ private struct ToolsCard: View, Equatable {
         .padding(.vertical, 20)
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        // 超长列表卡不用背景模糊：几千点高的 glass 会让滚动每帧重算，改轻量填充。
-        .softTile(Radii.card)
+        // 2026-12-12 用户令：工具卡（含并发上限整条）必须与顶部卡、排队策略卡同一材质——
+        // 原来走 softTile 的固定色，同屏实测整卡 #3B3D3E，而其它卡是侧栏玻璃 #2C2A29，
+        // 所以「只有工具那张颜色不一样」。改回与它们同一个 SidebarGlassBackground。
+        // 性能注记：列表很长时这层材质由窗口服务器合成，滚动期需复核是否掉帧（见交接记录）。
+        .glassCard(Radii.card)
     }
 
     private func toolRow(_ t: ToolItem) -> some View {
