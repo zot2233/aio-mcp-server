@@ -5291,7 +5291,9 @@ private struct GlassNumberField: View {
                         .accessibilityIdentifier(accessibilityID + ".input")
                 } else {
                     // 2026-12-12 用户令：禁用态只显示破折号，但不要整体变暗。
-                    Text(enabled ? text : "—")
+                    // 2026-12-12 用户令：改不了的字段不要显示破折号，统一显示 1，
+                    // 并且照样保留步进箭头——否则三个胶囊里这一个会缺一块，看着歪。
+                    Text(enabled ? text : "1")
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundStyle(Color.primary)
                         .monospacedDigit()
@@ -5321,8 +5323,9 @@ private struct GlassNumberField: View {
             // 2026-12-12：钉死宽度后留出弹性间隔，箭头永远贴右缘——
             // 否则宽出来的部分会被居中分配，三个控件的箭头位置会各不相同。
             Spacer(minLength: 0)
-            if enabled {
-                if editing {
+            // 2026-12-12 用户令：步进箭头恒常渲染，禁用只是点不动——否则三个胶囊里
+            // 这一个会缺右侧一块，看着像歪的（截图即「并发：1」没有上下箭头）。
+            if enabled, editing {
                     Button { commit() } label: {
                         Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
                             .frame(width: 18, height: 30)
@@ -5332,7 +5335,7 @@ private struct GlassNumberField: View {
                     .foregroundStyle(Brand.blue)
                     .accessibilityLabel(Text(T("detail.number_save")))
                     .accessibilityIdentifier(accessibilityID + ".save")
-                } else {
+            } else {
                     VStack(spacing: 0) {
                         Button { step(1) } label: {
                             Image(systemName: "chevron.up").font(.system(size: 9, weight: .bold))
@@ -5351,10 +5354,6 @@ private struct GlassNumberField: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
-                }
-            } else {
-                // 保留数字槽右侧宽度，避免模式切换时后续控件左右跳动。
-                Color.clear.frame(width: 18, height: 30)
             }
         }
         .padding(.horizontal, 8)
