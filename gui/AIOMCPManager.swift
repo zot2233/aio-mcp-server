@@ -2452,10 +2452,13 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         // 2026-12-12 实测：identifier 会同时落到行的图标与 4 个文字子节点上，
         // 自动化看到「多个同名 target」直接拒绝点击。先 children:.ignore 把子节点并入
         // 行容器，让这一行成为唯一拥有该 identifier 的可点元素，再挂按钮语义。
-        // 2026-12-12 实测结论：.ignore 与 .combine 都会让 identifier 从 AX 文本树里
-        // 彻底消失（dups=0），而不加 accessibilityElement 时它落在 5 个子节点上
-        // （CUA 守卫判「非唯一 target」）。本桥没有第三种配置，故保持默认，
-        // 只保留按钮语义供读屏使用。
+        // 2026-12-12 实测（ax_ids 按 kAXIdentifierAttribute 统计）：默认配置下
+        // 该 identifier 落在 4 个 AXButton 子节点上（图标+三段文字），CUA 守卫因此
+        // 判「非唯一 target」。用 .combine 把子节点合成单一元素，让标识唯一。
+        .accessibilityElement(children: .combine)
+        // 2026-12-12：合成单元素后 CUA 仍报「no enabled target」，补上交互声明——
+        // 这是 SwiftUI 让自定义行被 AX 判定为可交互元素的开关。
+        .accessibilityRespondsToUserInteraction(true)
         .accessibilityIdentifier("aio.sidebar.upstream.\(up.name)")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { navigate(to: up.name) }
