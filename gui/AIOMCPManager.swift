@@ -665,7 +665,18 @@ private struct GlassCardModifier: ViewModifier {
         content
             // 2026-12-12 用户令：卡片改用与侧栏完全相同的玻璃材质（同一 NSVisualEffectView），
             // 固定色永远差 1–3 阶；同材质才能同色。
-            .background(SidebarGlassBackground().clipShape(shape))
+            // 2026-12-12 用户令（观感统一）：玻璃直接取桌面会让卡片比页面暖一档，边界出现
+            // 「玻璃 vs 非玻璃」割裂。这里在材质之上再叠一层页面底色纱，收掉暖冷跳变、
+            // 保留透光；两处卡片修饰器同口径。
+            .background {
+                ZStack {
+                    SidebarGlassBackground()
+                    // 2026-12-12 用户反馈「透过度太高」：纱层 0.55 → 0.86，
+                    // 卡片基本回到页面底色，只留一层极轻的材质透光。
+                    Color(nsColor: .windowBackgroundColor).opacity(0.86)
+                }
+                .clipShape(shape)
+            }
             .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
             .clipShape(shape)
     }
@@ -680,7 +691,14 @@ private struct ConcentricCardModifier: ViewModifier {
         let shape = ConcentricRectangle(corners: .concentric(minimum: 8), isUniform: true)
         return content
             // 2026-12-12 用户令：标题卡与其它卡片同用侧栏玻璃材质。
-            .background(SidebarGlassBackground().clipShape(shape))
+            .background {
+                ZStack {
+                    SidebarGlassBackground()
+                    // 2026-12-12 用户反馈「透过度太高」：纱层 0.55 → 0.86（两处修饰器同口径）。
+                    Color(nsColor: .windowBackgroundColor).opacity(0.86)
+                }
+                .clipShape(shape)
+            }
             .overlay(shape.stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
             .clipShape(shape)
     }
@@ -1897,8 +1915,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             // 三区块标题同网格：文字左缘 = 点槽 16 + 图标槽 40 + 间距 8（相对内容区）。
             .padding(.leading, SidebarGrid.rowInset + SidebarGrid.dotSlot
                      + SidebarGrid.iconSlot + SidebarGrid.textGap)
-            // 右边距 -4：侧栏自身已有 12pt 内边距，抵消后「+」右缘距分隔线 8pt（同备忘录）。
-            .padding(.trailing, -4)
+            // 2026-12-12 用户令：「+」与行尾 pin 图标同一条中心线（实测 pin 中心比「+」中心
+            // 靠左 4pt，故右内距 -4 → 0）。
+            .padding(.trailing, 0)
             // 2026-12-12 用户令：Upstreams 行顶边对齐右侧统计卡顶边（122.5pt），实测差 1.5pt。
             .padding(.top, 7.5)
 
@@ -1960,7 +1979,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .overlay(alignment: .topTrailing) {
             toolbarCircleButton(symbol: "chevron.left", help: T("back"),
                                 identifier: "aio.toolbar.back") { goBack() }
-                .padding(.trailing, 8)
+                // 2026-12-12 用户令：返回键与行尾 pin 图标同一条中心线（pin 中心 583pt，
+                // 按钮原中心 587pt，故右内距 8→12）。
+                .padding(.trailing, 12)
                 // 2026-12-12 用户反馈返回键看着不圆：盘面实测 36×36pt、箭头已居中，
                 // 剩下的问题是圆边贴着标题栏顶（顶距只有 7.75pt），上弧读起来像被切。
                 // 下移 3pt 留出呼吸量，配合下面的 Circle 裁剪保证外轮廓恒为正圆。
@@ -4334,33 +4355,28 @@ struct UpstreamDetail: View {
     /// 2026-12-12 用户令：三个数字控件必须同一套外框（同宽同高同内距同箭头槽）。
     /// 宽度取「60 s ＋ 上下箭头」能完整容纳的安全值：值槽 30 + 间距 4×2 + 单位 8
     /// + 箭头槽 18 + 左右内距 8×2 = 88。三个字段共用这一个常量，禁各自写死。
-    private let policyFieldWidth: CGFloat = 96
+    private let policyFieldWidth: CGFloat = 132
 
     private var policyInline: some View {
         HStack(spacing: 6) {
-            GlassNumberField(label: "", text: $concurrency,
+            GlassNumberField(label: T("policy.concurrency_label"), text: $concurrency,
                              minValue: 1, maxValue: max(1, globalMax ?? 8),
-                             unit: "个",
                              enabled: mode == "limit",
                              onCommit: { self.commitConcurrency() },
                              accessibilityID: "aio.detail.\(up.name).concurrency",
                              fixedWidth: policyFieldWidth)
-            GlassNumberField(label: "", text: $timeout,
+            GlassNumberField(label: T("policy.timeout"), text: $timeout,
                              minValue: 1, maxValue: 3600, unit: "s",
                              onCommit: { self.applyQueue(changed: [.timeout]) },
                              accessibilityID: "aio.detail.\(up.name).timeout",
                              fixedWidth: policyFieldWidth)
-            GlassNumberField(label: "", text: $priority,
+            GlassNumberField(label: T("policy.priority"), text: $priority,
                              minValue: PriorityScale.minValue, maxValue: PriorityScale.maxValue,
-                             unit: "级",
                              onCommit: { self.applyQueue(changed: [.priority]) },
                              accessibilityID: "aio.detail.\(up.name).priority",
                              fixedWidth: policyFieldWidth)
-            GlassSegmented(labels: [T("policy.off"), T("policy.fifo"), T("policy.limit")],
-                           tags: ["off", "fifo", "limit"], selection: $mode,
-                           onCommit: { applyQueue(mode: $0) },
-                           accessibilityID: "aio.detail.\(up.name).mode")
-                .frame(width: 118, height: 28)
+            // 2026-12-12 用户令：直通／串行／限流由 agent 侧决定，界面不再给用户改，
+            // 滑块整块移除（读取仍走 up.mode，写入仍走 applyQueue）。
         }
         .fixedSize()
     }
@@ -4418,85 +4434,12 @@ struct UpstreamDetail: View {
                 Spacer(minLength: 10)
                 policyInline
                 Spacer(minLength: 10)
-                Text(state.label)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(state.color)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 10).padding(.vertical, 4)
-                    .frame(minHeight: 24, alignment: .center)
-                    .glassEffect(.regular, in: Capsule())
+                // 2026-12-12 用户令：去掉「空闲」胶囊，只留一颗状态灯（颜色同语义）。
+                Circle()
+                    .fill(state.color)
+                    .frame(width: 8, height: 8)
                     .accessibilityIdentifier("aio.detail.\(up.name).state")
                     .accessibilityLabel(Text(state.label))
-                // 授权状态挪到状态胶囊右边同组；与状态徽章同字体/字号/字重/内距/高度。
-                if let oauth {
-                    if oauth.state == "authorized" {
-                        // 已授权：默认绿色状态；hover 时变红显示 Revoke，点击即撤销。
-                        Button {
-                            // 迟到回调不能写回已经切走的上游页：捕获当前页代次，回调先核对。
-                            let identity = pageIdentity
-                            let requestGeneration = identity.generation
-                            client.call("admin/oauth_revoke", ["provider": oauth.provider]) { resp in
-                                guard identity.generation == requestGeneration else { return }
-                                if let err = resp["error"] as? [String: Any],
-                                   let message = err["message"] as? String {
-                                    enabledMessage = message
-                                } else if let message = resp["error"] as? String {
-                                    enabledMessage = message
-                                } else if resp["error"] != nil {
-                                    enabledMessage = T("oauth.begin_failed")
-                                } else {
-                                    enabledMessage = ""
-                                    onChanged()
-                                }
-                            }
-                        } label: {
-                            Text(hoveredOAuth ? T("oauth.revoke") : label(oauth.state))
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(hoveredOAuth ? Color.red : Color.green)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 10).padding(.vertical, 4)
-                                .frame(minHeight: 24, alignment: .center)
-                                .glassEffect(.regular.interactive(), in: Capsule())
-                                .animation(Motion.easeInOut(0.15), value: hoveredOAuth)
-                        }
-                        .buttonStyle(.plain)
-                        .onHover { hoveredOAuth = $0 }
-                        .accessibilityIdentifier("aio.detail.\(up.name).oauth")
-                        .accessibilityLabel(Text(label(oauth.state)))
-                    } else {
-                        // 未授权/将过期/需重授权：只显示授权按钮，点了才授权。
-                        Button(awaitingOAuth ? T("oauth.waiting") : T("oauth.begin")) {
-                            guard !awaitingOAuth else { return }
-                            let identity = pageIdentity
-                            let requestGeneration = identity.generation
-                            client.call("admin/oauth_begin", ["provider": oauth.provider]) { resp in
-                                guard identity.generation == requestGeneration else { return }
-                                if let r = resp["result"] as? [String: Any],
-                                   let u = r["authorize_url"] as? String,
-                                   let url = URL(string: u) {
-                                    if NSWorkspace.shared.open(url) {
-                                        awaitingOAuth = true
-                                    } else {
-                                        awaitingOAuth = false
-                                        enabledMessage = T("oauth.begin_failed")
-                                    }
-                                } else {
-                                    if let err = resp["error"] as? [String: Any],
-                                       let message = err["message"] as? String {
-                                        enabledMessage = message
-                                    } else if let message = resp["error"] as? String {
-                                        enabledMessage = message
-                                    } else {
-                                        enabledMessage = T("oauth.begin_failed")
-                                    }
-                                }
-                            }
-                        }
-                        .buttonStyle(.glassProminent)
-                        .accessibilityIdentifier("aio.detail.\(up.name).oauth")
-                        .accessibilityLabel(Text(T("oauth.begin")))
-                    }
-                }
                 if !nameMessage.isEmpty {
                     Text(nameMessage)
                         .font(.system(size: 12, weight: .semibold))
