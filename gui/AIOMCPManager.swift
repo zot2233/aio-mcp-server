@@ -5309,17 +5309,17 @@ private struct GlassNumberField: View {
                     .accessibilityLabel(Text(T("detail.number_save")))
                     .accessibilityIdentifier(accessibilityID + ".save")
                 } else {
-                    VStack(spacing: 2) {
+                    VStack(spacing: 0) {
                         Button { step(1) } label: {
-                            Image(systemName: "chevron.up").font(.system(size: 11, weight: .bold))
-                                .frame(width: 18, height: 14)
+                            Image(systemName: "chevron.up").font(.system(size: 9, weight: .bold))
+                                .frame(width: 18, height: 10)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityIdentifier(accessibilityID + ".inc")
                         .accessibilityLabel(Text(T("a11y.increase") + " " + label))
                         Button { step(-1) } label: {
-                            Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold))
-                                .frame(width: 18, height: 14)
+                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+                                .frame(width: 18, height: 10)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityIdentifier(accessibilityID + ".dec")
@@ -5334,7 +5334,9 @@ private struct GlassNumberField: View {
             }
         }
         .padding(.horizontal, 8)
-        .frame(width: fixedWidth, height: 46)
+        // 2026-12-12 用户令：控件高度按 28pt 口径。两个步进箭头各 10pt、间距 0，
+        // 叠高 20pt 仍在 28pt 内；14pt 数字行高约 17pt 也放得下。
+        .frame(width: fixedWidth, height: 28)
         // 2026-12-12 用户令：与右侧模式分段控件同款液态玻璃；编辑态带蓝色 tint 提示焦点。
         .glassEffect(editing ? .regular.tint(Brand.blue).interactive()
                              : .regular.interactive(),
