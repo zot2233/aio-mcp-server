@@ -2450,6 +2450,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .onTapGesture { navigate(to: up.name) }
         // 2026-12-12 用户令：去掉侧栏行的「查看 X 详情」提示气泡（悬停会挡行）。
         .accessibilityIdentifier("aio.sidebar.upstream.\(up.name)")
+        // 2026-12-12：侧栏行在 AX 里只暴露 Image/StaticText，自动化（CUA/AXPress）判定
+        // 「没有 enabled target」而点不动。补上按钮语义与动作，读屏与自动化都能点。
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { navigate(to: up.name) }
         .accessibilityLabel(Text(up.displayLabel))
         .accessibilityValue(Text(sidebarStatus(up)))
         .accessibilityHint(Text(T("upstream.help", up.displayLabel)))
