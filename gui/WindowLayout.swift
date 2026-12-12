@@ -15,6 +15,9 @@ enum WindowLayout {
     /// 仍保留的顶部布局间距，让详情卡片顶边与侧栏首行对齐。
     static let minimumDetailTopInset: CGFloat = -18
 
+    /// 2026-12-12 用户令：内容不再压进窗口圆角区。实测「备忘录」窗口 1280×846pt，
+    /// 其内容从窗口顶 92pt 才开始（上面是工具栏区），窗口 17pt 圆角完全落在工具栏区里。
+    /// 这里取 safeAreaTop - 18（safeAreaTop 实测 64 → 顶距 46pt），与侧栏首行同高。
     static func detailTopInset(safeAreaTop: CGFloat) -> CGFloat {
         safeAreaTop - 18
     }

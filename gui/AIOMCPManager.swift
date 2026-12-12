@@ -520,10 +520,10 @@ func clockText(_ epoch: Double) -> String {
     return clockFormatter.string(from: Date(timeIntervalSince1970: epoch))
 }
 
+/// 2026-12-12 用户令：耗时统一用毫秒，避免 s/ms 混排导致右边缘参差。
 func durationText(_ ms: Double?) -> String {
     guard let ms else { return "—" }
-    if ms < 1000 { return "\(Int(ms.rounded())) ms" }
-    return String(format: "%.2f s", ms / 1000)
+    return "\(Int(ms.rounded())) ms"
 }
 
 // MARK: - 统一卡片层级
@@ -532,11 +532,56 @@ func durationText(_ ms: Double?) -> String {
 /// （与矢量标 AIOMMark.barColor 同源）。仅用于可交互控件；展示性蓝与功能绿/黄/红不动。
 enum Brand {
     static let blue = Color(red: 0.353, green: 0.784, blue: 0.980)
+
+    /// 卡片底色 = 侧栏玻璃同色（2026-12-12 用户令）。浅色取实测侧栏 #E4E3E2，
+    /// 深色取对应的中性灰；这是固定色，不随桌面壁纸变化（玻璃侧栏会变）。
+    static let cardFill: Color = {
+        let light = NSColor(srgbRed: 0xE4 / 255.0, green: 0xE3 / 255.0, blue: 0xE2 / 255.0, alpha: 1)
+        let dark = NSColor(srgbRed: 0.235, green: 0.235, blue: 0.243, alpha: 1)
+        let dynamic = NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+        }
+        return Color(nsColor: dynamic)
+    }()
 }
 
 /// 界面动画统一速度（2026-12-06 用户令）：全部内容动画按 0.9× 播放，
 /// 时长 = 原时长 ÷ 0.9；曲线、关键帧、触发条件与相对时间节点保持原样。
 /// 窗口全屏/最小化切换不走这里（另有 150–250ms 的位移自适应规则）。
+/// 侧栏「删除 MCP 条目」：只改在役 upstreams.json（不动上游进程），删前把原文件备份到 ~/.Trash。
+enum UpstreamConfigStore {
+    static var configURL: URL {
+        URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(".config/aisandbox/aio-mcp/upstreams.json")
+    }
+
+    /// 返回备份文件路径；失败抛出可读错误。
+    static func deleteEntry(name: String) throws -> String {
+        let url = configURL
+        let data = try Data(contentsOf: url)
+        guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = root["upstreams"] as? [[String: Any]] else {
+            throw NSError(domain: "aio.config", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "配置结构不符合预期"])
+        }
+        let kept = list.filter { ($0["name"] as? String) != name }
+        guard kept.count < list.count else {
+            throw NSError(domain: "aio.config", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "未找到条目 \(name)"])
+        }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let trash = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".Trash")
+        try? FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        let backup = trash.appendingPathComponent("upstreams.json.\(stamp).bak")
+        try data.write(to: backup)
+        root["upstreams"] = kept
+        let out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+        try out.write(to: url, options: .atomic)
+        return backup.path
+    }
+}
+
+
 enum Motion {
     static let speed: Double = 0.9
 
@@ -557,9 +602,9 @@ enum Radii {
     static let gutter: CGFloat = 8
     /// 卡片圆角与窗口同心：外层 26 减去内容内距 12，得到 14；
     /// 之前差 4pt，窗口圆角与首张卡片圆角看起来不贴合。
-    static let card: CGFloat = 14
+    static let card: CGFloat = 8
     /// 统计小卡（首页三张与上游详情三张）统一圆角：两页同款，不再 18/16 各写各的。
-    static let statTile: CGFloat = 16
+    static let statTile: CGFloat = 8
 }
 
 /// 侧栏横向网格（x 相对侧栏列左边缘，单位 pt）。
@@ -578,14 +623,35 @@ private enum SidebarGrid {
     static let dockTextInset: CGFloat = dockColumnCenter - IDEIconStyle.squareDisplaySize / 2
 }
 
+/// 侧栏底色：macOS 27 SDK 的系统侧栏材质（NSVisualEffectView .sidebar + behindWindow）。
+/// 与「备忘录」侧栏同源——同一材质、同一混合方式，颜色随桌面自动一致，不写死任何色值。
+/// 选中强调色不在这里，见 sidebarUpstreamRow 的 unemphasized 选中底色。
+private struct SidebarGlassBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+        // 与系统侧栏一致：跟随窗口是否 key，失焦时材质略微收敛。
+        view.state = .followsWindowActiveState
+        view.isEmphasized = false
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+    }
+}
+
 /// 内层元素：不再叠 glass/material，改用主题感知的浅填充 + 细描边，避免阴影层层叠加。
 private struct SoftTileModifier: ViewModifier {
     var radius: CGFloat
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content
-            .background(shape.fill(Color.primary.opacity(0.045)))
-            .overlay(shape.strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5))
+            // 2026-12-12 用户令：卡片底色 = 侧栏色；页面与其它保持原色号。
+            .background(shape.fill(Brand.cardFill))
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
     }
 }
 
@@ -597,13 +663,33 @@ private struct GlassCardModifier: ViewModifier {
         // 用户明确：卡片不用 Liquid Glass（大面积材质缩放掉帧、白底上与背景分不清）。
         // 改用轻量半透明填充 + 细描边；玻璃只保留在分段控件与按钮上。
         content
-            .background(shape.fill(Color.primary.opacity(0.06)))
+            // 2026-12-12 用户令：卡片改用与侧栏完全相同的玻璃材质（同一 NSVisualEffectView），
+            // 固定色永远差 1–3 阶；同材质才能同色。
+            .background(SidebarGlassBackground().clipShape(shape))
             .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
             .clipShape(shape)
     }
 }
 
+/// 外层卡片（同心版）：用 SwiftUI 原生 ConcentricRectangle，圆角由所在容器自动计算，
+/// 不再写死数值。2026-12-12 用户令：顶部标题卡按苹果同心口径（内圆角 = 容器圆角 − 间距）。
+private struct ConcentricCardModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        // 2026-12-12 用户令：内容退回工具栏下方（顶距 46pt），卡片不再位于窗口圆角区，
+        // 同心值必然算成 0；按 WWDC25-356 的兜底口径统一取 8pt，四角一致、不再有"没对齐"感。
+        let shape = ConcentricRectangle(corners: .concentric(minimum: 8), isUniform: true)
+        return content
+            // 2026-12-12 用户令：标题卡与其它卡片同用侧栏玻璃材质。
+            .background(SidebarGlassBackground().clipShape(shape))
+            .overlay(shape.stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
+            .clipShape(shape)
+    }
+}
+
 private extension View {
+    func concentricCard() -> some View {
+        modifier(ConcentricCardModifier())
+    }
     func softTile(_ radius: CGFloat) -> some View {
         modifier(SoftTileModifier(radius: radius))
     }
@@ -908,6 +994,9 @@ private struct IDEIcon: View {
     var size: CGFloat = 22
     /// 表格行内关闭 tooltip（每行一个跟踪区会拖慢整表重排）。
     var showsHelp: Bool = true
+    /// 2026-12-12：表格里图标必须严格占满槽位（1:1），否则按品牌 scale 放大后会
+    /// 对称溢出 16pt 槽，导致各行左缘/高度不一致（实测 514/515、20/18）。
+    var fitSlot: Bool = false
 
     /// 全部品牌/兜底 PNG 只加载一次；资源名与映射来自 IDEIconStyle 描述表。
     private static let pngs: [String: NSImage?] = Dictionary(
@@ -921,8 +1010,8 @@ private struct IDEIcon: View {
                 Image(nsImage: image)
                     .resizable().aspectRatio(contentMode: .fit)
                     // 几何唯一入口：按目标边长直接渲染位图，不再画小图后 scaleEffect 放大。
-                    .frame(width: IDEIconStyle.visualSize(key: key, slot: size),
-                           height: IDEIconStyle.visualSize(key: key, slot: size))
+                    .frame(width: fitSlot ? size : IDEIconStyle.visualSize(key: key, slot: size),
+                           height: fitSlot ? size : IDEIconStyle.visualSize(key: key, slot: size))
                     // 布局仍占原 size 槽位，放大只向槽内两侧均分溢出，不撑高侧栏行。
                     .frame(width: size, height: size)
                     .grayscale(online ? 0 : 1)
@@ -1329,6 +1418,30 @@ struct ContentView: View {
     @State private var clientCallsTick = 0
     @State private var logsScanSeq = 0
     @State private var selected: String? = HomeKey.id
+    /// 2026-12-12 用户令：侧栏支持右滑置顶、左滑删除 MCP 条目（照备忘录）。
+    @AppStorage("aio.pinnedUpstreams") private var pinnedRaw: String = ""
+    @State private var swipedRow: String?
+    @State private var pendingDelete: UpstreamInfo?
+    @State private var deleteNotice: String = ""
+    /// 2026-12-12 用户令：行偏移做成连续量，拖动过程中实时跟随，松手按速度吸附。
+    @State private var rowOffsets: [String: CGFloat] = [:]
+    /// 已删除的 MCP 条目：中枢还持有旧配置，必须本地先隐藏，否则删完行还在。
+    @State private var removedNames: Set<String> = []
+    /// 2026-12-12 用户令：妙控鼠标/触控板横向滑动适配。
+    @State private var scrollMonitor: Any?
+    @State private var rowFrames: [String: CGRect] = [:]
+    /// 关闭态下右滑累计量（触控板/妙控鼠标置顶判据）。
+    @State private var rightAccum: [String: CGFloat] = [:]
+    /// 每行的滚动收尾任务：妙控鼠标事件常常没有 phase，只能靠"停手"结算。
+    @State private var finalizeWork: [String: DispatchWorkItem] = [:]
+    /// 2026-12-12：一次横向手势锁定一个行——否则纵向滚动时列表在动，
+    /// 指针经过的每一行都会累计右滑量，收尾时被一起置顶。
+    @State private var swipeRow: String?
+    /// 收尾冷却：防止惯性事件在列表重排后又锁到另一行，造成一次手势连改多行。
+    @State private var swipeCooldownUntil: Date = .distantPast
+    /// 2026-12-12 实测：一次右滑之后鼠标还会继续送 0.4–0.5s 的尾巴事件。
+    /// 记下上一个滚动事件的时刻，用来区分「同一手势的尾巴」和「新手势」。
+    @State private var lastScrollAt: Date = .distantPast
     /// 侧栏上游选中高亮的滑动锚点：切换上游时高亮块与模式分段按钮同样做平滑位移。
     @Namespace private var sidebarSelection
     // 导航历史：返回键按用户实际访问来源回退（首页/上游详情/日志页），不做固定跳转。
@@ -1499,8 +1612,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .navigationSplitViewStyle(.balanced)
         }
         .id(i18n.lang)
-        .containerBackground(Color(nsColor: .windowBackgroundColor), for: .window)
-        .background(Color(nsColor: .windowBackgroundColor))
+        // 2026-12-12 用户令：根视图不再铺不透明底色，侧栏交给系统侧栏材质（27 SDK 液态玻璃），
+        // 与「备忘录」同源；详情列自己铺不透明底，避免桌面从内容区透出。
+        .containerBackground(.clear, for: .window)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("aio.window.root")
         .accessibilityLabel(Text(appDisplayName))
@@ -1521,8 +1635,12 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             refresh()
             refreshLogs()
             startTimers()
+            installScrollMonitor()
         }
-        .onDisappear { stopTimers() }
+        .onDisappear {
+            stopTimers()
+            if let m = scrollMonitor { NSEvent.removeMonitor(m); scrollMonitor = nil }
+        }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSizeBox.size = $0 }
         // 窗口尺寸变化期间（双击最大化动画、拖拽缩放）隐藏首页不参与每帧重排；
         // 尺寸停止变化 0.15 秒后恢复跟随。
@@ -1537,6 +1655,16 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             refresh()
         }
         .sheet(isPresented: $showAddMCP) { AddMCPSheet() }
+        // 2026-12-12 用户令：删除必须弹确认，确认后真的从 upstreams.json 移除该 MCP 条目。
+        .alert("删除 MCP 条目？", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } }
+        )) {
+            Button("删除", role: .destructive) { performDelete() }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: {
+            Text("将从在役 upstreams.json 移除「\(pendingDelete?.displayLabel ?? "")」。原文件会先备份到 ~/.Trash，中枢重载后该上游不再启动。")
+        }
     }
 
     /// 侧栏底部「下游客户端」：标题行 + 一张底框卡片。卡片内一排 IDE 图标（6 等格，只占前几格），
@@ -1640,8 +1768,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 // 卡片左右边与上方 MCP 列表行同宽（同走侧栏 12pt 内距），圆角 14 与窗口同心。
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                // 2026-12-12 用户令：侧栏内圆角统一 8pt（原 14）。
                 .background(Color.primary.opacity(0.07),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
         .padding(.vertical, 2)
@@ -1731,7 +1860,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 .accessibilityValue(Text(health.title))
                 .accessibilityHint(Text(health.helpText))
             }
-            .padding(.top, 4)
+            // 2026-12-12 用户令：侧栏标题行中心对齐右侧标题卡中心（77.75pt），实测差 5.5pt。
+            .padding(.top, 9.5)
             .padding(.leading, 8)
 
             // 上游标题固定在滚动区外：下方的上游行滚动时，标题与「+」不跟着移动。
@@ -1762,17 +1892,30 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                      + SidebarGrid.iconSlot + SidebarGrid.textGap)
             // 右边距 -4：侧栏自身已有 12pt 内边距，抵消后「+」右缘距分隔线 8pt（同备忘录）。
             .padding(.trailing, -4)
-            .padding(.top, 6)
+            // 2026-12-12 用户令：Upstreams 行顶边对齐右侧统计卡顶边（122.5pt），实测差 1.5pt。
+            .padding(.top, 7.5)
+
+            if !deleteNotice.isEmpty {
+                Text(deleteNotice)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .padding(.horizontal, 8)
+                    .task(id: deleteNotice) {
+                        try? await Task.sleep(nanoseconds: 4_000_000_000)
+                        if !Task.isCancelled { deleteNotice = "" }
+                    }
+            }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    // 按名称字母序排列（中文按系统本地化顺序），与官方客户端的排序一致。
-                    ForEach((status?.upstreams ?? []).sorted {
-                        $0.displayLabel.localizedStandardCompare($1.displayLabel) == .orderedAscending
-                    }) { up in
+                    // 置顶项按置顶顺序在前，其余按显示名升序（中文按系统本地化顺序）。
+                    ForEach(sortedUpstreams(status?.upstreams ?? [])) { up in
                         sidebarUpstreamRow(up)
                     }
                 }
+                // 2026-12-12 用户令：置顶时列表换位要连续动画（跳上去），不能瞬移。
+                .animation(Motion.spring(duration: 0.34, bounce: 0.16), value: pinnedRaw)
             }
             // 上游列表必须保留最小高度：下游 IDE 面板是同一 VStack 里固定在底部的兄弟节点，
             // 展开时它的增量高度会直接从 ScrollView 的份额里扣掉，尾部行（如第 8 项
@@ -1797,8 +1940,13 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             }
         }
         .padding(12)
-        // 侧栏改成不透明底色：避免系统 vibrancy 在分屏下持续重算模糊。
-        .background(Color(nsColor: .windowBackgroundColor))
+        // 2026-12-12 用户令：侧栏底色改回系统侧栏材质（对齐「备忘录」），不再铺不透明白底。
+        // 窗口已是非不透明 + 容器底色清空，behindWindow 的液态玻璃才能取到桌面颜色。
+        .background {
+            // 2026-12-12 用户令：玻璃必须盖到标题栏区域，否则顶上 42pt 露出桌面，
+            // 整列看着是两截颜色（实测 y<84px 为桌面色、y>=84px 为材质色）。
+            SidebarGlassBackground().ignoresSafeArea(edges: .top)
+        }
         // 2026-12-07：只保留一颗返回钮，规格照系统「备忘录」的侧栏按钮实测值：
         // 直径 36pt、与红绿灯同一行（中心离窗口顶 25.75pt）、右缘距侧栏分隔线 8pt（与「+」对齐）。
         // 系统侧栏钮由 AppDelegate 从窗口 toolbar 摘除。
@@ -1823,7 +1971,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 15, weight: .semibold))
+                // 2026-12-12 用户反馈返回键偏小：实测箭头墨迹 7.5×13pt，而加号 12.5×12pt，
+                // 圆钮同为 36pt 但图标视觉重量差一档，字号 15 → 17 补齐。
+                .font(.system(size: 17, weight: .semibold))
                 .opacity(dimmed ? 0.35 : 1)
                 .frame(width: 36, height: 36)
                 .contentShape(Circle())
@@ -1993,14 +2143,194 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             }
         }
         .frame(minWidth: 800, maxWidth: .infinity)
+        // 2026-12-12 用户令：只有卡片用侧栏色，页面保持原来的窗口底色。
+        .background(Color(nsColor: .windowBackgroundColor))
+        // 2026-12-12：显式声明容器圆角 = 实测窗口圆角 17pt，ConcentricRectangle 才能算出 5pt。
+        .containerShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+    }
+
+    /// 结算一行：右滑累计够量 → 置顶；否则按当前偏移决定展开/收回。
+    private func finalizeRow(_ name: String, base: CGFloat) {
+        let rightAmount = rightAccum[name] ?? 0
+        rightAccum[name] = 0
+        let current = rowOffsets[name] ?? 0
+        swipeRow = nil
+        swipeCooldownUntil = Date().addingTimeInterval(0.35)
+        // 阈值 8：妙控鼠标单次右滑每帧 8–14pt，累计远大于此；合成事件单帧也能过。
+        if base >= -1, rightAmount > 8 {
+            withAnimation(Motion.spring(duration: 0.34, bounce: 0.16)) {
+                rowOffsets[name] = 0
+            }
+            togglePin(name)
+            return
+        }
+        let open = current < -46
+        withAnimation(Motion.spring(duration: 0.28, bounce: 0.12)) {
+            for key in rowOffsets.keys where key != name { rowOffsets[key] = 0 }
+            rowOffsets[name] = open ? -92 : 0
+        }
+        swipedRow = open ? name : nil
+    }
+
+    /// 安装横向滚动监听：妙控鼠标/触控板双指左右滑 = 展开或收回该行。
+    private func installScrollMonitor() {
+        guard scrollMonitor == nil else { return }
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            // 2026-12-12 实测（临时埋点，已删除）：妙控鼠标右滑给的是 dx>0 且 inv=Y，
+            // 说明 scrollingDeltaX 本身就是手指方向，不能再按 inv 反转（反转会把右滑判成左滑）。
+            let fingerDx = event.scrollingDeltaX
+            // 2026-12-12：判据加严——纵向滚动时的微小 deltaX 噪声不能过闸；
+            // 收尾冷却期内也一律忽略，避免惯性阶段连改多行。
+            // 2026-12-12 实测（临时埋点，已删除）：右滑后鼠标继续送 0.4–0.5s 尾巴，
+            // 而「停手 60ms 才结算」的计时器每来一个事件就被重新武装，置顶只能等尾巴走完，
+            // 用户看到的就是「动画卡半秒才出来」。两道改法：
+            // ① 新手势闸：上一次手势已结算后，间隔 <120ms 且不是 .began 的事件一律当作尾巴丢弃；
+            // ② 位移累计够量就当场置顶，不再等事件流结束。
+            let now = Date()
+            let sinceLast = now.timeIntervalSince(lastScrollAt)
+            lastScrollAt = now
+            if swipeRow == nil, sinceLast < 0.12, event.phase != .began { return event }
+            guard now > swipeCooldownUntil,
+                  abs(fingerDx) > 1.0,
+                  abs(fingerDx) > abs(event.scrollingDeltaY) * 1.2 else { return event }
+            guard let win = NSApp.keyWindow else { return event }
+            // NSEvent 是屏幕坐标（y 向上），SwiftUI .global 是窗口内左上原点（y 向下）。
+            let p = win.convertPoint(fromScreen: NSEvent.mouseLocation)
+            let pt = CGPoint(x: p.x, y: win.frame.height - p.y)
+            // 手势锁定：一旦开始就只作用于起始那一行，直到收尾。
+            let name: String
+            if let locked = swipeRow {
+                name = locked
+            } else if let hit = rowFrames.first(where: { $0.value.contains(pt) })?.key {
+                name = hit
+                swipeRow = hit
+            } else {
+                return event
+            }
+            let base = rowOffsets[name] ?? 0
+            // 2026-12-12：右滑允许 +28pt 实时跟随位移，否则置顶要等手势结束才有反馈，
+            // 看起来像"卡一下才动"。左滑仍限制在 -96。
+            let next = min(28, max(-96, base + fingerDx))
+            rowOffsets[name] = next
+            // 关闭态下向右（手指方向）滚动累计量：用于触控板/妙控鼠标右滑置顶。
+            if next >= -1, fingerDx > 0 {
+                let acc = (rightAccum[name] ?? 0) + fingerDx
+                rightAccum[name] = acc
+                // 够量即置顶（阈值 30pt≈指尖滑过 2–3 帧）：当场结算并上动画，
+                // 不再等「停手 60ms」，因此尾巴再长也不影响出动画的时刻。
+                if acc >= 30 {
+                    rightAccum[name] = 0
+                    finalizeWork[name]?.cancel()
+                    finalizeWork[name] = nil
+                    swipeRow = nil
+                    swipeCooldownUntil = now.addingTimeInterval(0.35)
+                    withAnimation(Motion.spring(duration: 0.34, bounce: 0.16)) {
+                        rowOffsets[name] = 0
+                    }
+                    togglePin(name)
+                    return nil
+                }
+            }
+            // 2026-12-12：惯性一开始就收尾——否则手指抬起后约 0.5s 的惯性事件
+            // 会不断重置计时器，动画要等惯性走完才出来（用户观感"卡半秒"）。
+            let ending = event.phase == .ended || event.phase == .cancelled
+                || !event.momentumPhase.isEmpty
+            if ending {
+                finalizeWork[name]?.cancel()
+                finalizeWork[name] = nil
+                finalizeRow(name, base: base)
+            } else {
+                // 妙控鼠标常常没有 phase：停手 120ms 后按累计量结算。
+                finalizeWork[name]?.cancel()
+                let work = DispatchWorkItem { finalizeRow(name, base: base) }
+                finalizeWork[name] = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
+            }
+            return nil
+        }
+    }
+
+    /// 置顶名列表（逗号分隔，顺序即置顶顺序）。
+    private var pinnedNames: [String] {
+        pinnedRaw.split(separator: ",").map(String.init).filter { !$0.isEmpty }
+    }
+
+    /// 右滑置顶 / 再滑取消置顶。
+    private func togglePin(_ name: String) {
+        var list = pinnedNames
+        if let i = list.firstIndex(of: name) { list.remove(at: i) } else { list.append(name) }
+        // 2026-12-12 用户令：置顶/取消置顶要和滑出用同一套动画，不能"去"和"回"两种手感。
+        withAnimation(Motion.spring(duration: 0.34, bounce: 0.16)) {
+            // 先收起本行的滑出态，避免带着偏移飞上去。
+            rowOffsets[name] = 0
+            swipedRow = nil
+            pinnedRaw = list.joined(separator: ",")
+        }
+    }
+
+    /// 置顶项在前（按置顶顺序），其余按显示名升序。
+    private func sortedUpstreams(_ all: [UpstreamInfo]) -> [UpstreamInfo] {
+        let all = all.filter { !removedNames.contains($0.name) }
+        let pins = pinnedNames
+        let head = pins.compactMap { n in all.first { $0.name == n } }
+        let rest = all.filter { !pins.contains($0.name) }
+            .sorted { $0.displayLabel.localizedStandardCompare($1.displayLabel) == .orderedAscending }
+        return head + rest
+    }
+
+    /// 左滑露出的圆形动作钮（备忘录样式）。
+    private func swipeCircle(symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.white)
+                .frame(width: 34, height: 34)
+                .background(Circle().fill(tint))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func performDelete() {
+        guard let up = pendingDelete else { return }
+        pendingDelete = nil
+        do {
+            let backup = try UpstreamConfigStore.deleteEntry(name: up.name)
+            deleteNotice = "已删除 \(up.displayLabel)；备份：\(backup)"
+            removedNames.insert(up.name)
+            rowOffsets[up.name] = 0
+            swipedRow = nil
+            refresh()
+        } catch {
+            deleteNotice = "删除失败：\(error.localizedDescription)"
+        }
     }
 
     private func sidebarUpstreamRow(_ up: UpstreamInfo) -> some View {
         let isSelected = selected == up.name
-        let shape = RoundedRectangle(cornerRadius: Radii.window - 8, style: .continuous)
-        return Button {
-            navigate(to: up.name)
-        } label: {
+        // 2026-12-12 用户令：选中胶囊圆角按「备忘录」侧栏实测值 8pt（连续圆角），
+        // 原来是 Radii.window - 8 = 18pt，在高 48pt 的行上退成了胶囊形。
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let offset = rowOffsets[up.name] ?? (swipedRow == up.name ? -92 : 0)
+        let revealed = offset < -8
+        let pinned = pinnedNames.contains(up.name)
+        return ZStack(alignment: .trailing) {
+            // 背后动作区：置顶（蓝）+ 删除（红），左滑后露出。
+            HStack(spacing: 10) {
+                swipeCircle(symbol: pinned ? "pin.slash.fill" : "pin.fill", tint: .blue) {
+                    togglePin(up.name)
+                    swipedRow = nil
+                }
+                .accessibilityLabel(Text(pinned ? "取消置顶" : "置顶"))
+                swipeCircle(symbol: "trash.fill", tint: .red) {
+                    pendingDelete = up
+                    swipedRow = nil
+                }
+                .accessibilityLabel(Text("删除 MCP 条目"))
+            }
+            .padding(.trailing, 10)
+            .opacity(min(1, max(0, -offset / 40)))
+            .allowsHitTesting(revealed)
+
             HStack(alignment: .center, spacing: 0) {
                 // 严格三槽对齐：绿点槽 16 → 图标槽 40 → 间距 8 → 文字；全部同一中心线。
                 Circle()
@@ -2018,10 +2348,17 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                     }
                 }
                 Spacer(minLength: 0)
+                if pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.trailing, 4)
+                }
                 if up.qlen + up.active > 0 {
                     Text("\(up.qlen + up.active)")
                         .font(.caption2)
                         .padding(.horizontal, 6).padding(.vertical, 2)
+                        // 2026-12-12 用户令：胶囊不是矩形，保持 Capsule 原形。
                         .background(Color.primary.opacity(0.06), in: Capsule())
                 }
             }
@@ -2030,24 +2367,77 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .background {
                 // 2026-12-07 用户令：去掉每一行的圆角底板（没有实际作用），恢复为只有选中行高亮。
                 // 选中行用纯色高亮，不再叠玻璃模糊：侧栏每秒随状态重算，模糊太贵。
+                // 2026-12-12 用户令：选中强调色照「备忘录」侧栏的失焦色（系统 unemphasized
+                // 选中底色），并且不随窗口是否 key 变化——聚焦、失焦都是同一块颜色。
                 if isSelected {
-                    shape.fill(Color.primary.opacity(0.09))
+                    shape.fill(Color(nsColor: .unemphasizedSelectedContentBackgroundColor))
                         .matchedGeometryEffect(id: "sidebar-selection", in: sidebarSelection)
                 }
             }
-            .overlay {
-                if isSelected {
-                    shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
-                }
-            }
+            // 2026-12-12：去掉选中行的 0.5pt 描边——「备忘录」的选中胶囊是纯填充，没有边框。
             .contentShape(shape)
-        }
-        .buttonStyle(.plain)
+            .onTapGesture { navigate(to: up.name) }
         .help(T("upstream.help", up.displayLabel))
         .accessibilityIdentifier("aio.sidebar.upstream.\(up.name)")
         .accessibilityLabel(Text(up.displayLabel))
         .accessibilityValue(Text(sidebarStatus(up)))
         .accessibilityHint(Text(T("upstream.help", up.displayLabel)))
+        // 左滑露出动作区；右滑直接置顶/取消置顶。
+        .background(GeometryReader { p in
+            Color.clear
+                .onAppear { rowFrames[up.name] = p.frame(in: .global) }
+                .onChange(of: p.frame(in: .global)) { _, new in rowFrames[up.name] = new }
+        })
+        .offset(x: offset)
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 16)
+                .onChanged { value in
+                    // 连续跟随：从左滑到右都能拖，clamp 在 0…-96 之间。
+                    let base: CGFloat = (swipedRow == up.name) ? -92 : 0
+                    let next = min(0, max(-96, base + value.translation.width))
+                    rowOffsets[up.name] = next
+                }
+                .onEnded { value in
+                    let predicted = value.predictedEndTranslation.width
+                    let wasOpen = (swipedRow == up.name)
+                    if wasOpen {
+                        // 已打开时向右滑 = 收回，不置顶（用户明确口径）。
+                        withAnimation(Motion.spring(duration: 0.28, bounce: 0.12)) {
+                            rowOffsets[up.name] = 0
+                        }
+                        swipedRow = nil
+                        return
+                    }
+                    let base: CGFloat = 0
+                    let end = base + value.translation.width
+                    // 2026-12-12 用户令：右滑置顶要能稳定触发——原来只在"预测终点>70"
+                    // 的快速甩动下才置顶，慢滑/触控板永远命中不了。改为位移>24 或预测>60。
+                    if end > 24 || predicted > 60 {
+                        withAnimation(Motion.spring(duration: 0.34, bounce: 0.16)) {
+                            rowOffsets[up.name] = 0
+                        }
+                        togglePin(up.name)
+                        return
+                    }
+                    let willOpen = predicted < -60 || end < -46
+                    if willOpen {
+                        // 2026-12-12 用户令：同一时刻只允许一行露出动作钮。
+                        withAnimation(Motion.spring(duration: 0.28, bounce: 0.12)) {
+                            for key in rowOffsets.keys where key != up.name {
+                                rowOffsets[key] = 0
+                            }
+                            rowOffsets[up.name] = -92
+                        }
+                        swipedRow = up.name
+                    } else {
+                        withAnimation(Motion.spring(duration: 0.28, bounce: 0.12)) {
+                            rowOffsets[up.name] = 0
+                        }
+                        swipedRow = nil
+                    }
+                }
+        )
+        }
     }
 
     /// 侧栏上游行的可读状态：工具数 · 模式 · 就绪/停用 · 排队与执行数。
@@ -2068,6 +2458,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .frame(width: width, height: 16)
+            // 2026-12-12 用户令：胶囊不是矩形，保持 Capsule 原形。
             .background(Color.primary.opacity(0.07), in: Capsule())
     }
 
@@ -2082,8 +2473,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 .font(.system(size: 14, weight: .medium))
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
+                // 2026-12-12 用户令：圆角统一 8pt（原 10）。
                 .background(Color.primary.opacity(0.06),
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(alignment: .leading) {
                     if i18n.lang == l {
                         Image(systemName: "checkmark")
@@ -3072,12 +3464,17 @@ struct HomeDashboard: View {
                 // 点「刷新」必须同时刷新调用表：原实现只走 refresh()，
                 // 「最近工具调用」要等 3 秒定时器才更新，用户点完看不到表格变化，
                 // 容易误判刷新无效。
+                // 2026-12-12 用户令：刷新动画按苹果口径——转圈跟随真实请求时长，
+                // 只保留"最短可见 0.35s"防闪烁 + 3s 硬超时，不再用 0.9s 固定截断。
+                let started = Date()
                 onRefreshLogs()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
                     finishRefresh(gen: gen)
                 }
                 onRefresh {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    let elapsed = Date().timeIntervalSince(started)
+                    let remain = max(0, 0.35 - elapsed)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + remain) {
                         finishRefresh(gen: gen)
                     }
                 }
@@ -3090,7 +3487,6 @@ struct HomeDashboard: View {
                             .progressViewStyle(.circular)
                             .controlSize(.small)
                             .tint(Color.white)
-                            .scaleEffect(0.85)
                         .transition(.opacity)
                     } else {
                         Image(systemName: "arrow.clockwise")
@@ -3114,9 +3510,11 @@ struct HomeDashboard: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        // 与上游详情头部共用 64pt 最小高度，避免 PID 行比状态行高一大截。
-        .frame(maxWidth: .infinity, minHeight: 64, alignment: .center)
-        .glassCard(Radii.card)
+        // 与上游详情头部共用 64pt 高度；2026-12-12 钉死上限——筛选后列表变短时
+        // 弹性高度会吸走空出来的空间，导致点 filter 整页跳动。
+        .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .center)
+        // 2026-12-12 用户令：顶部标题卡改用原生同心形状，圆角由容器自动算。
+        .concentricCard()
     }
 
     /// 结束本轮刷新：移除圆环即停转（TimelineView 随视图移除而停，无残留重绘）。
@@ -3235,6 +3633,8 @@ struct HomeDashboard: View {
                 Text(label + T("label_colon"))
                 Text(value).lineLimit(1).truncationMode(.middle)
             }
+            // 2026-12-12 用户令：筛选胶囊定宽，选中值长度变化时不再把整行推得左右跳。
+            .frame(width: 150, alignment: .leading)
             .font(.system(size: 12, weight: active ? .semibold : .medium))
             .foregroundStyle(active ? Color.white : Color.primary)
             .lineLimit(1)
@@ -3328,29 +3728,28 @@ struct HomeDashboard: View {
                 VStack(spacing: 6) {
                     // 表头与数据行共用同一组比例列。
                     HStack(spacing: cols.spacing) {
-                        // 六个列头统一「标题 + 冒号」；下游/上游列前留出与数据行
-                        // 图标同宽的透明槽，表头文字与数据文字严格同 x。
-                        Text(T("col.tool") + T("label_colon"))
+                        // 六个列头只用标题、不带冒号；下游/上游列用显式左内距（22/18）
+                        // 对齐数据行的文字起点，表头文字与数据文字严格同 x。
+                        Text(T("col.tool"))
                             .frame(width: cols.tool, alignment: .leading)
-                        HStack(spacing: 6) {
-                            Color.clear.frame(width: 16, height: 1)
-                            Text(T("col.client") + T("label_colon"))
-                            Spacer(minLength: 0)
-                        }
-                        .frame(width: cols.client, alignment: .leading)
-                        Text(T("col.result") + T("label_colon"))
-                            .frame(width: cols.result, alignment: .leading)
-                        Text(T("col.time") + T("label_colon"))
-                            .frame(width: cols.time, alignment: .leading)
-                        HStack(spacing: 4) {
-                            Color.clear.frame(width: 14, height: 1)
-                            Text(T("col.upstream") + T("label_colon"))
-                            Spacer(minLength: 0)
-                        }
-                        .frame(width: cols.upstream, alignment: .leading)
-                        Text(T("col.duration") + T("label_colon"))
-                            .frame(width: cols.duration, alignment: .leading)
+                        // 2026-12-12：表头文字用显式左内距对齐数据行（图标槽 16 + 间距 6 = 22），
+                        // 不再用 Color.clear 占位——占位在 HStack 里实测多顶出 24pt。
+                        Text(T("col.client"))
+                            .padding(.leading, 22)
+                            .frame(width: cols.client, alignment: .leading)
+                        Text(T("col.result"))
+                            .frame(width: cols.result, alignment: .trailing)
+                        Text(T("col.time"))
+                            .frame(width: cols.time, alignment: .trailing)
+                        Text(T("col.upstream"))
+                            .padding(.leading, 18)
+                            .frame(width: cols.upstream, alignment: .leading)
+                        Text(T("col.duration"))
+                            .frame(width: cols.duration, alignment: .trailing)
                     }
+                    // 2026-12-12：表头必须撑满并左对齐——原来没撑满，在居中的 VStack 里
+                    // 被整体右移，导致下游列比数据行偏 25.5pt（AX 实测）。
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, cols.horizontalPadding)
@@ -3370,6 +3769,8 @@ struct HomeDashboard: View {
                                 }
                                 .padding(.bottom, 8)
                             }
+                            // 2026-12-12 用户令：列表吃掉卡片剩余高度，不再在卡片底部留大片空白。
+                            .frame(maxHeight: .infinity)
                             .scrollIndicators(.hidden)
                             // 滚动期间冻结轮询落地，停下的下一个 tick 再补。
                             .onScrollPhaseChange { _, phase in
@@ -3511,7 +3912,7 @@ struct HomeDashboard: View {
                 let iconKey = c.clientName.flatMap { ideKey($0) } ?? "unknown"
                 IDEIcon(key: iconKey, label: clientLabel(c),
                         online: c.clientName != nil && clientOnline(c), size: 16,
-                        showsHelp: false)
+                        showsHelp: false, fitSlot: true)
                     .frame(width: 16, height: 16)
                 Text(clientLabel(c))
                     .font(.system(size: 11))
@@ -3525,12 +3926,13 @@ struct HomeDashboard: View {
             if callState(c) == .timeout, let ticket = c.ticket {
                 Button { fetchTaskResult(ticket) } label: {
                     Text(T("call.fetch_result"))
-                        .font(.system(size: 10, weight: .semibold))
-                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1).truncationMode(.tail)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.orange)
-                .frame(width: columns.result, alignment: .leading)
+                // 2026-12-12 用户令：结果列统一右对齐，超时行不能例外（原来 .leading）。
+                .frame(width: columns.result, alignment: .trailing)
                 .help(T("call.fetch_result_help", ticket))
                 .accessibilityIdentifier("aio.home.call.fetch.\(ticket)")
                 .accessibilityLabel(Text(T("call.fetch_result")))
@@ -3539,14 +3941,17 @@ struct HomeDashboard: View {
                 Text(callStateText(c))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(callStateColor(c))
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                    .frame(width: columns.result, alignment: .leading)
+                    // 2026-12-12 用户令：结果列不逐项缩放（同列字号必须一致），超宽一律截断。
+                    .lineLimit(1).truncationMode(.tail)
+                    // 结果列右对齐：OK/FAIL/TIMEOUT 宽度不同，右边缘对齐才齐整。
+                    .frame(width: columns.result, alignment: .trailing)
             }
             Text(clockText(c.epoch))
                 .font(.system(size: 11, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(Color.primary.opacity(0.72))
                 .lineLimit(1)
-                .frame(width: columns.time, alignment: .leading)
+                .frame(width: columns.time, alignment: .trailing)
             HStack(spacing: 4) {
                 UpstreamIcon(name: c.upstream ?? "native", size: 14)
                 Text(c.upstream ?? "native")
@@ -3557,9 +3962,11 @@ struct HomeDashboard: View {
             .frame(width: columns.upstream, alignment: .leading)
             Text(durationText(c.durationMs))
                 .font(.system(size: 11, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(Color.primary.opacity(0.72))
                 .lineLimit(1)
-                .frame(width: columns.duration, alignment: .leading)
+                // 数值列统一右对齐：位数变化时个位仍对齐。
+                .frame(width: columns.duration, alignment: .trailing)
         }
         .padding(.vertical, 5)
         .padding(.horizontal, columns.horizontalPadding)
@@ -3572,7 +3979,7 @@ struct HomeDashboard: View {
                 .allowsHitTesting(false)
         }
         .background(isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture { selectedCallId = c.id }
         .accessibilityElement(children: .contain)
@@ -3774,87 +4181,92 @@ struct UpstreamDetail: View {
 
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // 返回键/Home 键固定在 ContentView 侧栏顶部，此处不再自定义。
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: WindowLayout.sectionSpacing) {
-                        header
-                            .id("detail-top")
-                        liveStats
-                        controls
-                        ToolsCard(client: client, upstreamName: up.name, upstreamMode: up.mode,
-                                  upstreamMaxConcurrency: up.max_concurrency, tools: tools,
-                                  globalMax: globalMax, toolLimits: logScan.toolLimits,
-                                  windowActive: windowActive, onChanged: onChanged)
-                            .equatable()
+        // 2026-12-12 用户令：用 GeometryReader 取可视高度，供内容 VStack 的 minHeight 使用。
+        GeometryReader { geo in
+            VStack(alignment: .leading, spacing: 10) {
+                // 返回键/Home 键固定在 ContentView 侧栏顶部，此处不再自定义。
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: WindowLayout.sectionSpacing) {
+                            header
+                                .id("detail-top")
+                            liveStats
+                            controls
+                            ToolsCard(client: client, upstreamName: up.name, upstreamMode: up.mode,
+                                      upstreamMaxConcurrency: up.max_concurrency, tools: tools,
+                                      globalMax: globalMax, toolLimits: logScan.toolLimits,
+                                      windowActive: windowActive, onChanged: onChanged)
+                                .equatable()
+                                // 2026-12-12 用户令：工具卡不再撑满，按内容高度收回。
+
+                        }
+                        // 2026-12-12 用户令：内容按自然高度排版，工具卡收回到内容高度。
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 24)
-                }
-                .scrollIndicators(.hidden)
-                // 滚动期间冻结轮询落地（工具列表越长越明显），停下的下一个 tick 再补。
-                .onScrollPhaseChange { _, phase in
-                    RefreshGate.setScrolling(phase != .idle)
-                }
-                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, _ in
-                    RefreshGate.noteScrollActivity()
-                }
-                .onChange(of: up.name) { _, _ in
-                    proxy.scrollTo("detail-top", anchor: .top)
+                    .scrollIndicators(.hidden)
+                    // 滚动期间冻结轮询落地（工具列表越长越明显），停下的下一个 tick 再补。
+                    .onScrollPhaseChange { _, phase in
+                        RefreshGate.setScrolling(phase != .idle)
+                    }
+                    .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, _ in
+                        RefreshGate.noteScrollActivity()
+                    }
+                    .onChange(of: up.name) { _, _ in
+                        proxy.scrollTo("detail-top", anchor: .top)
+                    }
                 }
             }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            windowActive = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-            windowActive = false
-        }
-        .onAppear {
-            pageIdentity.begin(up.name)
-            sync(serverQueue)
-        }
-        .onChange(of: up.name) { _, newName in
-            pageIdentity.begin(newName)
-            sync(serverQueue)
-            editingName = false
-            nameFocused = false
-            displayNameOverride = nil
-            nameMessage = ""
-            enabledOverride = nil
-            enabledMessage = ""
-            awaitingOAuth = false
-        }
-        .onChange(of: up.displayLabel) { _, new in
-            if new == displayNameOverride { displayNameOverride = nil }
-        }
-        .onChange(of: up.enabled) { _, new in
-            if new == enabledOverride { enabledOverride = nil }
-        }
-        .onChange(of: oauth?.state) { _, newState in
-            // 授权回调完成后，服务端状态与 enabled 会刷新；结束等待并清理旧拒绝原因。
-            if newState == "authorized" || newState == "expiring" {
-                if awaitingOAuth { enabledMessage = "" }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+                windowActive = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+                windowActive = false
+            }
+            .onAppear {
+                pageIdentity.begin(up.name)
+                sync(serverQueue)
+            }
+            .onChange(of: up.name) { _, newName in
+                pageIdentity.begin(newName)
+                sync(serverQueue)
+                editingName = false
+                nameFocused = false
+                displayNameOverride = nil
+                nameMessage = ""
+                enabledOverride = nil
+                enabledMessage = ""
                 awaitingOAuth = false
-                onChanged()
-                // 回调会重启 stdio 上游；立即拉工具目录，避免开关已亮但工具仍是旧快照。
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { onChanged() }
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            // 从浏览器回到 app 就不再显示“等待”；即使取消授权，按钮也应恢复可点。
-            // 后台 2 秒状态轮询仍会在回调成功后自动刷新授权徽章与启用开关。
-            if awaitingOAuth {
-                awaitingOAuth = false
-                onChanged()
+            .onChange(of: up.displayLabel) { _, new in
+                if new == displayNameOverride { displayNameOverride = nil }
             }
-        }
-        // 服务端队列真值变化（任意一项）时跟随刷新本地输入框。
-        // 用 onChange 传入的 new 快照驱动，不依赖闭包里读到的 up。
-        .onChange(of: serverQueue) { _, newQueue in
-            syncQueueFieldsFromServer(newQueue)
+            .onChange(of: up.enabled) { _, new in
+                if new == enabledOverride { enabledOverride = nil }
+            }
+            .onChange(of: oauth?.state) { _, newState in
+                // 授权回调完成后，服务端状态与 enabled 会刷新；结束等待并清理旧拒绝原因。
+                if newState == "authorized" || newState == "expiring" {
+                    if awaitingOAuth { enabledMessage = "" }
+                    awaitingOAuth = false
+                    onChanged()
+                    // 回调会重启 stdio 上游；立即拉工具目录，避免开关已亮但工具仍是旧快照。
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { onChanged() }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                // 从浏览器回到 app 就不再显示“等待”；即使取消授权，按钮也应恢复可点。
+                // 后台 2 秒状态轮询仍会在回调成功后自动刷新授权徽章与启用开关。
+                if awaitingOAuth {
+                    awaitingOAuth = false
+                    onChanged()
+                }
+            }
+            // 服务端队列真值变化（任意一项）时跟随刷新本地输入框。
+            // 用 onChange 传入的 new 快照驱动，不依赖闭包里读到的 up。
+            .onChange(of: serverQueue) { _, newQueue in
+                syncQueueFieldsFromServer(newQueue)
+            }
         }
     }
 
@@ -4067,8 +4479,11 @@ struct UpstreamDetail: View {
         .padding(.vertical, 8)
         // 与首页 PID 头部一致：常规态最小高度 64，内容垂直居中。
         // 标题仍严格落在卡片垂直中心，不被侧栏高度差拉偏。
-        .frame(maxWidth: .infinity, minHeight: 64, alignment: .center)
-        .glassCard(Radii.card)
+        // 2026-12-12 用户令：改成固定高度——minHeight 是弹性尺寸，工具少的页面上
+        // 它会把剩余空间吸走（实测 kimi_cu_browser 涨到 273.5pt），只剩 tool 栏该长高。
+        .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .center)
+        // 2026-12-12 用户令：顶部标题卡改用原生同心形状，圆角由容器自动算。
+        .concentricCard()
     }
 
     private func cancelNameEdit() {
@@ -4647,7 +5062,7 @@ private struct AddMCPSheet: View {
             }
             .scrollIndicators(.hidden)
             .background(Color.primary.opacity(0.06),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .padding(20)
         .frame(width: 720, height: 560)
@@ -4821,7 +5236,8 @@ private struct GlassNumberField: View {
                         .accessibilityLabel(Text(label))
                         .accessibilityIdentifier(accessibilityID + ".input")
                 } else {
-                    Text(text)
+                    // 2026-12-12 用户令：禁用态只显示破折号，但不要整体变暗。
+                    Text(enabled ? text : "—")
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(Color.primary)
                         .monospacedDigit()
@@ -4884,14 +5300,16 @@ private struct GlassNumberField: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 46)
-        // 未编辑时是中性玻璃，不常驻蓝底；只有进入数字编辑才泛蓝提示焦点。
-        .background(editing ? Brand.blue.opacity(0.16) : Color.primary.opacity(0.07),
-                    in: .capsule)
+        // 2026-12-12 用户令：与右侧模式分段控件同款液态玻璃；编辑态带蓝色 tint 提示焦点。
+        .glassEffect(editing ? .regular.tint(Brand.blue).interactive()
+                             : .regular.interactive(),
+                     in: Capsule(style: .continuous))
         .overlay(Capsule().strokeBorder(editing ? Brand.blue.opacity(0.55)
                                                 : Color.primary.opacity(0.10),
                                         lineWidth: 0.5))
         .help(helpText ?? "")
-        .opacity(enabled ? 1 : 0.45)
+        // 2026-12-12 用户令：不再整体降透明度——用破折号表达不可编辑即可。
+        .opacity(1)
         .allowsHitTesting(enabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(accessibilityID)
@@ -5126,6 +5544,9 @@ private struct ToolsCard: View, Equatable {
         let isSelected = selectedToolName == t.name
         // 窗口或列表不在焦点时，选中行退回中性灰，不留常驻蓝底。
         let selectedActive = isSelected && windowActive
+        // 2026-12-12 用户令：行底色单独取变量，避免在 body 里写复杂三元把类型检查拖爆。
+        let rowFill: Color = selectedActive ? Color.accentColor.opacity(0.12) : Color.clear
+        let rowStroke: Color = selectedActive ? Color.accentColor.opacity(0.28) : Color.clear
         return VStack(alignment: .leading, spacing: 8) {
             // 第一行：工具名 + Limit + 开关。工具名通常很短，右侧留白正好放控件；
             // 描述移到第二行并占满整行宽度，不再被控件挤到截断。
@@ -5281,15 +5702,14 @@ private struct ToolsCard: View, Equatable {
         .padding(.vertical, 12)
         // 左右内距由 toolsCard 统一提供（14），行内不再叠加，保证开关与头部卡右缘同列。
         // 蓝底只在窗口聚焦且该行被鼠标选中时出现；失焦或仅悬停时是中性灰。
-        .background(selectedActive ? Color.accentColor.opacity(0.05)
-                    : Color.primary.opacity(0.04),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        // 2026-12-12 用户令：行内不再叠底色（会与卡片玻璃形成两层色）；
+        // 常态透明，只有"窗口聚焦 + 选中"时才上淡蓝。
+        .background(rowFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         // 2026-12-07：装饰性 Shape（描边/发丝线）默认参与命中测试，会盖住行内的按钮与开关，
         // 表现为点胶囊、开关、描述都没反应，只有整行点选有效。装饰层一律不接收事件。
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(selectedActive ? Color.accentColor.opacity(0.18)
-                              : Color.primary.opacity(0.07), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(rowStroke, lineWidth: 0.5)
                 .allowsHitTesting(false)
         )
         // 2026-12-07：行级 .contentShape + .onTapGesture 会把行内按钮/开关的点击全部截走
@@ -5447,7 +5867,7 @@ private struct ToolLimitPicker: View {
                         .background(n == current
                                     ? (controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55))
                                     : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("\(accessibilityID).option.\(n)")

@@ -114,7 +114,8 @@ class SidebarContractTests(unittest.TestCase):
         self.assertIn("w.styleMask.remove(.resizable)", app)
         self.assertIn("w.collectionBehavior.remove(.fullScreenPrimary)", app)
         self.assertIn("w.collectionBehavior.insert(.fullScreenNone)", app)
-        self.assertIn("w.standardWindowButton(.zoomButton)?.isHidden = true", app)
+        # 2026-12-12 用户令：三颗灯要齐，绿钮不再隐藏（窗口不可缩放，它是系统画出的禁用态）。
+        self.assertIn("w.standardWindowButton(.zoomButton)?.isHidden = false", app)
         # 双击标题栏「铺满/收回」不再挂监听（实现留着，纯几何用例仍在测）。
         self.assertIn("// installDoubleClickMonitor()", self.text)
 
@@ -175,8 +176,10 @@ class SidebarContractTests(unittest.TestCase):
         self.assertIn("NSWindow.didResizeNotification", self.text)
         self.assertIn("setMinimumConstraintsActive(!tiledNow, window: window)", self.text)
         app = (ROOT / "gui" / "AIOMCPManagerApp.swift").read_text(encoding="utf-8")
-        self.assertIn("w.isOpaque = true", app)
-        self.assertIn("w.backgroundColor = .windowBackgroundColor", app)
+        # 2026-12-12 用户令：窗口改回非不透明 + 清空底色，侧栏才能取到系统侧栏材质；
+        # 详情列自行铺不透明底。
+        self.assertIn("w.isOpaque = false", app)
+        self.assertIn("w.backgroundColor = .clear", app)
 
     def test_limit_picker_is_compact_and_uniform(self):
         self.assertIn(".frame(width: 92)", self.text)
@@ -250,12 +253,28 @@ class SidebarContractTests(unittest.TestCase):
 
     def test_call_table_header_and_rows_share_columns(self):
         self.assertIn("let ratios: [CGFloat] = [0.29, 0.22, 0.09, 0.10, 0.18, 0.12]", self.text)
-        # 列头统一「标题 + 冒号」，且与数据行共用同一组比例列。
-        self.assertIn('Text(T("col.result") + T("label_colon"))', self.text)
-        self.assertIn('Text(T("col.time") + T("label_colon"))', self.text)
-        self.assertIn(".frame(width: cols.result, alignment: .leading)", self.text)
-        self.assertIn(".frame(width: cols.time, alignment: .leading)", self.text)
+        # 2026-12-12 用户令：列头去掉「标题 + 冒号」，只留标题，与数据行同宽同向。
+        self.assertNotIn('T("col.result") + T("label_colon")', self.text)
+        self.assertNotIn('T("col.time") + T("label_colon")', self.text)
+        self.assertIn('Text(T("col.result"))', self.text)
+        self.assertIn('Text(T("col.time"))', self.text)
+        # 表头与数据行必须同向：结果/时间/耗时右对齐，工具/下游/上游左对齐。
+        self.assertEqual(self.text.count(".frame(width: cols.result, alignment: .trailing)"), 1)
+        self.assertEqual(self.text.count(".frame(width: cols.time, alignment: .trailing)"), 1)
+        # 结果列两个调用点（超时行的「取回」按钮 + 普通状态文字）都必须右对齐，
+        # 否则同一列只有超时行会左漂（2026-12-12 实测过的缺陷）。
+        self.assertEqual(self.text.count(".frame(width: columns.result, alignment: .trailing)"), 2)
+        self.assertNotIn(".frame(width: columns.result, alignment: .leading)", self.text)
+        self.assertEqual(self.text.count(".frame(width: columns.time, alignment: .trailing)"), 1)
         self.assertIn(".frame(width: columns.client, alignment: .leading)", self.text)
+        # 表头必须撑满并左对齐：否则在居中的 VStack 里整体右移，与数据行错位。
+        start = self.text.index("// 表头与数据行共用同一组比例列。")
+        end = self.text.index("Divider().opacity(0.25)", start)
+        self.assertIn(".frame(maxWidth: .infinity, alignment: .leading)", self.text[start:end])
+        # 结果列不逐项缩放：同列字号必须一致，超宽一律截断。
+        row_start = self.text.index("private func callRow(")
+        row_end = self.text.index("Text(clockText(", row_start)
+        self.assertNotIn("minimumScaleFactor", self.text[row_start:row_end])
 
     def test_ide_icon_keys_are_registered_and_bundled(self):
         source, descriptors, unknown = self.icon_descriptors()
@@ -343,7 +362,10 @@ class SidebarContractTests(unittest.TestCase):
         self.assertIn("NSWorkspace.shared.open(url)", self.text)
         self.assertIn("oauth?.state", self.text)
         self.assertIn("NSApplication.didBecomeActiveNotification", self.text)
-        self.assertIn("if awaitingOAuth {\n                awaitingOAuth = false\n                onChanged()\n            }", self.text)
+        # 只锁语义、不锁缩进：这段在 onReceive 里嵌套层级会随布局调整变化。
+        self.assertRegex(
+            self.text,
+            r"if awaitingOAuth \{\s*awaitingOAuth = false\s*onChanged\(\)\s*\}")
 
 
 if __name__ == "__main__":

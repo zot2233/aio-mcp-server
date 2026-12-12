@@ -172,9 +172,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.setContentSize(NSSize(width: 1100, height: 820))
             w.center()
         }
-        // 不透明窗口：半透明窗口在分屏/全屏动画时每帧都要整窗重合成，明显掉帧。
-        w.isOpaque = true
-        w.backgroundColor = .windowBackgroundColor
+        // 2026-12-12 用户令：窗口改回非不透明 + 清空底色，侧栏才能取到系统侧栏材质
+        //（27 SDK 液态玻璃，与「备忘录」同源）。窗口已固定尺寸、禁缩放/全屏，
+        // 早先「动画期整窗重合成掉帧」的前提不再成立；详情列自行铺不透明底。
+        w.isOpaque = false
+        w.backgroundColor = .clear
         w.titlebarAppearsTransparent = true
         // 全尺寸内容 + 透明标题栏：导航按钮在侧栏内；内容按安全区设置顶部边距。
         w.styleMask.insert(.fullSizeContentView)
@@ -191,7 +193,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.styleMask.remove(.resizable)
         w.collectionBehavior.remove(.fullScreenPrimary)
         w.collectionBehavior.insert(.fullScreenNone)
-        w.standardWindowButton(.zoomButton)?.isHidden = true
+        // 2026-12-12 用户令：三灯要齐。实测取消隐藏后系统确实会画出第三颗灯
+        //（窗口内 x110–137 / y18–45 px，28×28 px = 14×14 pt），但因窗口不可缩放，
+        // 它是 enabled=false 的灰色禁用态（最暗 #A4A4A7），不是绿色。
+        w.standardWindowButton(.zoomButton)?.isHidden = false
         // 2026-12-11 用户令：系统侧栏开关钮（号志「Hide Sidebar」）不许再出现。
         // 只摘 item 会在窗口重新成为 key 时被 SwiftUI 重插（实测会回来）；把整条 toolbar
         // 隐藏后实测多轮激活/失活都不再出现，也不影响内容布局对齐（侧栏与详情同幅上移）。
