@@ -4331,24 +4331,29 @@ struct UpstreamDetail: View {
 
     /// 2026-12-12 用户令：排队策略从独立卡并入上游标题行——28pt 高、只留数字，
     /// 功能与读写不变（仍然走 commitConcurrency / applyQueue，刷新后由 sync 回填）。
+    /// 2026-12-12 用户令：三个数字控件必须同一套外框（同宽同高同内距同箭头槽）。
+    /// 宽度取「60 s ＋ 上下箭头」能完整容纳的安全值：值槽 30 + 间距 4×2 + 单位 8
+    /// + 箭头槽 18 + 左右内距 8×2 = 88。三个字段共用这一个常量，禁各自写死。
+    private let policyFieldWidth: CGFloat = 88
+
     private var policyInline: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             GlassNumberField(label: "", text: $concurrency,
                              minValue: 1, maxValue: max(1, globalMax ?? 8),
                              enabled: mode == "limit",
                              onCommit: { self.commitConcurrency() },
-                             accessibilityID: "aio.detail.\(up.name).concurrency")
-                .frame(width: 88, height: 28)
+                             accessibilityID: "aio.detail.\(up.name).concurrency",
+                             fixedWidth: policyFieldWidth)
             GlassNumberField(label: "", text: $timeout,
                              minValue: 1, maxValue: 3600, unit: "s",
                              onCommit: { self.applyQueue(changed: [.timeout]) },
-                             accessibilityID: "aio.detail.\(up.name).timeout")
-                .frame(width: 96, height: 28)
+                             accessibilityID: "aio.detail.\(up.name).timeout",
+                             fixedWidth: policyFieldWidth)
             GlassNumberField(label: "", text: $priority,
                              minValue: PriorityScale.minValue, maxValue: PriorityScale.maxValue,
                              onCommit: { self.applyQueue(changed: [.priority]) },
-                             accessibilityID: "aio.detail.\(up.name).priority")
-                .frame(width: 88, height: 28)
+                             accessibilityID: "aio.detail.\(up.name).priority",
+                             fixedWidth: policyFieldWidth)
             GlassSegmented(labels: [T("policy.off"), T("policy.fifo"), T("policy.limit")],
                            tags: ["off", "fifo", "limit"], selection: $mode,
                            onCommit: { applyQueue(mode: $0) },
@@ -5284,6 +5289,8 @@ private struct GlassNumberField: View {
     var enabled: Bool = true
     var onCommit: (() -> Void)? = nil
     var accessibilityID: String = ""
+    /// 2026-12-12 用户令：三个数字控件外框必须完全一致，宽度由调用方钉死。
+    var fixedWidth: CGFloat? = nil
     @State private var editing = false
     @State private var draft = ""
     @State private var selection: TextSelection? = nil
@@ -5292,7 +5299,8 @@ private struct GlassNumberField: View {
     private var intValue: Int { Int(text) ?? minValue }
 
     var body: some View {
-        HStack(spacing: 6) {
+        // 2026-12-12：为把外框压到 88pt 而统一收紧内距（三个字段共用同一套，口径一致）。
+        HStack(spacing: 4) {
             // 2026-12-12：标签为空时不要再画那个冒号——它白占 14pt，还会在标签行里
             // 露出一个孤零零的「：」。标题行并入后正是靠这里省出宽度。
             if !label.isEmpty {
@@ -5330,7 +5338,8 @@ private struct GlassNumberField: View {
             }
             // 固定数字槽：三位数（含 3600 四位）+ 光标不挤不裁；两态同宽同位置。
             // 点击热区覆盖整个 40×20 槽，而不是只包住数字字形。
-            .frame(width: 40, height: 20, alignment: .trailing)
+            // 2026-12-12 用户令：禁用态破折号要居中，可用态数字仍右对齐。
+            .frame(width: 30, height: 20, alignment: enabled ? .trailing : .center)
             .contentShape(Rectangle())
             .onTapGesture { if enabled && !editing { beginEdit() } }
             if let unit {
@@ -5339,11 +5348,14 @@ private struct GlassNumberField: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 8, alignment: .leading)
             }
+            // 2026-12-12：钉死宽度后留出弹性间隔，箭头永远贴右缘——
+            // 否则宽出来的部分会被居中分配，三个控件的箭头位置会各不相同。
+            Spacer(minLength: 0)
             if enabled {
                 if editing {
                     Button { commit() } label: {
                         Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
-                            .frame(width: 20, height: 30)
+                            .frame(width: 18, height: 30)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -5354,14 +5366,14 @@ private struct GlassNumberField: View {
                     VStack(spacing: 2) {
                         Button { step(1) } label: {
                             Image(systemName: "chevron.up").font(.system(size: 11, weight: .bold))
-                                .frame(width: 20, height: 14)
+                                .frame(width: 18, height: 14)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityIdentifier(accessibilityID + ".inc")
                         .accessibilityLabel(Text(T("a11y.increase") + " " + label))
                         Button { step(-1) } label: {
                             Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold))
-                                .frame(width: 20, height: 14)
+                                .frame(width: 18, height: 14)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityIdentifier(accessibilityID + ".dec")
@@ -5372,11 +5384,11 @@ private struct GlassNumberField: View {
                 }
             } else {
                 // 保留数字槽右侧宽度，避免模式切换时后续控件左右跳动。
-                Color.clear.frame(width: 20, height: 30)
+                Color.clear.frame(width: 18, height: 30)
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 46)
+        .padding(.horizontal, 8)
+        .frame(width: fixedWidth, height: 46)
         // 2026-12-12 用户令：与右侧模式分段控件同款液态玻璃；编辑态带蓝色 tint 提示焦点。
         .glassEffect(editing ? .regular.tint(Brand.blue).interactive()
                              : .regular.interactive(),

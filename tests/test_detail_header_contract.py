@@ -41,6 +41,16 @@ class DetailHeaderLayoutContractTest(unittest.TestCase):
         # 独立的排队策略卡已删除（标题文案不再被使用）。
         self.assertNotIn('Text(T("policy.title"))', SRC)
 
+    def test_policy_fields_share_one_frame(self):
+        """三个数字控件必须共用同一外框常量；禁各自写死宽度（曾出现 88/96/88）。"""
+        src = (ROOT / "gui" / "AIOMCPManager.swift").read_text(encoding="utf-8")
+        self.assertIn("private let policyFieldWidth: CGFloat = 88", src)
+        self.assertEqual(src.count("fixedWidth: policyFieldWidth"), 3)
+        for leftover in ("fixedWidth: 100", "fixedWidth: 96", "fixedWidth: 88"):
+            self.assertNotIn(leftover, src)
+        # 外框只由 fixedWidth 决定，且高度全等。
+        self.assertIn(".frame(width: fixedWidth, height: 46)", src)
+
     def test_segmented_hit_test_uses_real_geometry_and_no_double_animation(self):
         """分段拖动命中必须扣掉内距与段间距；拖动期间不得叠第二层动画。"""
         src = (ROOT / "gui" / "AIOMCPManager.swift").read_text(encoding="utf-8")
