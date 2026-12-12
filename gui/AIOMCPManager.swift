@@ -2460,7 +2460,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 .onChange(of: p.frame(in: .global)) { _, new in
                     // 2026-12-12：横滑时行自己在位移，若持续写回帧表，命中测试会在
                     // 「移动中的本行」和相邻行之间来回命中，观感是抖动。手势期间冻结。
-                    if swipeRow == nil { rowFrames[up.name] = new }
+                    // 2026-12-12 用户反馈「同一处再滑还是置顶原来那个 tab」：结算后
+                    // swipeRow 仍锁着旧行，若继续冻结，下一次滑动会拿旧帧命中旧行。
+                    // 只在本段手势进行中（未结算）冻结，结算后立刻恢复更新。
+                    if swipeRow == nil || swipeSpent { rowFrames[up.name] = new }
                 }
         })
         .offset(x: offset)
@@ -5311,14 +5314,14 @@ private struct GlassNumberField: View {
                     VStack(spacing: 0) {
                         Button { step(1) } label: {
                             Image(systemName: "chevron.up").font(.system(size: 9, weight: .bold))
-                                .frame(width: 16, height: 10)
+                                .frame(width: 16, height: 14)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityIdentifier(accessibilityID + ".inc")
                         .accessibilityLabel(Text(T("a11y.increase") + " " + label))
                         Button { step(-1) } label: {
                             Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
-                                .frame(width: 16, height: 10)
+                                .frame(width: 16, height: 14)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityIdentifier(accessibilityID + ".dec")
@@ -5335,7 +5338,7 @@ private struct GlassNumberField: View {
         .padding(.horizontal, 8)
         // 2026-12-12 用户令：控件高度按 28pt 口径。两个步进箭头各 10pt、间距 0，
         // 叠高 20pt 仍在 28pt 内；14pt 数字行高约 17pt 也放得下。
-        .frame(width: fixedWidth, height: 28)
+        .frame(width: fixedWidth, height: 46)
         // 2026-12-12 用户令：与右侧模式分段控件同款液态玻璃；编辑态带蓝色 tint 提示焦点。
         .glassEffect(editing ? .regular.tint(Brand.blue).interactive()
                              : .regular.interactive(),

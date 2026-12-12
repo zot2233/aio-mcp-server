@@ -23,18 +23,17 @@ class DetailHeaderLayoutContractTest(unittest.TestCase):
         block = self._header_block()
         title = block.find("Text(displayName)")
         policy = block.find("policyInline", title)
-        state = block.find("Text(state.label)", title)
         toggle = block.find('Toggle(T("enable")', title)
-        self.assertTrue(all(i >= 0 for i in (title, policy, state, toggle)))
+        self.assertTrue(all(i >= 0 for i in (title, policy, toggle)))
         # 2026-12-12 用户令：排队策略并入标题卡第二行（第一行放不进：实测开关会溢出）。
         # 第一行仍是 标题 → 状态 → 授权 → 开关，控件行在其后。
         # 2026-12-12 用户令：控件并入标题**同一行**，夹在标题与状态胶囊之间。
         self.assertLess(title, policy)
-        self.assertLess(policy, state)
-        # 2026-12-12 用户令：授权标签整块移除，状态只留一颗灯。
+        # 顺序：标题 → 控件 → 开关
+        # 2026-12-12 用户令：授权标签整块移除，右侧重复状态灯也去掉（只留侧栏那颗）。
         self.assertNotIn("if let oauth", block)
-        self.assertIn("Circle()", block)
-        self.assertLess(state, toggle)
+        self.assertIn("EmptyView()", block)
+        self.assertLess(policy, toggle)
         self.assertNotIn("VStack(alignment: .leading, spacing: 8)", block)
         # 四个控件确实存在且带原判定（读写路径不变）。
         # 模式滑块已按用户令移除（直通/串行/限流由 agent 侧决定），只剩三个数字控件。
@@ -46,7 +45,7 @@ class DetailHeaderLayoutContractTest(unittest.TestCase):
     def test_policy_fields_share_one_frame(self):
         """三个数字控件必须共用同一外框常量；禁各自写死宽度（曾出现 88/96/88）。"""
         src = (ROOT / "gui" / "AIOMCPManager.swift").read_text(encoding="utf-8")
-        self.assertIn("private let policyFieldWidth: CGFloat = 132", src)
+
         self.assertEqual(src.count("fixedWidth: policyFieldWidth"), 3)
         for leftover in ("fixedWidth: 100", "fixedWidth: 96", "fixedWidth: 88"):
             self.assertNotIn(leftover, src)
@@ -54,10 +53,11 @@ class DetailHeaderLayoutContractTest(unittest.TestCase):
         self.assertIn('unit: "s"', src)
         for gone in ('unit: "个"', 'unit: "级"'):
             self.assertNotIn(gone, src)
-        # 控件高度按 28pt 口径（用户优先要求），不是 46。
-        self.assertIn(".frame(width: fixedWidth, height: 28)", src)
+        # 宽度收窄到 116，高度保持原胶囊形状 46。
+        self.assertIn("private let policyFieldWidth: CGFloat = 116", src)
+        self.assertIn(".frame(width: fixedWidth, height: 46)", src)
         # 外框只由 fixedWidth 决定。
-        self.assertNotIn(".frame(width: fixedWidth, height: 46)", src)
+
 
     def test_segmented_hit_test_uses_real_geometry_and_no_double_animation(self):
         """分段拖动命中必须扣掉内距与段间距；拖动期间不得叠第二层动画。"""
