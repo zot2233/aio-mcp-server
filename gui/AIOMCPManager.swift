@@ -673,7 +673,9 @@ private struct GlassCardModifier: ViewModifier {
                     SidebarGlassBackground()
                     // 2026-12-12 用户反馈「透过度太高」：纱层 0.55 → 0.86，
                     // 卡片基本回到页面底色，只留一层极轻的材质透光。
-                    Color(nsColor: .windowBackgroundColor).opacity(0.86)
+                    // 2026-12-12 实测：0.86 时卡片仍比页面亮约 20 级、暖冷仍可辨。
+                    // 收到 0.94，卡片基本等于页面底色，只留一丝材质感。
+                    Color(nsColor: .windowBackgroundColor).opacity(0.94)
                 }
                 .clipShape(shape)
             }
@@ -695,7 +697,7 @@ private struct ConcentricCardModifier: ViewModifier {
                 ZStack {
                     SidebarGlassBackground()
                     // 2026-12-12 用户反馈「透过度太高」：纱层 0.55 → 0.86（两处修饰器同口径）。
-                    Color(nsColor: .windowBackgroundColor).opacity(0.86)
+                    Color(nsColor: .windowBackgroundColor).opacity(0.94)
                 }
                 .clipShape(shape)
             }
