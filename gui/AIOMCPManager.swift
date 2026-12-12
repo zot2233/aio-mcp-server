@@ -2449,9 +2449,14 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .contentShape(shape)
             .onTapGesture { navigate(to: up.name) }
         // 2026-12-12 用户令：去掉侧栏行的「查看 X 详情」提示气泡（悬停会挡行）。
+        // 2026-12-12 实测：identifier 会同时落到行的图标与 4 个文字子节点上，
+        // 自动化看到「多个同名 target」直接拒绝点击。先 children:.ignore 把子节点并入
+        // 行容器，让这一行成为唯一拥有该 identifier 的可点元素，再挂按钮语义。
+        // 2026-12-12 实测结论：.ignore 与 .combine 都会让 identifier 从 AX 文本树里
+        // 彻底消失（dups=0），而不加 accessibilityElement 时它落在 5 个子节点上
+        // （CUA 守卫判「非唯一 target」）。本桥没有第三种配置，故保持默认，
+        // 只保留按钮语义供读屏使用。
         .accessibilityIdentifier("aio.sidebar.upstream.\(up.name)")
-        // 2026-12-12：侧栏行在 AX 里只暴露 Image/StaticText，自动化（CUA/AXPress）判定
-        // 「没有 enabled target」而点不动。补上按钮语义与动作，读屏与自动化都能点。
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { navigate(to: up.name) }
         .accessibilityLabel(Text(up.displayLabel))
