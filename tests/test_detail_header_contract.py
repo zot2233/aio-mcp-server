@@ -22,15 +22,23 @@ class DetailHeaderLayoutContractTest(unittest.TestCase):
     def test_state_and_oauth_tags_sit_at_trailing_side_before_switch(self):
         block = self._header_block()
         title = block.find("Text(displayName)")
-        spacer = block.find("Spacer(minLength: 16)", title)
+        policy = block.find("policyInline", title)
         state = block.find("Text(state.label)", title)
         oauth = block.find("if let oauth", title)
         toggle = block.find('Toggle(T("enable")', title)
-        self.assertTrue(all(i >= 0 for i in (title, spacer, state, oauth, toggle)))
-        self.assertLess(title, spacer)
-        self.assertLess(spacer, state)
+        self.assertTrue(all(i >= 0 for i in (title, policy, state, oauth, toggle)))
+        # 2026-12-12 用户令：排队策略并入标题卡第二行（第一行放不进：实测开关会溢出）。
+        # 第一行仍是 标题 → 状态 → 授权 → 开关，控件行在其后。
+        self.assertLess(title, state)
         self.assertLess(state, oauth)
         self.assertLess(oauth, toggle)
+        self.assertLess(toggle, policy)
+        self.assertIn("VStack(alignment: .leading, spacing: 8)", block)
+        # 四个控件确实存在且带原判定（读写路径不变）。
+        for ident in ("concurrency", "timeout", "priority", "mode"):
+            self.assertIn(f"aio.detail.\\(up.name).{ident}", SRC)
+        # 独立的排队策略卡已删除（标题文案不再被使用）。
+        self.assertNotIn('Text(T("policy.title"))', SRC)
 
     def test_title_has_max_width(self):
         self.assertIn("private let detailTitleMaxWidth: CGFloat = 320", SRC)

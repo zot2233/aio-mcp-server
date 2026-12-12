@@ -2434,7 +2434,11 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .background(GeometryReader { p in
             Color.clear
                 .onAppear { rowFrames[up.name] = p.frame(in: .global) }
-                .onChange(of: p.frame(in: .global)) { _, new in rowFrames[up.name] = new }
+                .onChange(of: p.frame(in: .global)) { _, new in
+                    // 2026-12-12：横滑时行自己在位移，若持续写回帧表，命中测试会在
+                    // 「移动中的本行」和相邻行之间来回命中，观感是抖动。手势期间冻结。
+                    if swipeRow == nil { rowFrames[up.name] = new }
+                }
         })
         .offset(x: offset)
         .highPriorityGesture(
@@ -3857,9 +3861,11 @@ struct HomeDashboard: View {
                             // 时 count 不变，但首行已换，仍需跟随。
                             .onChange(of: calls.first?.id) { _, _ in
                                 guard followNewest, let top = calls.first else { return }
-                                withAnimation(Motion.easeOut(0.18)) {
-                                    proxy.scrollTo(top.id, anchor: .top)
-                                }
+                                // 2026-12-12：原来这里套了 0.18s 动画，每次自动刷新插入新行
+                                // 都会把整列再滚一次——观感就是"抽搐"。停在最新端时 offset 本来
+                                // 就在 0，新行自然出现在顶部，无需再滚；真离开顶部时也直接归位，
+                                // 不要动画打断阅读。
+                                proxy.scrollTo(top.id, anchor: .top)
                             }
                         }
                     }
@@ -4323,11 +4329,44 @@ struct UpstreamDetail: View {
         }
     }
 
+    /// 2026-12-12 用户令：排队策略从独立卡并入上游标题行——28pt 高、只留数字，
+    /// 功能与读写不变（仍然走 commitConcurrency / applyQueue，刷新后由 sync 回填）。
+    private var policyInline: some View {
+        HStack(spacing: 8) {
+            GlassNumberField(label: "", text: $concurrency,
+                             minValue: 1, maxValue: max(1, globalMax ?? 8),
+                             enabled: mode == "limit",
+                             onCommit: { self.commitConcurrency() },
+                             accessibilityID: "aio.detail.\(up.name).concurrency")
+                .frame(width: 88, height: 28)
+            GlassNumberField(label: "", text: $timeout,
+                             minValue: 1, maxValue: 3600, unit: "s",
+                             onCommit: { self.applyQueue(changed: [.timeout]) },
+                             accessibilityID: "aio.detail.\(up.name).timeout")
+                .frame(width: 96, height: 28)
+            GlassNumberField(label: "", text: $priority,
+                             minValue: PriorityScale.minValue, maxValue: PriorityScale.maxValue,
+                             onCommit: { self.applyQueue(changed: [.priority]) },
+                             accessibilityID: "aio.detail.\(up.name).priority")
+                .frame(width: 88, height: 28)
+            GlassSegmented(labels: [T("policy.off"), T("policy.fifo"), T("policy.limit")],
+                           tags: ["off", "fifo", "limit"], selection: $mode,
+                           onCommit: { applyQueue(mode: $0) },
+                           accessibilityID: "aio.detail.\(up.name).mode")
+                .frame(width: 150, height: 28)
+        }
+        .fixedSize()
+    }
+
     /// 详情页标题的最大宽度：超出就单行截断。
     /// 长名字不能把状态胶囊、授权按钮和右侧开关挤出可视区。
     private let detailTitleMaxWidth: CGFloat = 320
 
     private var header: some View {
+        // 2026-12-12 用户令：排队策略并入标题卡。四个控件与标题/状态/授权/开关挤一行时，
+        // 实测开关右缘 1828 越过卡片内容右缘 1804（溢出）。改为本卡第二行放控件，
+        // 第一行只留标题与右侧状态，不溢出、不截断。
+        VStack(alignment: .leading, spacing: 8) {
         HStack(alignment: .center, spacing: 16) {
             // 与主界面 header 标题左缘对齐：主界面 logo 区实际视觉宽约 22pt（非 42）。
             Color.clear.frame(width: 22)
@@ -4528,13 +4567,16 @@ struct UpstreamDetail: View {
             // 与工具行开关同一内缩量：两者都往卡片内侧收 8pt，而不是贴边。
             .padding(.trailing, 8)
         }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            policyInline
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.vertical, 10)
         // 与首页 PID 头部一致：常规态最小高度 64，内容垂直居中。
-        // 标题仍严格落在卡片垂直中心，不被侧栏高度差拉偏。
-        // 2026-12-12 用户令：改成固定高度——minHeight 是弹性尺寸，工具少的页面上
-        // 它会把剩余空间吸走（实测 kimi_cu_browser 涨到 273.5pt），只剩 tool 栏该长高。
-        .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .center)
+        // 2026-12-12 用户令：两行结构后仍要钉住高度——上限只比第一行高一点点，
+        // 否则工具少的页面上它会把剩余空间吸走（实测曾涨到 273.5pt）。
+        .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 108, alignment: .center)
         // 2026-12-12 用户令：顶部标题卡改用原生同心形状，圆角由容器自动算。
         .concentricCard()
     }
@@ -4625,43 +4667,12 @@ struct UpstreamDetail: View {
     }
 
 
-    private var controls: some View {
+    /// 2026-12-12 用户令：排队策略那一整块删掉后，这张卡只剩 HTTP 复制行；
+    /// 没有 http 时返回空视图，不留空容器。
+    @ViewBuilder private var controls: some View {
+        if http != nil {
         VStack(alignment: .leading, spacing: 8) {
-            Text(T("policy.title")).font(.system(size: 15, weight: .semibold))
 
-            // 一行四控件：四个控件本身保持固有宽度，窗口变宽时增加的是控件之间的间距，
-            // 不再把剩余宽度灌进 off/fifo/limit 分段（避免三段被拉长、文字松散）。
-            // 最小窗口 1100 下：3×158 + 分段 226 + 3×12 最小间距 = 736，不换行不裁切。
-            HStack(spacing: 0) {
-                GlassNumberField(label: T("policy.concurrency_label"), text: $concurrency,
-                                 minValue: 1, maxValue: max(1, globalMax ?? 8),
-                                 enabled: mode == "limit",
-                                 onCommit: { self.commitConcurrency() },
-                                 accessibilityID: "aio.detail.\(up.name).concurrency")
-                    .frame(width: 158, height: 46)
-                Spacer(minLength: 12)
-                GlassNumberField(label: T("policy.timeout"), text: $timeout,
-                                 minValue: 1, maxValue: 3600, unit: "s",
-                                 onCommit: { self.applyQueue(changed: [.timeout]) },
-                                 accessibilityID: "aio.detail.\(up.name).timeout")
-                    .frame(width: 158, height: 46)
-                Spacer(minLength: 12)
-                GlassNumberField(label: T("policy.priority"), text: $priority,
-                                 minValue: PriorityScale.minValue, maxValue: PriorityScale.maxValue,
-                                 onCommit: { self.applyQueue(changed: [.priority]) },
-                                 accessibilityID: "aio.detail.\(up.name).priority")
-                    .frame(width: 158, height: 46)
-                Spacer(minLength: 12)
-                GlassSegmented(labels: [T("policy.off"), T("policy.fifo"), T("policy.limit")],
-                               tags: ["off", "fifo", "limit"], selection: $mode,
-                               onCommit: { applyQueue(mode: $0) },
-                               accessibilityID: "aio.detail.\(up.name).mode")
-                    .frame(width: 226, height: 46)
-            }
-            .font(.callout)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            // HTTP 关闭时不再保留 Divider + 空 HStack（原造成卡片底部大块留白）。
             if let http {
                 Divider().opacity(0.3)
                 HStack(spacing: 10) {
@@ -4705,6 +4716,7 @@ struct UpstreamDetail: View {
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard(Radii.card)
+        }
     }
 
     /// 队列设置即时生效：模式切换 / 数字完成按钮 / 上下箭头后自动写回，无需 Apply 按钮。
@@ -5273,10 +5285,14 @@ private struct GlassNumberField: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(label + T("label_colon"))
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1).minimumScaleFactor(0.7)
+            // 2026-12-12：标签为空时不要再画那个冒号——它白占 14pt，还会在标签行里
+            // 露出一个孤零零的「：」。标题行并入后正是靠这里省出宽度。
+            if !label.isEmpty {
+                Text(label + T("label_colon"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+            }
             Group {
                 if editing {
                     TextField("", text: $text, selection: $selection)
