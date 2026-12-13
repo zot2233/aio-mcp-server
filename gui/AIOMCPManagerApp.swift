@@ -2,92 +2,6 @@ import SwiftUI
 import AppKit
 import ServiceManagement
 
-/// 主窗口打开/恢复时的纯几何修正。只在顶部拖动区域不足以抓取时移动窗口，
-/// 不改变尺寸；屏幕内且标题栏可抓的 frame 必须逐点保持不变。
-enum MainWindowVisibility {
-    static let dragWidth: CGFloat = 220
-    static let dragHeight: CGFloat = 28
-
-    static func adjustedFrame(_ frame: CGRect, visibleFrames: [CGRect]) -> CGRect {
-        let screens = visibleFrames.filter { $0.width > 0 && $0.height > 0 }
-        guard !screens.isEmpty else { return frame }
-        // 任一屏幕已有完整可拖动区域就不动，避免跨屏窗口被强行拉回主屏。
-        if screens.contains(where: { hasUsableDragRegion(frame, in: $0) }) {
-            return frame
-        }
-        let screen = preferredScreen(for: frame, in: screens)
-        var result = frame
-        if !hasUsableLeadingEdge(frame, in: screen) {
-            let requiredWidth = min(dragWidth, frame.width, screen.width)
-            if frame.width <= screen.width {
-                result.origin.x = clamp(frame.minX, screen.minX, screen.maxX - frame.width)
-            } else {
-                // 窗口比屏幕宽时仍把左上角拖动区留在屏内。
-                result.origin.x = clamp(frame.minX, screen.minX,
-                                        screen.maxX - requiredWidth)
-            }
-        }
-        if !hasUsableTopEdge(frame, in: screen) {
-            if frame.height <= screen.height {
-                result.origin.y = clamp(frame.minY, screen.minY, screen.maxY - frame.height)
-            } else {
-                // 窗口比屏幕高时顶边对齐 visibleFrame.maxY，确保标题栏仍可拖动。
-                result.origin.y = screen.maxY - frame.height
-            }
-        }
-        return result
-    }
-
-    private static func hasUsableDragRegion(_ frame: CGRect, in screen: CGRect) -> Bool {
-        hasUsableLeadingEdge(frame, in: screen) && hasUsableTopEdge(frame, in: screen)
-    }
-
-    private static func hasUsableLeadingEdge(_ frame: CGRect, in screen: CGRect) -> Bool {
-        let requiredWidth = min(dragWidth, frame.width, screen.width)
-        guard requiredWidth > 0 else { return false }
-        let leading = CGRect(x: frame.minX, y: screen.minY,
-                             width: min(dragWidth, frame.width), height: screen.height)
-        let visibleWidth = leading.intersection(screen).width
-        return !leading.intersection(screen).isNull
-            && visibleWidth + 0.5 >= requiredWidth
-    }
-
-    private static func hasUsableTopEdge(_ frame: CGRect, in screen: CGRect) -> Bool {
-        let requiredHeight = min(dragHeight, frame.height, screen.height)
-        guard requiredHeight > 0 else { return false }
-        let top = CGRect(x: screen.minX, y: frame.maxY - min(dragHeight, frame.height),
-                         width: screen.width, height: min(dragHeight, frame.height))
-        let intersection = top.intersection(screen)
-        return !intersection.isNull
-            && intersection.height + 0.5 >= requiredHeight
-    }
-
-    private static func preferredScreen(for frame: CGRect, in screens: [CGRect]) -> CGRect {
-        screens.max { lhs, rhs in
-            let lhsArea = overlapArea(frame, lhs)
-            let rhsArea = overlapArea(frame, rhs)
-            if lhsArea != rhsArea { return lhsArea < rhsArea }
-            return distance(from: frame, to: lhs) > distance(from: frame, to: rhs)
-        } ?? screens[0]
-    }
-
-    private static func overlapArea(_ frame: CGRect, _ screen: CGRect) -> CGFloat {
-        let intersection = frame.intersection(screen)
-        guard !intersection.isNull else { return 0 }
-        return max(0, intersection.width) * max(0, intersection.height)
-    }
-
-    private static func distance(from frame: CGRect, to screen: CGRect) -> CGFloat {
-        let dx = max(screen.minX - frame.maxX, frame.minX - screen.maxX, 0)
-        let dy = max(screen.minY - frame.maxY, frame.minY - screen.maxY, 0)
-        return hypot(dx, dy)
-    }
-
-    private static func clamp(_ value: CGFloat, _ lower: CGFloat, _ upper: CGFloat) -> CGFloat {
-        min(max(value, lower), max(lower, upper))
-    }
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 菜单栏模板图标：由 SwiftUI ImageRenderer 渲染 AIOMMark，模板色随系统明暗自动反色。
@@ -101,6 +15,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }()
 
     static let mainWindowIdentifier = "aio.main-window"
+
+    /// 具备主窗口标识的窗口数量（AC-3 的判据：始终为 1）。
+    var mainWindowCount: Int {
+        NSApp.windows.filter { $0.identifier?.rawValue == Self.mainWindowIdentifier }.count
+    }
 
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
@@ -248,6 +167,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             default: break
             }
         }
+        // 诊断通道（默认关闭）：AIO_DIAG=1 时把生命周期与计数写进 /tmp/aio-diag.log。
+        RuntimeDiag.start()
         // 2026-12-08：定位为 always-on 中转站的菜单栏常驻体。
         // .accessory = 无 Dock 图标、不进 ⌘Tab，只有 menubar 图标；启动不弹主窗口。
         NSApp.setActivationPolicy(.accessory)
@@ -342,10 +263,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let screens = visibleFrames?() ?? NSScreen.screens.map(\.visibleFrame)
             let safeFrame = MainWindowVisibility.adjustedFrame(w.frame,
                                                                visibleFrames: screens)
+            RuntimeDiag.log("present clamp from=\(w.frame) to=\(safeFrame) screens=\(screens)")
             if safeFrame != w.frame { w.setFrame(safeFrame, display: true) }
         }
         if w.isMiniaturized { w.deminiaturize(nil) }
         w.makeKeyAndOrderFront(nil)
+        RuntimeDiag.log("present mainWindows=\(mainWindowCount) allWindows=\(NSApp.windows.count)")
     }
 
     @objc private func openMainWindow() {
@@ -353,6 +276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 主窗口只在点菜单栏图标时出现，关掉即回后台，进程与菜单栏图标不消失。
         NSApp.setActivationPolicy(.accessory)
         let window = resolveMainWindow()
+        RuntimeDiag.log("open before mainWindows=\(mainWindowCount) allWindows=\(NSApp.windows.count)")
         presentMainWindow(window)
         // 2026-12-11 用户令：侧栏开关钮不许出现。建窗后 SwiftUI 可能晚一点才插入该 item，
         // 这里把重试窗口拉长到 5 秒，确保它被摘掉；窗口显示前的第一次摘除在 presentMainWindow 内。

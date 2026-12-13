@@ -27,7 +27,7 @@ for f in gui/Resources/ide-*.png; do
     cp "$f" "$OUT/Contents/Resources/"
 done
 swiftc -sdk "$SDK" -target arm64-apple-macos27.0 -O -disable-sandbox \
-    gui/AIOMCPManagerApp.swift gui/AIOMCPManager.swift gui/L10n.swift \
+    gui/AIOMCPManagerApp.swift gui/AIOMCPManager.swift gui/L10n.swift gui/MainWindowVisibility.swift gui/RuntimeDiag.swift gui/HelpHover.swift \
     gui/ClientCatalog.swift gui/WindowLayout.swift gui/IDEIconStyle.swift \
     -o "$OUT/Contents/MacOS/AIOMCPManager"
 codesign --force --deep --sign - "$OUT" >/dev/null 2>&1 || true

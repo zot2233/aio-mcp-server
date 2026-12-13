@@ -1775,16 +1775,26 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .toolbar(removing: .sidebarToggle)
         .onAppear {
             // 快照动画会把内容视图临时换下再装回，onAppear 随之再触发一次；
-            // 再次出现不得把详情页重置回首页，也不得重复起一套定时器。
-            guard !didBootstrap else { return }
-            didBootstrap = true
-            selected = HomeKey.id
-            refresh()
-            refreshLogs()
+            // 再次出现不得把详情页重置回首页。
+            //
+            // 2026-12-14 AC-2：定时器与滚动监听必须每次出现都（重新）装上。
+            // 旧实现用 `guard !didBootstrap else { return }` 把整段挡在门外，而 onDisappear
+            // 无条件 stopTimers()，于是「出现一次 → 消失一次 → 再出现」之后定时器与横向
+            // 手势监听永久停摆：界面还在，自动刷新和右滑置顶却不再发生。
+            // startTimers() 内部先 stopTimers()、installScrollMonitor() 自带 nil 判据，
+            // 两者都幂等，重复调用不会出现多套定时器。
+            RuntimeDiag.log("onAppear didBootstrap=\(didBootstrap) timers=\(statusTimer != nil)")
+            if !didBootstrap {
+                didBootstrap = true
+                selected = HomeKey.id
+                refresh()
+                refreshLogs()
+            }
             startTimers()
             installScrollMonitor()
         }
         .onDisappear {
+            RuntimeDiag.log("onDisappear timers=\(statusTimer != nil) monitor=\(scrollMonitor != nil)")
             stopTimers()
             if let m = scrollMonitor { NSEvent.removeMonitor(m); scrollMonitor = nil }
         }
@@ -2163,6 +2173,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
     /// @State / @StateObject 写入（setter nonmutating），因此不存在「读到安装时快照」的问题；
     /// 定时器在 stopTimers() 里 invalidate，闭包随之下沉，不会长期滞留。
     private func startTimers() {
+        RuntimeDiag.log("startTimers")
         stopTimers()
         statusTimer = Timer(timeInterval: 2, repeats: true) { _ in
             guard NSApp.isActive, !Self.windowIsResizing, !RefreshGate.isPaused else { return }
@@ -2189,6 +2200,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
     }
 
     private func stopTimers() {
+        RuntimeDiag.log("stopTimers active=\(statusTimer != nil)")
         statusTimer?.invalidate(); statusTimer = nil
         logTimer?.invalidate(); logTimer = nil
         ideTimer?.invalidate(); ideTimer = nil
@@ -2366,7 +2378,11 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
 
     /// 安装横向滚动监听：妙控鼠标/触控板双指左右滑 = 展开或收回该行。
     private func installScrollMonitor() {
-        guard scrollMonitor == nil else { return }
+        guard scrollMonitor == nil else {
+            RuntimeDiag.log("installScrollMonitor skipped (already installed)")
+            return
+        }
+        RuntimeDiag.log("installScrollMonitor installed")
         scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
             // 2026-12-12 实测（临时埋点，已删除）：妙控鼠标右滑给的是 dx>0 且 inv=Y，
             // 说明 scrollingDeltaX 本身就是手指方向，不能再按 inv 反转（反转会把右滑判成左滑）。
@@ -5649,14 +5665,25 @@ private struct ToolsCard: View, Equatable {
     @State private var pageIdentity = PageIdentity()
     /// 帮助文案与几何帧放引用盒：行布局回调写入不触发视图重算。
     @State private var helpFrames = HelpFrameBox()
-    @State private var hoverHelp: String?
-    @State private var hoverPoint: CGPoint = .zero
+    /// 2026-12-14 AC-7：悬停状态走通道而不是整卡 @State。
+    /// @State 只保存这一份引用，指针移动不给整卡发失效；唯一订阅者是下方气泡层。
+    @State private var helpHover = HelpHoverRelay()
 
     /// 2026-12-07：并发弹窗改为列表级单例——只挂一个 .popover 在列表容器上，用被点胶囊
     /// 的几何帧（tools-list 坐标系）做锚点，因此仍能贴着那一行弹出。此前「只给选中行挂
     /// popover」的写法在这个行结构里不会呈现。
     private var pickerAnchor: CGRect {
-        helpFrames.frames[pickerTool ?? ""] ?? .zero
+        helpFrames.frame(for: pickerTool ?? "")
+    }
+
+    /// 行内并发胶囊的悬停说明：继承上游 / 配置被钳制 / 无需说明（空串）。
+    /// 抽成纯函数后「文案只跟 limit 与配置有关」这件事可以直接断言，不依赖几何回调时机。
+    private func limitHelpText(configuredLimit: Int?, limit: Int) -> String {
+        if configuredLimit == 0 { return T("tools.inherit_help", limit) }
+        if (configuredLimit ?? limit) > limit {
+            return T("tools.clamped_help", configuredLimit ?? limit, limit)
+        }
+        return ""
     }
 
     /// 弹窗需要的三元组：上限、服务端配置值、实际生效值（与行内显示一致）。
@@ -5686,13 +5713,19 @@ private struct ToolsCard: View, Equatable {
                 selectedToolName = nil
                 expandedToolDescriptions.removeAll()
                 toolVisibleCount = ToolListLimit.initialCount
+                // 2026-12-14 AC-6：帮助帧与文案按上游隔离。切换即作废上一代的帧并清掉气泡，
+                // 否则两个上游的同名工具会互相命中，气泡贴出的是上一个上游的说明。
+                helpFrames.reset()
+                helpHover.clear()
             }
             .onChange(of: upstreamMode) { _, _ in limitOverrides.removeAll() }
             .onChange(of: upstreamMaxConcurrency) { _, _ in limitOverrides.removeAll() }
             .onChange(of: globalMax) { _, _ in limitOverrides.removeAll() }
     }
 
+    @ViewBuilder
     private var toolsCard: some View {
+        let _ = RuntimeDiag.count("card_body")
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(T("tools.title")).font(.system(size: 15, weight: .semibold))
@@ -5722,14 +5755,16 @@ private struct ToolsCard: View, Equatable {
             .onContinuousHover(coordinateSpace: .named("tools-list")) { phase in
                 switch phase {
                 case .active(let location):
-                    hoverPoint = location
-                    // 2026-12-13 审查 C4：原实现只写 hoverPoint，全文件没有给
-                    // hoverHelp 赋文案的路径（气泡成了死代码）。这里按指针位置
-                    // 命中已登记的行几何帧，恢复唯一气泡。
-                    let hit = helpFrames.text(at: location)
-                    hoverHelp = (hit?.isEmpty == false) ? hit : nil
+                    RuntimeDiag.count("hover_event")
+                    // 2026-12-13 审查 C4 补全命中路径；2026-12-14 AC-7 改为写通道：
+                    // 命中结果带帧盒代次，气泡层渲染前用 isValid() 复核，旧代次直接不显示。
+                    if let hit = helpFrames.hit(at: location), !hit.isEmpty {
+                        helpHover.show(hit)
+                    } else {
+                        helpHover.clear()
+                    }
                 default:
-                    hoverHelp = nil
+                    helpHover.clear()
                 }
             }
             .popover(isPresented: Binding(get: { pickerTool != nil },
@@ -5745,20 +5780,25 @@ private struct ToolsCard: View, Equatable {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if let text = hoverHelp {
-                    HelpBubble(text: text)
-                        .allowsHitTesting(false)
-                        .alignmentGuide(.leading) { d in
-                            min(max(0, hoverPoint.x - d.width / 2), max(0, 1100 - d.width))
-                        }
-                        .alignmentGuide(.top) { _ in hoverPoint.y - 42 }
-                }
+                // 气泡是唯一订阅悬停通道的视图：指针移动只重算这一层，不带走整卡与 46 行。
+                HelpBubbleLayer(relay: helpHover, box: helpFrames)
             }
             .task(id: "\(upstreamName)|\(tools.count)") {
                 // 切换上游会把 toolVisibleCount 重置为 5，task 随 id 变化重新开始。
                 // 每批只加 4 行（约 20ms）：一批 10 行要 50ms，在 144Hz 下是连续掉 7 帧。
+                //
+                // 2026-12-14 AC-6：旧写法 `try? await Task.sleep` 把 CancellationError 吞掉，
+                // 取消后 sleep 立刻抛错返回、循环却继续跑，于是被取消的旧任务在几毫秒内
+                // 把 toolVisibleCount 一次性灌到满值——新上游首屏直接全量铺开、掉帧，
+                // 而且旧任务仍在写新页面的状态。现在取消即退出，代次由 task id 保证。
                 while toolVisibleCount < tools.count {
-                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    do {
+                        try await Task.sleep(nanoseconds: 100_000_000)
+                    } catch {
+                        RuntimeDiag.log("toolsBatch cancelled visible=\(toolVisibleCount) total=\(tools.count)")
+                        return
+                    }
+                    if Task.isCancelled { return }
                     toolVisibleCount = min(tools.count, toolVisibleCount + 4)
                 }
             }
@@ -5861,12 +5901,15 @@ private struct ToolsCard: View, Equatable {
                         ? T("tools.inherit_value", limit) : "\(limit)")))
                     // 2026-12-07：每行一个悬停跟踪区会拖慢整表重排；改为登记文案与几何帧，
                     // 由 LazyVStack 上唯一的 onContinuousHover 统一命中并显示一个气泡。
+                    // 2026-12-14 AC-6：几何帧只负责位置。
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("tools-list")) } action: { f in
-                        helpFrames.frames[t.name] = f
-                        helpFrames.texts[t.name] = configuredLimit == 0
-                            ? T("tools.inherit_help", limit)
-                            : (configuredLimit ?? limit) > limit
-                                ? T("tools.clamped_help", configuredLimit ?? limit, limit) : ""
+                        helpFrames.setFrame(f, for: t.name)
+                    }
+                    // 文案随 limit/配置变化单独刷新。旧写法把文案写在几何回调里，
+                    // 胶囊宽度不变（例如 8→6 换一位数字）时几何不触发，气泡一直讲旧数字。
+                    .onChange(of: limitHelpText(configuredLimit: configuredLimit, limit: limit),
+                              initial: true) { _, text in
+                        helpFrames.setText(text, for: t.name)
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -5902,6 +5945,9 @@ private struct ToolsCard: View, Equatable {
                 .tint(Brand.blue)
                 .accessibilityIdentifier("aio.detail.\(upstreamName).tool.\(t.name).toggle")
                 .accessibilityLabel(Text(T("enable") + " " + t.displayName))
+                // 2026-12-14 AC-6：恢复 `tools.switch_help` 悬停说明（FR-9 要求保留产品文案；
+                // 该键在 L10n 里一直有效，只是开关上没有挂 .help，提示曾整段消失）。
+                .help(T("tools.switch_help"))
                 .padding(.trailing, 8)
             }
             // 描述固定在第二行并占满整行；点击描述本身展开/收起，不再放右侧箭头占位。
@@ -6009,15 +6055,33 @@ private struct ToolsCard: View, Equatable {
 
 }
 
-/// 帮助文案与几何帧的引用盒（写入不触发视图更新）。
-private final class HelpFrameBox {
-    var frames: [String: CGRect] = [:]
-    var texts: [String: String] = [:]
-    func text(at point: CGPoint) -> String? {
-        for (name, frame) in frames where frame.contains(point) {
-            return texts[name]
+/// 气泡层：整份 UI 里唯一订阅悬停通道的视图。
+///
+/// 隔离原理：通道是 Plain class + PassthroughSubject，持有者（工具整卡）不订阅，
+/// 因此一次悬停不会让整卡 body 重算；本视图用 onReceive 更新自己的 @State，
+/// 失效范围收敛到这一层。渲染前再用 box.isValid() 做一次失效探针复核：
+/// 上游已切换（代次前进）时旧快照一律不显示，杜绝旧上游文案贴到新行上。
+private struct HelpBubbleLayer: View {
+    let relay: HelpHoverRelay
+    let box: HelpFrameBox
+
+    @State private var snapshot = HoverSnapshot.none
+
+    var body: some View {
+        let _ = RuntimeDiag.count("bubble_body")
+        Group {
+            if let text = snapshot.text, box.isValid(snapshot) {
+                HelpBubble(text: text)
+                    .allowsHitTesting(false)
+                    .alignmentGuide(.leading) { d in
+                        min(max(0, snapshot.point.x - d.width / 2), max(0, 1100 - d.width))
+                    }
+                    .alignmentGuide(.top) { _ in snapshot.point.y - 42 }
+            }
         }
-        return nil
+        .onReceive(relay.changes) { incoming in
+            snapshot = incoming
+        }
     }
 }
 
