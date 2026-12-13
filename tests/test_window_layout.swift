@@ -246,6 +246,40 @@ enum WindowLayoutTestMain {
                 primaryVisible: primary) == nil,
               "degenerate frame is not moved")
 
+        // 2026-12-13 复审 P3：先落随航副屏、再搬主屏时，尺寸必须按主屏口径复算。
+        // 副屏可见区 1164×802 会把内容压成 1100×约 760；搬到主屏后必须是 1100×820。
+        let sidecarSized = CGRect(x: 1428, y: -811, width: 1100, height: 760)
+        let presented = WindowLayout.presentedFrame(frame: sidecarSized,
+                                                    primaryVisible: primary,
+                                                    chrome: .zero)
+        check(presented.size == WindowLayout.minimumContentSize,
+              "sidecar window is resized to the primary screen spec (1100x820)")
+        check(abs(presented.midX - primary.midX) <= 1 && abs(presented.midY - primary.midY) <= 1,
+              "resized window is centered on the primary screen")
+        check(presented.minY >= primary.minY - 0.5 && presented.maxY <= primary.maxY + 0.5,
+              "resized window stays inside the primary visible area")
+
+        // 已在主屏：位置保持不动，尺寸归一到 1100×820。
+        let kept = WindowLayout.presentedFrame(
+            frame: CGRect(x: 200, y: 300, width: 1000, height: 700),
+            primaryVisible: primary, chrome: .zero)
+        check(kept.origin == CGPoint(x: 200, y: 300),
+              "primary window keeps its origin")
+        check(kept.size == WindowLayout.minimumContentSize,
+              "primary window is normalized to 1100x820")
+
+        // 标题栏夹取：窗口比可见区大时顶边贴可见区上沿，左缘不出屏。
+        let shortVisible = CGRect(x: 40, y: 0, width: 900, height: 620)
+        let clampedFrame = WindowLayout.clamped(
+            CGRect(x: -40, y: 640, width: 1100, height: 820), into: shortVisible)
+        check(abs(clampedFrame.maxY - shortVisible.maxY) <= 0.5,
+              "title bar is clamped to the top edge of a short visible area")
+        check(abs(clampedFrame.minX - shortVisible.minX) <= 0.5,
+              "left edge is clamped into the visible area")
+        check(WindowLayout.clamped(CGRect(x: 0, y: 0, width: 0, height: 0),
+                                   into: shortVisible) == CGRect(x: 0, y: 0, width: 0, height: 0),
+              "degenerate frame is left untouched by the clamp")
+
         if failures == 0 {
             print("PASS window layout: \(assertions) geometry assertions")
         } else {

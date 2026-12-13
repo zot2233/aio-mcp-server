@@ -165,21 +165,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return createFallbackWindow()
     }
 
-    private func configureWindow(_ w: NSWindow) {
+    /// - Parameter targetFrame: 开窗目标 frame（主屏口径，由 `WindowLayout.presentedFrame` 一次算定）。
+    private func configureWindow(_ w: NSWindow, targetFrame: CGRect) {
         // AX 自动化按窗口标题定位：标题栏视觉隐藏，但 AX 标题必须非空。
         if w.title.isEmpty { w.title = appDisplayName }
         // 2026-12-13 审查 C13：按屏幕可用区域计算内容尺寸。原实现只在
         // 「高>1000 或 宽>1600」时缩到 1100×820——小屏上 820 高仍可能超出
         // 可见区，窗口底部出屏。改为用 WindowLayout.contentSize 统一裁决。
         // 2026-12-13 复审 R7：与最小约束共用 WindowLayout.windowSizing 同一口径。
-        let visible = (w.screen ?? NSScreen.main)?.visibleFrame ?? .zero
-        let chrome = CGSize(width: max(0, w.frame.width - w.contentLayoutRect.width),
-                            height: max(0, w.frame.height - w.contentLayoutRect.height))
-        let target = WindowLayout.windowSizing(visibleFrame: visible, chrome: chrome).target
-        if abs(w.contentLayoutRect.width - target.width) > 1
-            || abs(w.contentLayoutRect.height - target.height) > 1 {
-            w.setContentSize(NSSize(width: target.width, height: target.height))
-            w.center()
+        // 2026-12-13 复审 P3：尺寸与位置都由主屏口径一次算定，不再 `w.center()`——
+        // center() 按「窗口当前所在屏」居中，正是第一次从菜单栏打开、窗口还在随航副屏时
+        // 被 1164×802 压成矮窗的来源（第二次打开才回到 1100×820）。
+        if !w.styleMask.contains(.fullScreen) {
+            let chrome = CGSize(width: max(0, w.frame.width - w.contentLayoutRect.width),
+                                height: max(0, w.frame.height - w.contentLayoutRect.height))
+            if abs(w.frame.width - targetFrame.width) > 1
+                || abs(w.frame.height - targetFrame.height) > 1 {
+                w.setContentSize(NSSize(width: max(1, targetFrame.width - chrome.width),
+                                        height: max(1, targetFrame.height - chrome.height)))
+            }
+            if w.frame.origin != targetFrame.origin {
+                w.setFrameOrigin(targetFrame.origin)
+            }
         }
         // 2026-12-12 用户令：窗口改回非不透明 + 清空底色，侧栏才能取到系统侧栏材质
         //（27 SDK 液态玻璃，与「备忘录」同源）。窗口已固定尺寸、禁缩放/全屏，
@@ -334,7 +341,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func presentMainWindow(_ w: NSWindow) {
         claimMainWindow(w)
-        configureWindow(w)
+        // 2026-12-13 复审 P3：先把「窗口该落在哪块屏」定下来（=主屏），
+        // 再按主屏可见区一次算出尺寸与位置。原实现先 configureWindow（此刻 w.screen
+        // 还是随航副屏 1164×802，内容被压到约 760 高），之后才搬主屏，尺寸不复算。
+        let primaryVisible = NSScreen.screens.first?.visibleFrame
+            ?? (w.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+        let chrome = CGSize(width: max(0, w.frame.width - w.contentLayoutRect.width),
+                            height: max(0, w.frame.height - w.contentLayoutRect.height))
+        let targetFrame = WindowLayout.presentedFrame(frame: w.frame,
+                                                      primaryVisible: primaryVisible,
+                                                      chrome: chrome)
+        configureWindow(w, targetFrame: targetFrame)
         // 显示前先摘一次侧栏开关钮，避免窗口弹出来时它先闪一下。
         removeSidebarToggle(retries: 0)
         if !w.styleMask.contains(.fullScreen) {
@@ -343,13 +360,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let safeFrame = MainWindowVisibility.adjustedFrame(w.frame,
                                                                visibleFrames: screens)
             if safeFrame != w.frame { w.setFrame(safeFrame, display: true) }
-            // 2026-12-13 用户令：窗口必须落在主显示器，不能被系统摆到随航副屏。
-            // 已有足够覆盖率时保持用户位置；否则搬到主屏可见区居中。
-            if let primary = NSScreen.screens.first,
-               let origin = WindowLayout.primaryScreenOrigin(frame: w.frame,
-                                                             primaryVisible: primary.visibleFrame) {
-                w.setFrameOrigin(origin)
-            }
         }
         if w.isMiniaturized { w.deminiaturize(nil) }
         w.makeKeyAndOrderFront(nil)

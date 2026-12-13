@@ -102,6 +102,48 @@ enum WindowLayout {
         return (size, size)
     }
 
+    /// 开窗最终 frame 的唯一口径（2026-12-13 复审 P3）。
+    ///
+    /// 原实现先 `configureWindow` 再搬屏：窗口在随航副屏时，`windowSizing` 读到副屏
+    /// 1164×802，把内容压成 1100×约 760；搬到主屏后没有复算，于是「第一次打开是矮窗、
+    /// 第二次才 820」。这里把「先定屏、再定尺寸、最后夹进可见区」收成一条纯函数：
+    /// 1. 尺寸：按主屏可见区算（与最小约束同源，chrome 之外再加回来）；
+    /// 2. 位置：窗口主体已在主屏就保持原位，否则搬到主屏居中；
+    /// 3. 夹取：标题栏与左缘必须留在主屏可见区内。
+    static func presentedFrame(frame: CGRect,
+                               primaryVisible: CGRect,
+                               chrome: CGSize,
+                               minimumCoverage: CGFloat = 0.5) -> CGRect {
+        guard primaryVisible.width > 0, primaryVisible.height > 0,
+              frame.width > 0, frame.height > 0 else { return frame }
+        let content = windowSizing(visibleFrame: primaryVisible, chrome: chrome).target
+        let size = CGSize(width: content.width + max(0, chrome.width),
+                          height: content.height + max(0, chrome.height))
+        var result = CGRect(origin: frame.origin, size: size)
+        if let origin = primaryScreenOrigin(frame: result,
+                                            primaryVisible: primaryVisible,
+                                            minimumCoverage: minimumCoverage) {
+            result.origin = origin
+        }
+        return clamped(result, into: primaryVisible)
+    }
+
+    /// 标题栏（顶边）与左缘留在可见区内：窗口比可见区大时顶边贴可见区上沿、
+    /// 左缘贴可见区左沿，保证标题栏永远抓得到（与 MainWindowVisibility 的夹取同规则，
+    /// 但以调用方给的可见区为准——开窗时就是主屏可见区）。
+    static func clamped(_ frame: CGRect, into visibleFrame: CGRect) -> CGRect {
+        guard visibleFrame.width > 0, visibleFrame.height > 0,
+              frame.width > 0, frame.height > 0 else { return frame }
+        var result = frame
+        result.origin.y = frame.height <= visibleFrame.height
+            ? min(max(frame.minY, visibleFrame.minY), visibleFrame.maxY - frame.height)
+            : visibleFrame.maxY - frame.height
+        result.origin.x = frame.width <= visibleFrame.width
+            ? min(max(frame.minX, visibleFrame.minX), visibleFrame.maxX - frame.width)
+            : visibleFrame.minX
+        return result
+    }
+
     /// 2026-12-13 用户令：主窗口必须落在主显示器（Mac 主屏），不能跑到随航副屏。
     /// 返回需要移动到的原点；窗口已有一半以上落在主屏可见区时返回 nil（保持用户位置）。
     /// 随航副屏（Sidecar）与主屏共用同一个全局坐标空间，窗口一旦被系统摆过去，
