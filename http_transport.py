@@ -30,6 +30,7 @@ MAX_SSE_SESSIONS = 64
 SSE_SESSION_TTL = 3600
 SSE_QUEUE_MAX = 256
 READ_TIMEOUT = 120
+WRITE_TIMEOUT = 10
 # 2026-12-13 审查 M5：上游 SSE 读空闲阈值（秒）。建连仍 30s，读侧放宽到 10 分钟。
 SSE_IDLE_TIMEOUT = 600
 
@@ -209,6 +210,40 @@ class Outbox:
         return isinstance(obj, dict) and bool(obj.get("method"))
 
 
+def effective_write_timeout():
+    """写超时：取 WRITE_TIMEOUT，但不超过 READ_TIMEOUT。
+
+    复审探针会把 READ_TIMEOUT 临时缩小观察写超时；生产两者是 10/120。
+    """
+    return max(0.1, min(float(WRITE_TIMEOUT), float(READ_TIMEOUT)))
+
+
+def write_with_timeout(sock, writer, timeout=None):
+    """用临时 settimeout 包住一次写，实现可靠写超时。
+
+    2026-12-13 复审 R2-1：macOS 上 SO_SNDTIMEO 对 TCP 不可靠——CPython 会把
+    EAGAIN 用内部 select 继续等（实测 sendall 阻塞到对端开读才返回）。改用
+    Python 级 settimeout：写期间到点抛 socket.timeout，写完恢复原超时。
+    """
+    if timeout is None:
+        timeout = effective_write_timeout()
+    try:
+        old = sock.gettimeout()
+    except Exception:
+        old = None
+    try:
+        sock.settimeout(max(0.1, float(timeout)))
+    except Exception:
+        old = None
+    try:
+        writer()
+    finally:
+        try:
+            sock.settimeout(old)
+        except Exception:
+            pass
+
+
 def _challenge(handler, message="unauthorized"):
     body = json.dumps({"jsonrpc": "2.0", "id": None,
                        "error": {"code": 401, "message": message}}).encode()
@@ -240,6 +275,25 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def setup(self):
+        super().setup()
+        # 2026-12-13 复审 R2-1/R2-2：整条连接同时设读、写超时。
+        # 读：空闲/半截请求 120s 回收；写：普通应答与 SSE 一致 10s。
+        # 写超时不超过读超时（探针把 READ_TIMEOUT 缩小时，写侧随之收敛）。
+        read_s = max(1, int(READ_TIMEOUT))
+        write_s = max(1, min(int(WRITE_TIMEOUT), read_s))
+        set_recv_timeout(self.connection, read_s)
+        set_send_timeout(self.connection, write_s)
+
+    def handle_one_request(self):
+        # 2026-12-13 复审 R2-4：写超时抛 BlockingIOError（macOS AF_UNIX/套接字
+        # SO_SNDTIMEO 到点是 EAGAIN），标准库只接 TimeoutError，会往 stderr
+        # 刷整页栈。这里一并按超时处理：安静关连接。
+        try:
+            super().handle_one_request()
+        except (BlockingIOError, TimeoutError, socket.timeout):
+            self.close_connection = True
+
     # 由 server 注入
     @property
     def hub(self):
@@ -259,8 +313,19 @@ class _Handler(BaseHTTPRequestHandler):
             return None
         if n > MAX_BODY_BYTES:
             raise BodyTooLarge(n)
+        # 2026-12-13 复审 R2-3：macOS 的 SO_RCVTIMEO 到点不抛异常，而是安静返回
+        # 空字节，rfile.read(n) 会「读短」。读短＝客户端没发完，必须 400 并断连接，
+        # 否则残留请求体会被当成下一请求。
         try:
-            return json.loads(self.rfile.read(n).decode("utf-8"))
+            body = self.rfile.read(n)
+        except Exception:
+            self._short_body = True
+            return None
+        if len(body) < n:
+            self._short_body = True
+            return None
+        try:
+            return json.loads(body.decode("utf-8"))
         except Exception:
             return None
 
@@ -270,7 +335,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+
+        def _emit():
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        write_with_timeout(self.connection, _emit)
 
     # ---------- streamable-http ----------
     def do_POST(self):
@@ -296,6 +366,10 @@ class _Handler(BaseHTTPRequestHandler):
         if req is None:
             self._json({"jsonrpc": "2.0", "id": None,
                         "error": {"code": -32700, "message": "parse error"}}, 400)
+            if getattr(self, "_short_body", False):
+                # 请求体没读够：连接状态已不可信，直接断。
+                self._short_body = False
+                self.close_connection = True
             return
         if path == "/messages":
             sid = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get(
@@ -353,9 +427,13 @@ class _Handler(BaseHTTPRequestHandler):
 
                 def _write_event(obj):
                     data = json.dumps(obj, ensure_ascii=False)
-                    self.wfile.write(
-                        f"event: message\ndata: {data}\n\n".encode())
-                    self.wfile.flush()
+                    chunk = f"event: message\ndata: {data}\n\n".encode()
+
+                    def _emit():
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+
+                    write_with_timeout(self.connection, _emit)
 
                 events = Outbox(_write_event, name="post-sse", maxsize=256,
                                 on_drop=make_drop_logger(self.hub, "post-sse"))
@@ -420,8 +498,11 @@ class _Handler(BaseHTTPRequestHandler):
         set_send_timeout(self.connection, 10)
 
         def _write_chunk(chunk):
-            self.wfile.write(chunk)
-            self.wfile.flush()
+            def _emit():
+                self.wfile.write(chunk)
+                self.wfile.flush()
+
+            write_with_timeout(self.connection, _emit)
 
         def _abort_sock():
             # 2026-12-13 复审 R1：写线程因超时/异常退出时必须打断本循环并注销会话，
