@@ -78,6 +78,7 @@ enum L10n {
 
             "detail.transport": "通道 %@ · 队列 %@", "detail.up_limit": "上游并发上限 %d",
             "detail.rename_help": "点击名称可修改显示名", "detail.rename_save": "保存名称",
+            "detail.rename_edit": "修改名称",
             "detail.number_save": "保存",
             "detail.rename_empty": "名称不能为空，已恢复原名",
             "detail.rename_failed": "修改失败，已恢复原名",
@@ -198,6 +199,7 @@ enum L10n {
 
             "detail.transport": "Transport %@ · Queue %@", "detail.up_limit": "Upstream limit %d",
             "detail.rename_help": "Click the name to rename", "detail.rename_save": "Save name",
+            "detail.rename_edit": "Rename",
             "detail.number_save": "Save",
             "detail.rename_empty": "Name cannot be empty, reverted",
             "detail.rename_failed": "Rename failed, reverted",

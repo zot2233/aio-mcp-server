@@ -2265,10 +2265,11 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         .frame(minWidth: 800, maxWidth: .infinity)
         // 2026-12-12 用户令：只有卡片用侧栏色，页面保持原来的窗口底色。
-        // 2026-12-12 用户令：右侧用与左侧侧栏**同一块玻璃材质**，接缝与刻度线才同源
-        // （原来是实心 windowBackgroundColor，和玻璃侧栏拼在一起会出现一条硬边）。
-        // 顶部要盖到标题栏区域，否则右侧顶端会留一条白色带（截图实测 y<60 泛白）。
-        .background(SidebarGlassBackground().ignoresSafeArea(edges: .top))
+        // 2026-12-13 用户反馈「上半下半材质不一样」：内容页原来是 behindWindow 材质，
+        // 卡片玻璃直接采样桌面——卡片越高采到的壁纸色越多，同一张卡的上半与下半就分了家
+        // （短卡几乎全白、高卡下沿泛蓝灰）。内容页改成不透明页底（与「备忘录」一致：
+        // 侧栏透、内容实），卡片玻璃只采样这一层，高度不同也同色。
+        .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea(edges: .top))
         // 2026-12-12：显式声明容器圆角 = 实测窗口圆角 17pt，ConcentricRectangle 才能算出 5pt。
         .containerShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
     }
@@ -4557,8 +4558,8 @@ struct UpstreamDetail: View {
             // 标题留在左侧；状态胶囊和授权按钮由弹性间隔推到右侧开关旁边。
             HStack(spacing: 10) {
                 if editingName {
-                    // 去掉 ✓/✕：输入即实时渲染新名字，回车或失焦直接写回，
-                    // 右侧两个 tag 的位置由布局自然跟随。
+                    // 2026-12-13 用户令：标题编辑要有「编辑/保存」轮换的液态玻璃控件，
+                    // 不要只把标题换成 SDK 输入框。右侧轮换钮见下面的 renameToggle。
                     TextField("", text: $draftName)
                         .font(.system(size: 26, weight: .semibold))
                         .textFieldStyle(.plain)
@@ -4597,6 +4598,23 @@ struct UpstreamDetail: View {
                     .accessibilityLabel(Text(displayName))
                     .accessibilityHint(Text(T("detail.rename_help")))
                 }
+                // 编辑/保存轮换：同一颗液态玻璃圆钮，空闲态铅笔（进入编辑）、编辑态对勾（保存）。
+                Button {
+                    if editingName { commitName() } else { beginNameEdit() }
+                } label: {
+                    Image(systemName: editingName ? "checkmark" : "pencil")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(editingName ? Color.white : Color.primary)
+                        .frame(width: 28, height: 28)
+                        .liquidGlassCapsule(
+                            tint: editingName ? (controlActiveState == .key ? Brand.blue : Color.gray)
+                                              : nil,
+                            veil: editingName ? nil : Color.primary.opacity(0.045))
+                }
+                .buttonStyle(.plain)
+                .help(T(editingName ? "detail.rename_save" : "detail.rename_edit"))
+                .accessibilityIdentifier("aio.detail.\(up.name).rename.toggle")
+                .accessibilityLabel(Text(T(editingName ? "detail.rename_save" : "detail.rename_edit")))
                 Spacer(minLength: 10)
                 policyInline
                 Spacer(minLength: 10)
