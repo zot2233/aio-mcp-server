@@ -775,12 +775,17 @@ private struct LiquidGlassSurface: ViewModifier {
         let border = floating
             ? AnyShapeStyle(Color.primary.opacity(dark ? 0.20 : 0.12))
             : AnyShapeStyle(rim)
+        // 2026-12-13 方案 A：卡片叠一层与页面同色的薄纱，压平「高卡上下采样到不同壁纸色」的色差；
+        // 页面本身仍与侧栏同一块 behindWindow 材质（左右透光一致），薄纱只作用在卡片内部。
+        // 浮层（胶囊）不叠这层，避免把选中态洗淡。
+        let effectiveVeil = veil ?? (floating ? nil
+            : Color(nsColor: .windowBackgroundColor).opacity(dark ? 0.34 : 0.52))
         return content
             .clipShape(shape)
             .background {
                 ZStack {
                     Color.clear.glassEffect(glassStyle, in: shape)
-                    if let veil { shape.fill(veil) }
+                    if let effectiveVeil { shape.fill(effectiveVeil) }
                 }
             }
             // 2026-12-13 用户令：**整个面板不要投影**。玻璃本身带边缘折射与受光描边，
@@ -2327,10 +2332,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         // 卡片玻璃直接采样桌面——卡片越高采到的壁纸色越多，同一张卡的上半与下半就分了家
         // （短卡几乎全白、高卡下沿泛蓝灰）。内容页改成不透明页底（与「备忘录」一致：
         // 侧栏透、内容实），卡片玻璃只采样这一层，高度不同也同色。
-        // 2026-12-13 用户令：内容页底色要与左侧侧栏一致，且必须是实底色（保证可读性）。
-        // 侧栏是系统材质，实测浅色约 #E4E3E2；Brand.cardFill 就是照它取的动态色，
-        // 这里直接用它：左右同色、卡片玻璃只采样这一层，高度不同也同色。
-        .background(Brand.cardFill.ignoresSafeArea(edges: .top))
+        // 2026-12-13 方案 A（用户拍板）：内容页恢复与侧栏**同一块**系统材质
+        //（同 material / 同 blendingMode / 同 state），左右透光与失焦表现才真正一致；
+        // 卡片随高度的色差改由 LiquidGlassSurface 的同色薄纱压平，不再靠「页面不透明」换。
+        .background(SidebarGlassBackground().ignoresSafeArea(edges: .top))
         // 2026-12-12：显式声明容器圆角 = 实测窗口圆角 17pt，ConcentricRectangle 才能算出 5pt。
         .containerShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
     }
