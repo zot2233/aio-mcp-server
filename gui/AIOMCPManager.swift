@@ -4006,21 +4006,19 @@ struct HomeDashboard: View {
                 VStack(spacing: 6) {
                     // 表头与数据行共用同一组比例列。
                     HStack(spacing: cols.spacing) {
-                        // 六个列头只用标题、不带冒号；下游/上游列用显式左内距（22/18）
-                        // 对齐数据行的文字起点，表头文字与数据文字严格同 x。
+                        // 六个列头只用标题、不带冒号；文字列一律对到列的左缘（与数据行起点同 x）。
                         Text(T("col.tool"))
                             .frame(width: cols.tool, alignment: .leading)
-                        // 2026-12-12：表头文字用显式左内距对齐数据行（图标槽 16 + 间距 6 = 22），
-                        // 不再用 Color.clear 占位——占位在 HStack 里实测多顶出 24pt。
+                        // 2026-12-13 用户令（列头对齐）：下游/上游两列的列头都对到列的左缘，
+                        // 即数据行的图标起点，不再用「图标槽+间距」把列头文字往右推 22/18pt。
+                        // 两列图标槽统一 16pt、槽与文字间距统一 6pt，列头与数据的起点规则完全一致。
                         Text(T("col.client"))
-                            .padding(.leading, 22)
                             .frame(width: cols.client, alignment: .leading)
                         Text(T("col.result"))
                             .frame(width: cols.result, alignment: .trailing)
                         Text(T("col.time"))
                             .frame(width: cols.time, alignment: .trailing)
                         Text(T("col.upstream"))
-                            .padding(.leading, 18)
                             .frame(width: cols.upstream, alignment: .leading)
                         Text(T("col.duration"))
                             .frame(width: cols.duration, alignment: .trailing)
@@ -4254,8 +4252,9 @@ struct HomeDashboard: View {
                 .foregroundStyle(Color.primary.opacity(0.72))
                 .lineLimit(1)
                 .frame(width: columns.time, alignment: .trailing)
-            HStack(spacing: 4) {
-                UpstreamIcon(name: c.upstream ?? "native", size: 14)
+            // 图标槽与下游列同规格（16pt + 6pt 间距）：两列的图标中心线、文字基线一致。
+            HStack(spacing: 6) {
+                UpstreamIcon(name: c.upstream ?? "native", size: 16)
                 Text(c.upstream ?? "native")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.primary.opacity(0.72))
@@ -4270,12 +4269,16 @@ struct HomeDashboard: View {
                 // 数值列统一右对齐：位数变化时个位仍对齐。
                 .frame(width: columns.duration, alignment: .trailing)
         }
-        // 行宽与表头共用同一把尺子：HStack 先钉到列净宽，再交给内距撑出整行宽。
-        // 行背景（选中底色）因此永远等于行框，不会出现内容越出底色的“多出来的一段”。
+        // 行宽与表头共用同一把尺子：HStack 先钉到列净宽 track，再交给内距撑出整行宽。
+        // 选中底色只染 track（见下方 .background），不跟内距一起铺满，避免外扩到卡片边。
         .frame(width: columns.track, alignment: .leading)
         // 2026-12-13 审查 C11：行高钉死 26pt。AX 三指翻页按 /26 估算页行数，
         // 原实现只有垂直 padding 5（实际约 27pt），估算与实际不一致。
         .frame(height: 26)
+        // 2026-12-13 用户令（选中底色不越界）：底色只盖列宽 track，左右各留 4pt 内距，
+        // 左缘与「工具」列头、右缘与「耗时」数字同一条线；不再连内距一起染、外扩到卡片边。
+        .background(isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .padding(.horizontal, columns.horizontalPadding)
         // 行间发丝线：密集列表靠横向分隔才追得住行，透明度过低等于没有。
         .overlay(alignment: .bottom) {
@@ -4285,8 +4288,6 @@ struct HomeDashboard: View {
                 .padding(.horizontal, 2)
                 .allowsHitTesting(false)
         }
-        .background(isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture { selectedCallId = c.id }
         .accessibilityElement(children: .contain)
