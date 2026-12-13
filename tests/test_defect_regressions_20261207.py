@@ -35,7 +35,7 @@ class _Logger:
     def summarize_error(self, value):
         return str(value)
 
-    def summarize_result(self, value):
+    def summarize_result(self, value, redact_all=False):
         return {}
 
 

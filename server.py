@@ -168,6 +168,35 @@ def _result_text(result):
     return "\n".join(parts)
 
 
+def _is_plaintext_secret_read(tool, params):
+    """工具＋参数规则（2026-12-13 P1-1/P2-2）：secret_get 的任何模式都不得把结果写进日志。
+
+    mode=value 返回明文；mode=meta 返回 sha256 前 8 位（低熵值可被离线反猜），
+    两者都按「工具＋参数」判定，不依赖字段名与值形态清单。
+    aio_task_status / aio_task_result 是「按 ticket 补取」通道，会带回原任务完整结果，
+    按 ticket 反查原任务后走同一判定，否则补取路径会绕过脱敏。
+    """
+    t = str(tool or "").strip().lower()
+    if t in ("aio_task_status", "aio_task_result"):
+        p = params if isinstance(params, dict) else {}
+        a = p.get("arguments") if isinstance(p.get("arguments"), dict) else p
+        try:
+            tk = int(a.get("ticket", 0) or 0)
+        except Exception:
+            tk = 0
+        j = None
+        try:
+            with TASKS_LOCK:
+                j = TASKS.get(tk)
+        except Exception:
+            j = None
+        if j is None:
+            return False
+        return _is_plaintext_secret_read(getattr(j, "tool", None),
+                                         getattr(j, "params", None))
+    return t == "secret_get" or t.endswith("_secret_get")
+
+
 def _is_confirmed_auth_failure(text):
     """只有明确的鉴权失效才用于改变 OAuth usable 状态。
 
@@ -373,25 +402,33 @@ class Logger:
             out["args_sha256"] = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
         return out
 
-    def summarize_result(self, result):
+    def summarize_result(self, result, redact_all=False):
         try:
             raw = json.dumps(result, ensure_ascii=False, sort_keys=True, default=str)
         except Exception:
             raw = str(result)
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        base = {
+            "result_chars": len(raw),
+            "result_bytes": len(raw.encode("utf-8")),
+            "result_sha256": digest,
+        }
+        if redact_all:
+            # 密钥读取（secret_get 任意模式及其补取）：只留长度；哈希指纹也不写（低熵值可反猜）
+            base["result_truncated"] = False
+            base["result_summary"] = "***"
+            base["result_redacted"] = True
+            base.pop("result_sha256", None)
+            return base
         text = _result_text(result) or raw
         text = _redact_text(text)
         truncated = len(text) > self.result_chars
         summary = text[:self.result_chars]
         if truncated:
             summary += f"...[+{len(text) - self.result_chars} chars]"
-        return {
-            "result_chars": len(raw),
-            "result_bytes": len(raw.encode("utf-8")),
-            "result_truncated": truncated,
-            "result_sha256": digest,
-            "result_summary": summary,
-        }
+        base["result_truncated"] = truncated
+        base["result_summary"] = summary
+        return base
 
     def summarize_error(self, text):
         return _clip(_redact_text(str(text)), self.error_chars)
@@ -1872,7 +1909,9 @@ class Upstream:
                          queue_len=len(self.waiting),
                          **({"error_code": _classify_error(err),
                              "error": self.logger.summarize_error(err)}
-                            if err else self.logger.summarize_result(job.result)))
+                            if err else self.logger.summarize_result(
+                                job.result,
+                                redact_all=_is_plaintext_secret_read(job.tool, job.params))))
         if err and not timed_out and ("died" in err.lower() or "not running" in err.lower()
                                       or "write failed" in err.lower()):
             self.restart_async(err[:120])
@@ -2387,7 +2426,9 @@ class AioServer:
                 info["error_code"] = _classify_error(job.error)
                 info["error"] = self.logger.summarize_error(job.error)
             elif job.result is not None:
-                info.update(self.logger.summarize_result(job.result))
+                info.update(self.logger.summarize_result(
+                    job.result,
+                    redact_all=_is_plaintext_secret_read(job.tool, job.params)))
             self.logger.emit("process_done", **info)
 
     def _env_for_process(self):
@@ -2895,7 +2936,9 @@ class AioServer:
                     elif (result.get("_meta") or {}).get("ticket"):
                         status = "queued"
                     if result:
-                        summary = self.logger.summarize_result(result)
+                        summary = self.logger.summarize_result(
+                            result,
+                            redact_all=_is_plaintext_secret_read(name, {"arguments": args}))
             fields = {
                 "call_id": mid,
                 "upstream": ctx["upstream"],

@@ -32,7 +32,7 @@ class FakeLogger:
     def summarize_error(self, err):
         return str(err)[:300]
 
-    def summarize_result(self, result):
+    def summarize_result(self, result, redact_all=False):
         return {}
 
 
