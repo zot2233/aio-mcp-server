@@ -117,11 +117,12 @@ class SidebarContractTests(unittest.TestCase):
         # 2026-12-12 用户令：三颗灯要齐，绿钮不再隐藏（窗口不可缩放，它是系统画出的禁用态）。
         self.assertIn("w.standardWindowButton(.zoomButton)?.isHidden = false", app)
         # 双击标题栏「铺满/收回」不再挂监听（实现留着，纯几何用例仍在测）。
-        self.assertIn("// installDoubleClickMonitor()", self.text)
+        # 2026-12-13 精简：原断言注释行；改断言「只有定义、没有调用」。
+        self.assertEqual(self.text.count("installDoubleClickMonitor"), 1)
 
     def test_back_lives_in_sidebar_not_detail_toolbar(self):
         start = self.text.index("private var sidebar: some View {")
-        end = self.text.index("/// 侧栏导航圆钮", start)
+        end = self.text.index("private func toolbarCircleButton", start)
         sidebar = self.text[start:end]
         self.assertIn('identifier: "aio.toolbar.back"', sidebar)
         # 2026-12-07 用户裁定：顶部只保留返回钮，首页钮删除（回首页改点侧栏标题）。
@@ -183,7 +184,8 @@ class SidebarContractTests(unittest.TestCase):
         self.assertIn('.font(.system(size: 12, weight: .medium, design: .monospaced))', self.text)
 
     def test_tool_description_has_no_arrow_placeholder(self):
-        self.assertIn("// 描述固定在第二行并占满整行", self.text)
+        # 2026-12-13 精简：原断言注释行；改断言描述文本与展开按钮同源。
+        self.assertIn("Text(t.flatDescription)", self.text)
         self.assertNotIn("Image(systemName: expandedToolDescriptions.contains(t.name)", self.text)
 
     def test_unidentified_clients_use_app_intent_icon(self):
@@ -266,7 +268,7 @@ class SidebarContractTests(unittest.TestCase):
         # 表头与数据行共用同一把尺子：都钉在 track（六列 + 五道列距）上。
         # 2026-12-12 实测：原来表头用 maxWidth:.infinity、数据行用列宽之和，
         # 六次 floor 的零头全丢在行尾，行 777 / 表头 780，选中底色右缘对不上。
-        start = self.text.index("// 表头与数据行共用同一组比例列。")
+        start = self.text.index("HStack(spacing: cols.spacing)")
         end = self.text.index("Divider().opacity(0.25)", start)
         self.assertIn(".frame(width: cols.track, alignment: .leading)", self.text[start:end])
         self.assertIn(".frame(width: columns.track, alignment: .leading)", self.text)

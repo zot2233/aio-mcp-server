@@ -1,19 +1,10 @@
 import CoreGraphics
 import Foundation
 
-/// 窗口平铺识别的纯几何规则。
-///
-/// macOS 没有公开的“当前是否半屏平铺”只读属性；这里用窗口 frame 与屏幕可见区域
-/// 的接近程度识别左/右半屏和接近整屏的平铺。它是状态转变判据，不是系统私有 API。
 enum WindowLayout {
     static let minimumContentSize = CGSize(width: 1100, height: 820)
     static let tolerance: CGFloat = 28
-    /// 首页与上游详情页共用的区块纵向节奏（标题卡 → 统计板 → 内容卡）。
-    /// 两页曾各写 10 / 16，同一窗口下节奏不一致；统一取 12，与页面水平 12pt 边距同值。
     static let sectionSpacing: CGFloat = 12
-    /// 2026-12-12 用户令：内容不再压进窗口圆角区。实测「备忘录」窗口 1280×846pt，
-    /// 其内容从窗口顶 92pt 才开始（上面是工具栏区），窗口 17pt 圆角完全落在工具栏区里。
-    /// 这里取 safeAreaTop - 18（safeAreaTop 实测 64 → 顶距 46pt），与侧栏首行同高。
     static func detailTopInset(safeAreaTop: CGFloat) -> CGFloat {
         safeAreaTop - 18
     }
@@ -22,15 +13,9 @@ enum WindowLayout {
         max(12, safeAreaBottom + 8)
     }
 
-    /// 全屏/最大化与最小窗口互切的动画时长区间。
-    /// 2026-12-06 用户指定 150–250ms；2026-12-07 用户反馈「太快」，放慢到 280–450ms。
     static let frameAnimationMinDuration: TimeInterval = 0.28
     static let frameAnimationMaxDuration: TimeInterval = 0.45
 
-
-    /// 按切换距离自适应时长：位移越大时长越长，整体锁定在 150–250ms。
-    /// 取左右、上下、宽、高四项位移的最大值，除以可见区域对角线归一化，
-    /// 使大屏与小屏、宽窗与窄窗的速度感一致（画面每秒位移比例相近）。
     static func frameAnimationDuration(from start: CGRect,
                                        to end: CGRect,
                                        visibleFrame: CGRect) -> TimeInterval {
@@ -66,8 +51,6 @@ enum WindowLayout {
             && (nearFullWidth || (nearHalfWidth && (anchoredLeft || anchoredRight)))
     }
 
-    /// 以当前窗口中心为锚计算目标 frame：四条边使用同一个动画进度，
-    /// 位移更长的边速度更快，最终同时到达。
     static func shouldScheduleFallback(wasTiled: Bool,
                                        isTiled: Bool,
                                        isFullScreen: Bool,
@@ -75,8 +58,6 @@ enum WindowLayout {
         wasTiled && !isTiled && !isFullScreen && !isAnimating
     }
 
-    /// 首选尺寸保持不变；只有屏幕可见区域确实更小时才降级。
-    /// maximum 为 .zero 表示当前拿不到屏幕信息，不猜测着缩小。
     static func contentSize(preferred: CGSize, maximum: CGSize) -> CGSize {
         guard maximum.width > 0, maximum.height > 0 else { return preferred }
         return CGSize(width: min(preferred.width, maximum.width),
@@ -84,11 +65,6 @@ enum WindowLayout {
     }
 
     /// 开窗目标与窗口最小约束的唯一口径（2026-12-13 复审 R7）。
-    ///
-    /// 原实现三处各算一套：两处开窗用「可见区 − chrome − 40」，最小约束用
-    /// 「可见区 − chrome」且两处开窗的最大高度口径也不同（−28−40 对 −80）。
-    /// 小屏上窗口会被更宽的 ≥ 约束顶回、贴边出屏。现在统一走这里：
-    /// target 与 minimum 都由「可见区 − chrome − 四周留白」推导，保证 minimum ≤ target。
     static func windowSizing(visibleFrame: CGRect,
                              chrome: CGSize,
                              edgeMargin: CGFloat = 8) -> (target: CGSize, minimum: CGSize) {
@@ -120,9 +96,6 @@ enum WindowLayout {
                       height: lerp(start.height, end.height))
     }
 
-    /// 双击标题栏的目标：普通/左右半屏窗口去铺满当前屏幕可见区域；
-    /// 已铺满或宽高均不小于可见区域时，回到以当前中心为锚的最小窗口。
-    /// `minimumFrame` 只用于携带实际窗口 frame 的尺寸（含标题栏等 chrome）。
     static func toggleTarget(current: CGRect,
                              minimumFrame: CGRect,
                              visibleFrame: CGRect) -> CGRect {

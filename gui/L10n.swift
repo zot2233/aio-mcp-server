@@ -6,7 +6,6 @@ enum AppLang: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// 所有界面文案的唯一资源；键缺失时回显键名，不在代码里留中文兜底。
 enum L10n {
     static var current: AppLang = .zh
 
@@ -91,7 +90,6 @@ enum L10n {
             "policy.off": "直通", "policy.fifo": "串行", "policy.limit": "限流",
             "policy.concurrency_label": "最大并发", "policy.max_concurrency": "最大并发 %d", "policy.timeout": "超时",
             "policy.priority": "优先级", "policy.apply": "应用",
-            // 2026-12-12 用户令：标题行三控件要更窄，标签用短名（顺序不变：并发→超时→优先）。
             "policy.conc_short": "并发", "policy.timeout_short": "超时", "policy.prio_short": "优先",
             "policy.current": "当前：%@，并发上限 %d，排队 %d，执行中 %d",
             "copy.socket": "复制 socket", "copy.http": "复制 HTTP 地址",
@@ -133,7 +131,6 @@ enum L10n {
             "add.help": "添加 MCP", "addsheet.title": "添加 MCP · 接入教程",
             "copy.fulltext": "复制全文", "label_colon": "：",
             // 2026-12-13 审查补口：这 10 个键此前只有英文表，中文界面按 L10n.get 的
-            // 「键缺失回显键名」口径会把 detail.summary.status 这类原文直接画到界面上。
             "detail.summary.upstream": "上游：%@",
             "detail.summary.status": "状态：%@ · 启用=%@ · 就绪=%@",
             "detail.summary.transport": "通道：%@ · 队列 %@ · 上限 %d · 超时 %ds · 优先级 %d",
@@ -296,10 +293,6 @@ enum L10n {
 }
 
 extension L10n {
-    /// 首次启动的界面语言：跟随系统首选语言列表。
-    /// 与密钥管家（secretcli）2026-12-13 的口径一致——首选列表里只要有中文就用中文
-    /// （本机首选 en-US、次选 zh-Hans-US，用户口径视为中文系统）；列表里没有中文时用英文。
-    /// 纯函数，Locale 由调用方传入，便于 tests/test_l10n.swift 直接断言。
     static func defaultLang(preferredLanguages: [String] = Locale.preferredLanguages) -> AppLang {
         let prefs = preferredLanguages.map { $0.lowercased() }
         if prefs.contains(where: { $0.hasPrefix("zh") }) { return .zh }
@@ -324,7 +317,6 @@ final class LangState: ObservableObject {
     }
 
     init() {
-        // 用户显式选过就用用户的；没有记录才跟随系统语言（不再无条件钉中文）。
         if let saved = UserDefaults.standard.string(forKey: Self.storageKey),
            let value = AppLang(rawValue: saved) {
             lang = value
