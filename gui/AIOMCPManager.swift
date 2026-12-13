@@ -703,57 +703,81 @@ private struct SoftTileModifier: ViewModifier {
     }
 }
 
-/// 外层卡片：只有一个 glassEffect，裁到圆角内，再统一加一档阴影。
-private struct GlassCardModifier: ViewModifier {
-    var radius: CGFloat
+/// 统一 Liquid Glass 表面（2026-12-13 用户令：侧栏、统计卡、筛选胶囊、调用列表、
+/// 详情页统一到 macOS 液态玻璃语言）。
+///
+/// 三层结构，深浅两外观各取一套强度：
+/// 1. 玻璃材质垫在内容**下层**——直接挂在外层容器上会把材质盖到内容之上（此前实测过）；
+/// 2. 受光高光描边：只在上缘亮、下缘收，圆角与描边宽度全局面统一；
+/// 3. 一档柔和投影给出层级：浮层（选中胶囊、菜单）比卡片更远更亮。
+private struct LiquidGlassSurface: ViewModifier {
+    var shape: AnyShape
+    var tint: Color?
+    /// 玻璃之上、内容之下的一层极淡底色：白底上给控件留出可辨的边界。
+    var veil: Color?
+    /// 1 = 卡片；2 = 浮层（28pt 胶囊、菜单）。
+    var level: Int
     @Environment(\.colorScheme) private var scheme
+
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        // 用户明确：卡片不用 Liquid Glass（大面积材质缩放掉帧、白底上与背景分不清）。
-        // 改用轻量半透明填充 + 细描边；玻璃只保留在分段控件与按钮上。
-        content
-            // 2026-12-12 用户令：卡片改用与侧栏完全相同的玻璃材质（同一 NSVisualEffectView），
-            // 固定色永远差 1–3 阶；同材质才能同色。
-            // 2026-12-12 用户令（观感统一）：玻璃直接取桌面会让卡片比页面暖一档，边界出现
-            // 「玻璃 vs 非玻璃」割裂。这里在材质之上再叠一层页面底色纱，收掉暖冷跳变、
-            // 保留透光；两处卡片修饰器同口径。
+        let dark = scheme == .dark
+        let floating = level >= 2
+        let rim = LinearGradient(
+            colors: dark
+                ? [Color.white.opacity(floating ? 0.42 : 0.24), Color.white.opacity(0.04)]
+                : [Color.white.opacity(floating ? 0.95 : 0.78), Color.black.opacity(0.05)],
+            startPoint: .top, endPoint: .bottom)
+        // 浮层只用一条均匀发丝边；卡片用上亮下收的受光渐变描边。
+        let border = floating
+            ? AnyShapeStyle(Color.primary.opacity(dark ? 0.20 : 0.12))
+            : AnyShapeStyle(rim)
+        return content
+            .clipShape(shape)
             .background {
                 ZStack {
-                    SidebarGlassBackground()
-                    // 2026-12-12 用户反馈「透过度太高」：纱层 0.55 → 0.86，
-                    // 卡片基本回到页面底色，只留一层极轻的材质透光。
-                    // 2026-12-12 用户反馈「深色模式卡片不可见」：0.94 把卡片压成与页面
-                    // 同一色。降到 0.62 让卡片比页面亮一档，深色再补 6% 白。
-                    Color(nsColor: .windowBackgroundColor).opacity(0.62)
-                    if scheme == .dark { Color.white.opacity(0.06) }
+                    Color.clear.glassEffect(glassStyle, in: shape)
+                    if let veil { shape.fill(veil) }
                 }
-                .clipShape(shape)
             }
-            .overlay(shape.strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.6))
-            .clipShape(shape)
+            // 2026-12-13 用户令：**整个面板不要投影**。玻璃本身带边缘折射与受光描边，
+            // 再叠投影在白底上会多出一圈灰边（筛选胶囊「奇怪阴影」即此）。
+            // 层级只靠材质亮度 + 描边表达：浮层 0.6pt 均匀发丝边，卡片 0.8pt 上亮下收渐变。
+            .overlay(shape.stroke(border, lineWidth: floating ? 0.6 : 0.8))
+    }
+
+    private var glassStyle: Glass {
+        if let tint { return .regular.tint(tint) }
+        return .regular
     }
 }
 
-/// 外层卡片（同心版）：用 SwiftUI 原生 ConcentricRectangle，圆角由所在容器自动计算，
-/// 不再写死数值。2026-12-12 用户令：顶部标题卡按苹果同心口径（内圆角 = 容器圆角 − 间距）。
-private struct ConcentricCardModifier: ViewModifier {
-    @Environment(\.colorScheme) private var scheme
+private extension View {
+    /// 卡片级液态玻璃：圆角由调用方给（统计卡 8 / 内容卡 8），四角与描边全局面一致。
+    func liquidGlassCard(_ radius: CGFloat, tint: Color? = nil) -> some View {
+        modifier(LiquidGlassSurface(
+            shape: AnyShape(RoundedRectangle(cornerRadius: radius, style: .continuous)),
+            tint: tint, level: 1))
+    }
+
+    /// 浮层级液态玻璃：筛选胶囊等 28pt 控件。
+    func liquidGlassCapsule(tint: Color? = nil, veil: Color? = nil) -> some View {
+        modifier(LiquidGlassSurface(shape: AnyShape(Capsule(style: .continuous)),
+                                    tint: tint, veil: veil, level: 2))
+    }
+}
+
+/// 外层卡片：只有一个玻璃层，裁到圆角内，再统一加一档阴影。
+private struct GlassCardModifier: ViewModifier {
+    var radius: CGFloat
     func body(content: Content) -> some View {
-        // 2026-12-12 用户令：内容退回工具栏下方（顶距 46pt），卡片不再位于窗口圆角区，
-        // 同心值必然算成 0；按 WWDC25-356 的兜底口径统一取 8pt，四角一致、不再有"没对齐"感。
-        let shape = ConcentricRectangle(corners: .concentric(minimum: 8), isUniform: true)
-        return content
-            // 2026-12-12 用户令：标题卡与其它卡片同用侧栏玻璃材质。
-            .background {
-                ZStack {
-                    SidebarGlassBackground()
-                    Color(nsColor: .windowBackgroundColor).opacity(0.62)
-                    if scheme == .dark { Color.white.opacity(0.06) }
-                }
-                .clipShape(shape)
-            }
-            .overlay(shape.stroke(Color.primary.opacity(0.16), lineWidth: 0.6))
-            .clipShape(shape)
+        content.liquidGlassCard(radius)
+    }
+}
+
+/// 外层卡片（同心版）：标题卡与其它卡片同一材质、同一 8pt 圆角。
+private struct ConcentricCardModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content.liquidGlassCard(8)
     }
 }
 
@@ -1848,9 +1872,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 // 卡片左右边与上方 MCP 列表行同宽（同走侧栏 12pt 内距），圆角 14 与窗口同心。
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                // 2026-12-12 用户令：侧栏内圆角统一 8pt（原 14）。
-                .background(Color.primary.opacity(0.07),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                // 2026-12-13 用户令：侧栏底部这张卡也要与其它卡同一套液态玻璃（原来是一块纯填充灰）。
+                .liquidGlassCard(8)
             }
         }
         .padding(.vertical, 2)
@@ -2627,9 +2650,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 .font(.system(size: 14, weight: .medium))
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
-                // 2026-12-12 用户令：圆角统一 8pt（原 10）。
-                .background(Color.primary.opacity(0.06),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                // 2026-12-13 用户令：语言按钮与卡片同材质（原来是纯填充灰块）。
+                .liquidGlassCard(8)
                 .overlay(alignment: .leading) {
                     if i18n.lang == l {
                         Image(systemName: "checkmark")
@@ -3276,6 +3298,8 @@ struct HomeDashboard: View {
     // 用户滚离顶部期间冻结列表内容：否则新行从顶部插入会把视图顶走，
     // 看起来仍然像「自动跟随」，只是方向相反。回顶部时解除冻结并切回实时数据。
     @State private var frozenCalls: [LogEvent]?
+    /// 列表当前纵向偏移：AX 翻页按它算「现在看到第几行」。
+    @State private var callsOffset: CGFloat = 0
     @State private var taskNotice = ""
     // 刷新按钮：环状对称旋转，最多 0.9 秒即停，不等慢请求。
     @State private var refreshing = false
@@ -3802,6 +3826,9 @@ struct HomeDashboard: View {
                 Text(label + T("label_colon"))
                 Text(value).lineLimit(1).truncationMode(.middle)
             }
+            // 一个胶囊 = 一个 AX 节点。两个 Text 各自成节点时，一行筛选择出 8 个
+            // AXMenuButton（每个胶囊两份），按名字语义点击会报「不能唯一命中」。
+            .accessibilityElement(children: .combine)
             // 2026-12-12 用户令：筛选胶囊定宽，选中值长度变化时不再把整行推得左右跳。
             .frame(width: 150, alignment: .leading)
             .font(.system(size: 12, weight: active ? .semibold : .medium))
@@ -3809,11 +3836,11 @@ struct HomeDashboard: View {
             .lineLimit(1)
             .padding(.horizontal, 11)
             .frame(height: 28)
-            .background(active ? (controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55))
-                        : Color.primary.opacity(0.07), in: .capsule)
-            .overlay(Capsule().strokeBorder(active ? Color.white.opacity(0.22)
-                                                   : Color.primary.opacity(0.10),
-                                            lineWidth: 0.5))
+            // 2026-12-13：胶囊同为液态玻璃——未生效是中性玻璃，生效才带品牌蓝。
+            .liquidGlassCapsule(
+                tint: active ? (controlActiveState == .key ? Brand.blue : Color.gray) : nil,
+                // 未生效胶囊在白卡片上必须仍看得出是一枚控件：给一层 4% 主色薄纱。
+                veil: active ? nil : Color.primary.opacity(0.045))
         }
         .buttonStyle(.plain)
         // 不用 .borderlessButton：该样式把 label 渲染成无边框accent色文字并吞掉玻璃胶囊背景
@@ -3954,11 +3981,24 @@ struct HomeDashboard: View {
                             // 2026-12-12 用户令：列表吃掉卡片剩余高度，不再在卡片底部留大片空白。
                             .frame(maxHeight: .infinity)
                             .scrollIndicators(.hidden)
+                            // 2026-12-13：AX 翻页滚动。此前辅助功能/AX 自动化对本列表
+                            // 发 AXScrollDownByPage 完全不动（SwiftUI 只认指针滚轮），
+                            // 读屏三指翻页与 CUA 都拿不到下一页。行高恒 26pt，按实时光偏移翻页。
+                            .accessibilityScrollAction { edge in
+                                guard !rows.isEmpty else { return }
+                                let pageRows = max(1, Int(geo.size.height / 26) - 1)
+                                let top = max(0, Int((callsOffset / 26).rounded()))
+                                let target = edge == .bottom
+                                    ? min(rows.count - 1, top + pageRows)
+                                    : max(0, top - pageRows)
+                                proxy.scrollTo(rows[target].id, anchor: .top)
+                            }
                             // 滚动期间冻结轮询落地，停下的下一个 tick 再补。
                             .onScrollPhaseChange { _, phase in
                                 RefreshGate.setScrolling(phase != .idle)
                             }
-                            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, _ in
+                            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in
+                                callsOffset = y
                                 RefreshGate.noteScrollActivity()
                             }
                             // calls 是「新→旧」倒序，最新一条在列表顶部。
@@ -4326,6 +4366,9 @@ struct UpstreamDetail: View {
     @State private var windowActive = NSApplication.shared.isActive
     // 标题改名：draftName 为编辑缓冲，显示统一走 displayName；up.name 始终只用于路由。
     @State private var editingName = false
+    /// 改名期间的「点别处」监听：SwiftUI 点不可聚焦区域不会让输入框失焦，
+    /// 所以用本地事件监听按命中测试判断这一下是不是落在输入框里。
+    @State private var outsideClickMonitor: Any?
     @State private var draftName = ""
     @State private var displayNameOverride: String?
     @State private var nameMessage = ""
@@ -4423,6 +4466,10 @@ struct UpstreamDetail: View {
                 pageIdentity.begin(up.name)
                 sync(serverQueue)
             }
+            .onChange(of: editingName) { _, editing in
+                if editing { installOutsideClickMonitor() } else { removeOutsideClickMonitor() }
+            }
+            .onDisappear { removeOutsideClickMonitor() }
             .onChange(of: up.name) { _, newName in
                 pageIdentity.begin(newName)
                 sync(serverQueue)
@@ -4525,8 +4572,10 @@ struct UpstreamDetail: View {
                         .onChange(of: draftName) { _, new in
                             displayNameOverride = new.isEmpty ? nil : new
                         }
+                        // 2026-12-13 用户令：点别处＝取消修改，不再「失焦即提交」。
+                        // 回车仍是提交（onSubmit 先置 editingName=false，这里的守卫避免再取消一次）。
                         .onChange(of: nameFocused) { _, focused in
-                            if !focused { commitName() }
+                            if !focused, editingName { cancelNameEdit() }
                         }
                         .accessibilityIdentifier("aio.detail.\(up.name).rename.input")
                 } else {
@@ -4639,8 +4688,46 @@ struct UpstreamDetail: View {
         .concentricCard()
     }
 
+    /// 改名期间挂上本地鼠标监听：按下点不在输入框内 → 取消修改。
+    /// 「在输入框内」用 AppKit hitTest 判定（沿父链找文本控件），不依赖坐标口径换算。
+    private func installOutsideClickMonitor() {
+        guard outsideClickMonitor == nil else { return }
+        outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { event in
+            guard let window = event.window,
+                  let hit = window.contentView?.hitTest(event.locationInWindow),
+                  !Self.isTextControl(hit) else { return event }
+            cancelNameEdit()
+            return event
+        }
+    }
+
+    private func removeOutsideClickMonitor() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+    }
+
+    /// SwiftUI 的输入框在 AppKit 里可能是 NSTextField/NSTextView，也可能是私有视图类；
+    /// 类名兜底，命中即视为「还在输入框里」，不取消。
+    private static func isTextControl(_ view: NSView) -> Bool {
+        var current: NSView? = view
+        while let v = current {
+            if v is NSTextField || v is NSTextView { return true }
+            let name = String(describing: type(of: v))
+            if name.contains("TextField") || name.contains("TextView")
+                || name.contains("TextEditor") { return true }
+            current = v.superview
+        }
+        return false
+    }
+
     private func cancelNameEdit() {
-        draftName = displayName
+        // 2026-12-13 用户令：点别处＝取消修改。
+        // 注意：输入时 onChange(of: draftName) 会把每个字符实时写进 displayNameOverride，
+        // 所以这里必须回到「服务端真值」而不是 displayName——否则刚输入的内容会被当成原名。
+        displayNameOverride = nil
+        draftName = up.displayLabel
         editingName = false
         nameFocused = false
         nameMessage = ""
