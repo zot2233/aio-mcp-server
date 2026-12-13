@@ -614,12 +614,6 @@ func durationText(_ ms: Double?) -> String {
 enum Brand {
     static let blue = Color(red: 0.353, green: 0.784, blue: 0.980)
 
-    /// 2026-12-13 审查 C6：白字/白图标压在品牌浅蓝 #5AC8FA 上对比度只有 1.9:1
-    /// （WCAG 正文要求 4.5:1），色块里的白字基本看不清。深蓝 #0B5FB0 上的
-    /// 白字对比 6.4:1。只用于「自带白字/白图标」的色块，品牌浅蓝本身保留。
-    static let actionBlue = Color(red: 0x0B / 255.0, green: 0x5F / 255.0,
-                                  blue: 0xB0 / 255.0)
-
     /// 卡片底色 = 侧栏玻璃同色（2026-12-12 用户令）。浅色取实测侧栏 #E4E3E2，
     /// 深色取对应的中性灰；这是固定色，不随桌面壁纸变化（玻璃侧栏会变）。
     static let cardFill: Color = {
@@ -2032,7 +2026,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                         .contentShape(Circle())
                         // 2026-12-07：macOS 27 SDK 的液态玻璃（带色），与返回钮同一材质、
                         // 同一 36pt 正圆；窗口不是最前面时蓝色褪成灰色。
-                        .glassEffect(.regular.tint(controlActiveState == .key ? Brand.actionBlue : Color.gray)
+                        .glassEffect(.regular.tint(controlActiveState == .key ? Brand.blue : Color.gray)
                                         .interactive(), in: .circle)
                 }
                 .buttonStyle(.plain)
@@ -3761,7 +3755,7 @@ struct HomeDashboard: View {
                 // 与侧栏返回钮、加号同一规格；窗口不是最前面时褪成灰色。
                 .frame(width: 36, height: 36)
                 .contentShape(Circle())
-                .glassEffect(.regular.tint(controlActiveState == .key ? Brand.actionBlue : Color.gray)
+                .glassEffect(.regular.tint(controlActiveState == .key ? Brand.blue : Color.gray)
                                 .interactive(), in: .circle)
             }
             .buttonStyle(.plain)
@@ -3906,7 +3900,7 @@ struct HomeDashboard: View {
             .frame(height: 28)
             // 2026-12-13：胶囊同为液态玻璃——未生效是中性玻璃，生效才带品牌蓝。
             .liquidGlassCapsule(
-                tint: active ? (controlActiveState == .key ? Brand.actionBlue : Color.gray) : nil,
+                tint: active ? (controlActiveState == .key ? Brand.blue : Color.gray) : nil,
                 // 未生效胶囊在白卡片上必须仍看得出是一枚控件：给一层 4% 主色薄纱。
                 veil: active ? nil : Color.primary.opacity(0.045))
         }
@@ -4699,7 +4693,7 @@ struct UpstreamDetail: View {
                         .frame(width: 36, height: 36)
                         .background(WindowFrameReporter { toggleFrameInWindow = $0 })
                         .liquidGlassCapsule(
-                            tint: editingName ? (controlActiveState == .key ? Brand.actionBlue : Color.gray)
+                            tint: editingName ? (controlActiveState == .key ? Brand.blue : Color.gray)
                                               : nil,
                             veil: editingName ? nil : Color.primary.opacity(0.045))
                         .animation(Motion.easeOut(0.18), value: editingName)
@@ -5385,7 +5379,7 @@ private struct AddMCPSheet: View {
                 }
                 .buttonStyle(.glassProminent)
                 // 2026-12-13 审查 C6：白字按钮改用深蓝，保证可读。
-                .tint(Brand.actionBlue)
+                .tint(Brand.blue)
                 .accessibilityIdentifier("aio.addsheet.copy")
                 .accessibilityLabel(Text(T("copy.fulltext")))
                 Button { dismiss() } label: {
@@ -5855,7 +5849,7 @@ private struct ToolsCard: View, Equatable {
                         .foregroundStyle(pickerTool == t.name ? Color.white : Color.primary)
                         .padding(.horizontal, 8).padding(.vertical, 4)
                         .background(pickerTool == t.name
-                                    ? (controlActiveState == .key ? Brand.actionBlue : Color.gray.opacity(0.55))
+                                    ? (controlActiveState == .key ? Brand.blue : Color.gray.opacity(0.55))
                                     : Color.primary.opacity(0.08), in: Capsule())
                         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08),
                                                         lineWidth: 0.5))
