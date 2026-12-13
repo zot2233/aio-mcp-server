@@ -893,101 +893,77 @@ class Scheduler:
                         pass
                 time.sleep(0.05)
 
+    def _cancel_jobs_locked(self, match, state="cancelled", result=None):
+        """cv 持锁：按谓词取消 waiting/reserved 中仍未取消的 job。
+
+        cancel_pool（H3：上游停用/停机/kill switch）与 cancel_connection
+        （M10：下游断连）共用这一内核：置 state、写 finished_at、释放
+        group_owner、event.set；有变化时重算位置并 notify。
+        result(job) 可选，用于给被取消的任务填错误信封。
+        返回 (被取消的 job 列表, 剩余排队快照)；排队者通知由调用方在锁外做。
+        running 中的 job 不动（上游已在执行，强行中断会让连接变脏）。
+        """
+        hit = []
+        for bucket in (self.waiting, getattr(self, "reserved", [])):
+            for j in list(bucket):
+                if j.cancelled or not match(j):
+                    continue
+                j.cancelled = True
+                j.state = state
+                j.finished_at = j.finished_at or time.time()
+                if result is not None:
+                    j.result = result(j)
+                bucket.remove(j)
+                if j.group and self.group_owner.get(j.group) is j:
+                    self.group_owner.pop(j.group, None)
+                j.event.set()
+                hit.append(j)
+        if hit:
+            self._recompute_locked()
+            self.cv.notify_all()
+        return hit, list(self.waiting)
+
     def cancel_pool(self, pool_name, reason="UPSTREAM_DOWN"):
         """取消某上游池里全部仍在排队的 job（2026-12-13 审查 H3）。
 
-        上游被停用/停机/kill switch 之后，这些 job 永远等不到执行：
-        - `_pick_locked` 对 ever_ready and not ready 的池只会跳过，不会推进；
-        - `Upstream.stop` 只杀进程不清队列；
-        - `_prune_loop` 只清有 finished_at 的 job，排队 job 永远没有它。
-        结果队列与互斥组被永久占住。这里统一结清：waiting/reserved 中属于该池的
-        任务置 reason 状态、写 finished_at、释放 group_owner、event.set，锁外通知。
-
-        running 中的不动：上游进程已被 stop 杀掉后，_execute 会自然收尾。
-        返回被取消的条数。
+        上游被停用/停机/kill switch 之后这些 job 永远等不到执行（_pick_locked
+        对 not ready 的池只跳过、stop 不清队列、prune 只清有 finished_at 的），
+        队列与互斥组会被永久占住。返回被取消的条数。
         """
         if not pool_name:
             return 0
-        n = 0
-        waiters = []
+
+        def _result(j):
+            return {"content": [{"type": "text",
+                                 "text": f"{j.tool} 未执行：上游 {pool_name} 不可用（{reason}）"}],
+                    "isError": True}
+
         with self.cv:
-            for j in list(self.waiting):
-                if j.pool is not None and j.pool.name == pool_name and not j.cancelled:
-                    j.cancelled = True
-                    j.state = reason
-                    j.finished_at = j.finished_at or time.time()
-                    j.result = {"content": [{"type": "text",
-                                             "text": f"{j.tool} 未执行：上游 "
-                                                     f"{pool_name} 不可用（{reason}）"}],
-                                "isError": True}
-                    self.waiting.remove(j)
-                    if j.group and self.group_owner.get(j.group) is j:
-                        self.group_owner.pop(j.group, None)
-                    j.event.set()
-                    n += 1
-            for j in list(getattr(self, "reserved", [])):
-                if j.pool is not None and j.pool.name == pool_name and not j.cancelled:
-                    j.cancelled = True
-                    j.state = reason
-                    j.finished_at = j.finished_at or time.time()
-                    j.result = {"content": [{"type": "text",
-                                             "text": f"{j.tool} 未执行：上游 "
-                                                     f"{pool_name} 不可用（{reason}）"}],
-                                "isError": True}
-                    self.reserved.remove(j)
-                    j.event.set()
-                    n += 1
-            if n:
-                self._recompute_locked()
-                self.cv.notify_all()
-                waiters = list(self.waiting)
+            hit, waiters = self._cancel_jobs_locked(
+                lambda j: j.pool is not None and j.pool.name == pool_name,
+                state=reason, result=_result)
         for w in waiters:
             w.notify_update()
-        if n:
-            self.logger.log(f"cancel_pool up={pool_name} n={n} reason={reason}")
-        return n
+        if hit:
+            self.logger.log(f"cancel_pool up={pool_name} n={len(hit)} reason={reason}")
+        return len(hit)
 
     def cancel_connection(self, connection_id, reason="client disconnected"):
         """取消某下游连接名下仍在排队的 job（2026-12-13 审查 M10）。
 
         客户端断开后结果已无人接收；继续排队只会占住队列位与互斥组。
-        只动 waiting/reserved，running 保持原样（上游已在执行）。
         返回被取消的条数。
         """
         if not connection_id:
             return 0
-        n = 0
-        waiters = []
         with self.cv:
-            for j in list(self.waiting):
-                if (getattr(j, "connection_id", None) == connection_id
-                        and not j.cancelled):
-                    j.cancelled = True
-                    j.state = "cancelled"
-                    j.finished_at = j.finished_at or time.time()
-                    self.waiting.remove(j)
-                    if j.group and self.group_owner.get(j.group) is j:
-                        self.group_owner.pop(j.group, None)
-                    j.event.set()
-                    n += 1
-            for j in list(getattr(self, "reserved", [])):
-                if (getattr(j, "connection_id", None) == connection_id
-                        and not j.cancelled):
-                    j.cancelled = True
-                    j.state = "cancelled"
-                    j.finished_at = j.finished_at or time.time()
-                    self.reserved.remove(j)
-                    j.event.set()
-                    n += 1
-            if n:
-                self._recompute_locked()
-                self.cv.notify_all()
-                waiters = list(self.waiting)
+            hit, waiters = self._cancel_jobs_locked(
+                lambda j: getattr(j, "connection_id", None) == connection_id)
         for w in waiters:
             w.notify_update()
-        if n:
-            self.logger.log(f"cancel_connection conn={connection_id} n={n} {reason}")
-        return n
+        if hit:
+            self.logger.log(f"cancel_connection conn={connection_id} n={len(hit)} {reason}")
+        return len(hit)
 
     def _expire_stale_locked(self):
         """排队超龄兜底（cv 持锁调用）：超时未开跑的任务判 error 并结清。"""

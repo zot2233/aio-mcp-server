@@ -41,31 +41,22 @@ class BodyTooLarge(Exception):
         super().__init__(f"body too large: {size}")
 
 
-def set_recv_timeout(sock, seconds):
-    """只设接收超时（SO_RCVTIMEO），不碰 socket 级 timeout。
-
-    2026-12-13 复审 R1：do_POST 原来调 connection.settimeout(120) 读请求体，
-    这是 Python 级超时，同时作用于读写，会盖掉 SO_SNDTIMEO 的 10 秒发送超时
-    （实测：只设 SO_SNDTIMEO 时 10.0s 准时报错，先 settimeout 则按 120s 算）。
-    """
+def _set_sock_timeout(sock, opt, seconds):
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO,
+        sock.setsockopt(socket.SOL_SOCKET, opt,
                         struct.pack("ll", int(max(0, seconds)), 0))
     except Exception:
         pass
+
+
+def set_recv_timeout(sock, seconds):
+    """只设接收超时（SO_RCVTIMEO）。do_POST 读体用它，不碰发送侧。"""
+    _set_sock_timeout(sock, socket.SO_RCVTIMEO, seconds)
 
 
 def set_send_timeout(sock, seconds):
-    """只设发送超时，不影响读：慢客户端写满内核缓冲后写调用会超时抛错。
-
-    H1 修复配套：若不设超时，写线程可能永久阻塞在内核 send 上，
-    连接再也关不掉。SO_SNDTIMEO 在 macOS/Linux 的 timeval 都是两个 long。
-    """
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO,
-                        struct.pack("ll", int(max(0, seconds)), 0))
-    except Exception:
-        pass
+    """只设发送超时（SO_SNDTIMEO）。AF_UNIX 生效；TCP 上不可靠，见 write_with_timeout。"""
+    _set_sock_timeout(sock, socket.SO_SNDTIMEO, seconds)
 
 
 def make_drop_logger(hub, name, every=100):
