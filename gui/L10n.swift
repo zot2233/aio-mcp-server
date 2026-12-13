@@ -1,4 +1,5 @@
 import SwiftUI
+import Foundation
 
 enum AppLang: String, CaseIterable, Identifiable {
     case zh, en
@@ -131,6 +132,17 @@ enum L10n {
             "hub.encode_failed": "请求编码失败",
             "add.help": "添加 MCP", "addsheet.title": "添加 MCP · 接入教程",
             "copy.fulltext": "复制全文", "label_colon": "：",
+            // 2026-12-13 审查补口：这 10 个键此前只有英文表，中文界面按 L10n.get 的
+            // 「键缺失回显键名」口径会把 detail.summary.status 这类原文直接画到界面上。
+            "detail.summary.upstream": "上游：%@",
+            "detail.summary.status": "状态：%@ · 启用=%@ · 就绪=%@",
+            "detail.summary.transport": "通道：%@ · 队列 %@ · 上限 %d · 超时 %ds · 优先级 %d",
+            "detail.summary.realtime": "实时：排队 %d · 执行 %d · 工具 %d",
+            "detail.summary.duration": "耗时：%d 次 · 平均 %@ · P95 %@ · 最长 %@",
+            "detail.summary.tools": "工具：",
+            "detail.summary.tool": "  - %@（上限 %d）",
+            "detail.summary.issues": "最近 warn / error：",
+            "copy.summary": "复制摘要", "copy.summary_help": "复制上游摘要",
             "detail.missing": "无法打开上游：%@",
             "detail.missing_hint": "该上游不在当前状态列表里，请刷新后重试。",
         ],
@@ -267,6 +279,18 @@ enum L10n {
     ]
 }
 
+extension L10n {
+    /// 首次启动的界面语言：跟随系统首选语言列表。
+    /// 与密钥管家（secretcli）2026-12-13 的口径一致——首选列表里只要有中文就用中文
+    /// （本机首选 en-US、次选 zh-Hans-US，用户口径视为中文系统）；列表里没有中文时用英文。
+    /// 纯函数，Locale 由调用方传入，便于 tests/test_l10n.swift 直接断言。
+    static func defaultLang(preferredLanguages: [String] = Locale.preferredLanguages) -> AppLang {
+        let prefs = preferredLanguages.map { $0.lowercased() }
+        if prefs.contains(where: { $0.hasPrefix("zh") }) { return .zh }
+        return .en
+    }
+}
+
 func T(_ key: String, _ args: CVarArg...) -> String {
     let format = L10n.get(key, L10n.current)
     return args.isEmpty ? format : String(format: format, arguments: args)
@@ -284,8 +308,14 @@ final class LangState: ObservableObject {
     }
 
     init() {
-        let saved = UserDefaults.standard.string(forKey: Self.storageKey) ?? AppLang.zh.rawValue
-        let value = AppLang(rawValue: saved) ?? .zh
+        // 用户显式选过就用用户的；没有记录才跟随系统语言（不再无条件钉中文）。
+        if let saved = UserDefaults.standard.string(forKey: Self.storageKey),
+           let value = AppLang(rawValue: saved) {
+            lang = value
+            L10n.current = value
+            return
+        }
+        let value = L10n.defaultLang()
         lang = value
         L10n.current = value
     }

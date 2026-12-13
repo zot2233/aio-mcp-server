@@ -2079,8 +2079,12 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         // 直径 36pt、与红绿灯同一行（中心离窗口顶 25.75pt）、右缘距侧栏分隔线 8pt（与「+」对齐）。
         // 系统侧栏钮由 AppDelegate 从窗口 toolbar 摘除。
         .overlay(alignment: .topTrailing) {
+            // 2026-12-13 审查：首页且无历史时这颗钮原来照常亮着、点下去什么也不发生
+            // （goBack 直接落到「已在首页」分支返回）。按系统惯例置灰并禁用，AX 同步 disabled。
             toolbarCircleButton(symbol: "chevron.left", help: T("back"),
-                                identifier: "aio.toolbar.back") { goBack() }
+                                identifier: "aio.toolbar.back",
+                                dimmed: !canGoBack) { goBack() }
+                .disabled(!canGoBack)
                 // 2026-12-12 用户令：返回键与行尾 pin 图标同一条中心线（pin 中心 583pt，
                 // 按钮原中心 587pt，故右内距 8→12）。
                 .padding(.trailing, 12)
@@ -2195,6 +2199,13 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         withAnimation(Motion.spring(duration: 0.34, bounce: 0.24)) {
             selected = target
         }
+    }
+
+    /// 返回键是否有去处：还有历史，或当前不在首页。
+    /// 首页首次进入时两者都不成立——此时返回键必须是禁用态，否则是个「看着能点、点了没反应」的死键。
+    private var canGoBack: Bool {
+        if !navHistory.isEmpty { return true }
+        return (selected ?? HomeKey.id) != HomeKey.id
     }
 
     /// 返回上一来源页；无历史时回首页（启动直开详情等兜底）。
