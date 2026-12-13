@@ -7,6 +7,7 @@ import datetime as _dt
 import json
 import os
 import sys
+
 HOME = os.path.expanduser("~")
 SRC = os.path.join(HOME, "Library/Application Support/MacRemote/tools.json")
 DST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "process_tools.json")
@@ -14,6 +15,8 @@ KEEP = [
     "id", "name", "summary", "executablePath", "argumentPattern", "parameters",
     "timeoutSeconds", "outputByteLimit", "capability", "category",
 ]
+
+
 def main():
     with open(SRC, encoding="utf-8") as f:
         raw = json.load(f)
@@ -43,5 +46,7 @@ def main():
     for m in missing:
         print("  MISSING", m)
     return 0 if len(tools) == 39 and not missing else 1
+
+
 if __name__ == "__main__":
     sys.exit(main())

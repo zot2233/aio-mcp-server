@@ -1,14 +1,19 @@
 import SwiftUI
 import Foundation
+
 enum AppLang: String, CaseIterable, Identifiable {
     case zh, en
     var id: String { rawValue }
 }
+
+/// 所有界面文案的唯一资源；键缺失时回显键名，不在代码里留中文兜底。
 enum L10n {
     static var current: AppLang = .zh
+
     static func get(_ key: String, _ lang: AppLang) -> String {
         table[lang]?[key] ?? key
     }
+
     static let table: [AppLang: [String: String]] = [
         .zh: [
             "lang.zh": "中文", "lang.en": "English", "language": "语言",
@@ -19,6 +24,7 @@ enum L10n {
             "tools_mode": "%d 工具 · %@", "copy": "复制", "copy_all": "复制全部",
             "copied": "已复制", "back_home": "返回首页", "back": "返回", "enable": "启用",
             "list.sep": "、", "no_data": "—",
+
             "health.ok": "运行正常", "health.warn": "需要留意", "health.error": "存在异常",
             "health.help.ok": "全部上游 ready，队列为 0，近 30 分钟无 warn / error",
             "health.reason.errors": "近 30 分钟 %d 条 error / 拒绝调用",
@@ -31,12 +37,14 @@ enum L10n {
             "health.reason.running": "执行中 %d",
             "health.reason.warn": "近 30 分钟 %d 条 warn",
             "health.no_status": "中枢状态不可用",
+
             "metric.queued": "排队中", "metric.waiting": "等待调度",
             "metric.running": "执行中", "metric.global_limit": "全局并发上限 %@",
             "metric.recent_calls": "近 %d 次调用",
             "metric.issues": "异常", "metric.issues_caption": "与列表同窗的失败调用",
             "header.pid": "PID %d", "header.upstreams_tools": "%d 上游 · %d 工具",
             "header.last_activity": "最后活动 %@", "header.live": "· 实时 2s",
+
             "upstream.status": "上游状态", "upstream.ready_ratio": "就绪 %d / %d",
             "upstream.queue": "排队 %d", "upstream.active": "执行 %d",
             "upstream.tools": "%d 工具", "upstream.help": "查看 %@ 详情",
@@ -45,6 +53,7 @@ enum L10n {
             "a11y.select": "选择", "a11y.edit": "编辑",
             "a11y.increase": "增加", "a11y.decrease": "减少",
             "a11y.on": "开", "a11y.off": "关",
+
             "calls.title": "最近工具调用",
             "col.time": "时间", "col.tool": "工具", "col.upstream": "上游", "col.client": "下游",
             "col.duration": "耗时", "col.result": "结果",
@@ -63,9 +72,11 @@ enum L10n {
             "call.result_copied": "任务 #%d 的完整结果已复制",
             "call.result_not_ready": "任务 #%d 的结果尚未到达",
             "calls.copy_help": "复制这条调用", "calls.empty": "暂无调用记录",
+
             "issues.title": "异常摘要", "issues.empty": "近 %d 条日志内无 warn / error",
             "issues.copy_help": "复制这条异常", "issues.copy_all_help": "复制全部异常摘要",
             "log.rejected": "调用被拒绝：%@", "log.queue_error": "排队执行失败",
+
             "detail.transport": "通道 %@ · 队列 %@", "detail.up_limit": "上游并发上限 %d",
             "detail.rename_help": "点击名称可修改显示名", "detail.rename_save": "保存名称",
             "detail.rename_edit": "修改名称",
@@ -80,6 +91,7 @@ enum L10n {
             "policy.off": "直通", "policy.fifo": "串行", "policy.limit": "限流",
             "policy.concurrency_label": "最大并发", "policy.max_concurrency": "最大并发 %d", "policy.timeout": "超时",
             "policy.priority": "优先级", "policy.apply": "应用",
+            // 2026-12-12 用户令：标题行三控件要更窄，标签用短名（顺序不变：并发→超时→优先）。
             "policy.conc_short": "并发", "policy.timeout_short": "超时", "policy.prio_short": "优先",
             "policy.current": "当前：%@，并发上限 %d，排队 %d，执行中 %d",
             "copy.socket": "复制 socket", "copy.http": "复制 HTTP 地址",
@@ -104,11 +116,13 @@ enum L10n {
             "duration.empty": "本日志窗口内暂无该上游的调用记录",
             "detail.issues_title": "最近 warn / error", "detail.issues_count": "%d 条",
             "detail.issues_empty": "近 30 分钟无该上游的 warn / error",
+
             "oauth.title": "授权", "oauth.authorized": "已授权", "oauth.expiring": "将过期",
             "oauth.needs_reauth": "需重授权", "oauth.none": "未授权",
             "oauth.valid": "令牌有效期：%d 小时 %d 分",
             "oauth.begin": "授权 / 重新授权", "oauth.revoke": "撤销",
             "oauth.waiting": "等待授权完成…", "oauth.begin_failed": "无法打开授权页",
+
             "downstream.red_dot_help": "红点：近 5 分钟内有下游 IDE 活跃", "downstream.device": "本机：%@",
             "hub.socket_failed": "socket 连接失败",
             "hub.status_failed": "读取中枢状态失败，界面可能显示旧数据",
@@ -119,6 +133,7 @@ enum L10n {
             "add.help": "添加 MCP", "addsheet.title": "添加 MCP · 接入教程",
             "copy.fulltext": "复制全文", "label_colon": "：",
             // 2026-12-13 审查补口：这 10 个键此前只有英文表，中文界面按 L10n.get 的
+            // 「键缺失回显键名」口径会把 detail.summary.status 这类原文直接画到界面上。
             "detail.summary.upstream": "上游：%@",
             "detail.summary.status": "状态：%@ · 启用=%@ · 就绪=%@",
             "detail.summary.transport": "通道：%@ · 队列 %@ · 上限 %d · 超时 %ds · 优先级 %d",
@@ -148,6 +163,7 @@ enum L10n {
             "tools_mode": "%d tools · %@", "copy": "Copy", "copy_all": "Copy all",
             "copied": "Copied", "back_home": "Back to Home", "back": "Back", "enable": "Enabled",
             "list.sep": ", ", "no_data": "—",
+
             "health.ok": "All systems normal", "health.warn": "Needs attention",
             "health.error": "Errors detected",
             "health.help.ok": "All upstreams ready, queue empty, no warn / error in 30 min",
@@ -161,12 +177,14 @@ enum L10n {
             "health.reason.running": "%d running",
             "health.reason.warn": "%d warnings in last 30 min",
             "health.no_status": "Hub status unavailable",
+
             "metric.queued": "Queued", "metric.waiting": "Waiting for dispatch",
             "metric.running": "Running", "metric.global_limit": "Global limit %@",
             "metric.recent_calls": "Last %d calls",
             "metric.issues": "Issues", "metric.issues_caption": "Failed calls · same window as list",
             "header.pid": "PID %d", "header.upstreams_tools": "%d upstreams · %d tools",
             "header.last_activity": "Last activity %@", "header.live": "· live 2s",
+
             "upstream.status": "Upstream status", "upstream.ready_ratio": "Ready %d / %d",
             "upstream.queue": "%d queued", "upstream.active": "%d running",
             "upstream.tools": "%d tools", "upstream.help": "Open %@ details",
@@ -175,6 +193,7 @@ enum L10n {
             "a11y.select": "Select", "a11y.edit": "Edit",
             "a11y.increase": "Increase", "a11y.decrease": "Decrease",
             "a11y.on": "On", "a11y.off": "Off",
+
             "calls.title": "Recent tool calls",
             "col.time": "Time", "col.tool": "Tool", "col.upstream": "Upstream", "col.client": "Client",
             "col.duration": "Duration", "col.result": "Result",
@@ -193,9 +212,11 @@ enum L10n {
             "call.result_copied": "Full result of task #%d copied",
             "call.result_not_ready": "Result for task #%d is not ready",
             "calls.copy_help": "Copy this call", "calls.empty": "No calls yet",
+
             "issues.title": "Recent issues", "issues.empty": "No warn / error in last %d log lines",
             "issues.copy_help": "Copy this issue", "issues.copy_all_help": "Copy all issues",
             "log.rejected": "Call rejected: %@", "log.queue_error": "Queued execution failed",
+
             "detail.transport": "Transport %@ · Queue %@", "detail.up_limit": "Upstream limit %d",
             "detail.rename_help": "Click the name to rename", "detail.rename_save": "Save name",
             "detail.rename_edit": "Rename",
@@ -242,12 +263,14 @@ enum L10n {
             "detail.summary.tools": "Tools:", "detail.summary.tool": "  - %@ (limit %d)",
             "detail.summary.issues": "Recent warn / error:",
             "copy.summary": "Copy summary", "copy.summary_help": "Copy upstream summary",
+
             "oauth.title": "Authorization", "oauth.authorized": "Authorized",
             "oauth.expiring": "Expiring", "oauth.needs_reauth": "Needs re-auth",
             "oauth.none": "Not authorized",
             "oauth.valid": "Token valid: %d h %d min",
             "oauth.begin": "Authorize", "oauth.revoke": "Revoke",
             "oauth.waiting": "Waiting for authorization…", "oauth.begin_failed": "Could not open authorization page",
+
             "downstream.red_dot_help": "Red dot: a downstream IDE was active within the last 5 min",
             "downstream.device": "This Mac: %@",
             "hub.socket_failed": "socket connection failed",
@@ -271,19 +294,27 @@ enum L10n {
         ],
     ]
 }
+
 extension L10n {
+    /// 首次启动的界面语言：跟随系统首选语言列表。
+    /// 与密钥管家（secretcli）2026-12-13 的口径一致——首选列表里只要有中文就用中文
+    /// （本机首选 en-US、次选 zh-Hans-US，用户口径视为中文系统）；列表里没有中文时用英文。
+    /// 纯函数，Locale 由调用方传入，便于 tests/test_l10n.swift 直接断言。
     static func defaultLang(preferredLanguages: [String] = Locale.preferredLanguages) -> AppLang {
         let prefs = preferredLanguages.map { $0.lowercased() }
         if prefs.contains(where: { $0.hasPrefix("zh") }) { return .zh }
         return .en
     }
 }
+
 func T(_ key: String, _ args: CVarArg...) -> String {
     let format = L10n.get(key, L10n.current)
     return args.isEmpty ? format : String(format: format, arguments: args)
 }
+
 final class LangState: ObservableObject {
     static let storageKey = "aio.gui.lang"
+
     @Published var lang: AppLang {
         didSet {
             L10n.current = lang
@@ -291,7 +322,9 @@ final class LangState: ObservableObject {
             UserDefaults.standard.synchronize()   // 立即落盘，重建 app 后语言不回退
         }
     }
+
     init() {
+        // 用户显式选过就用用户的；没有记录才跟随系统语言（不再无条件钉中文）。
         if let saved = UserDefaults.standard.string(forKey: Self.storageKey),
            let value = AppLang(rawValue: saved) {
             lang = value

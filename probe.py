@@ -5,8 +5,11 @@ import json
 import os
 import socket
 import sys
+
 HOME = os.path.expanduser("~")
 SOCK = os.environ.get("AIO_MCP_SOCK", os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock"))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--socket", default=SOCK)
@@ -17,12 +20,15 @@ def main():
     ap.add_argument("--args", default="{}")
     ap.add_argument("--raw", action="store_true")
     args = ap.parse_args()
+
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(args.socket)
     f = s.makefile("rwb")
+
     def send(obj):
         f.write((json.dumps(obj) + "\n").encode())
         f.flush()
+
     def recv(mid):
         while True:
             line = f.readline()
@@ -34,6 +40,7 @@ def main():
                 continue
             if msg.get("id") == mid:
                 return msg
+
     send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
           "params": {"protocolVersion": "2024-11-05", "capabilities": {},
                      "clientInfo": {"name": "probe", "version": "0"}}})
@@ -75,5 +82,7 @@ def main():
             return 1
         return 1 if result.get("isError") else 0
     return 0
+
+
 if __name__ == "__main__":
     sys.exit(main())

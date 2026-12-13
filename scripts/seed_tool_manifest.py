@@ -12,10 +12,13 @@ import os
 import socket
 import sys
 import time
+
 SOCK = os.path.expanduser(os.environ.get(
     "AIO_SOCK", "~/.config/aisandbox/aio-mcp/server.sock"))
 OUT = os.path.expanduser(os.environ.get(
     "AIO_MANIFEST_OUT", "~/.config/aisandbox/aio-mcp/tool_manifest.json"))
+
+
 def rpc(s, mid, method, params=None):
     req = {"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}}
     s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode())
@@ -39,6 +42,8 @@ def rpc(s, mid, method, params=None):
         if msg.get("id") == mid:
             return msg
     raise RuntimeError(f"no response for id={mid}")
+
+
 def main():
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(20)
@@ -51,11 +56,13 @@ def main():
     admin_tools = (rpc(s, 3, "admin/tools") or {}).get("result") or {}
     listing = (rpc(s, 4, "tools/list") or {}).get("result") or {}
     s.close()
+
     schemas = {}
     for t in listing.get("tools") or []:
         if isinstance(t, dict) and t.get("name"):
             schemas[t["name"]] = t.get("inputSchema") or \
                 {"type": "object", "properties": {}}
+
     groups = admin_tools.get("groups") or {}
     manifest = {"version": 1,
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -80,12 +87,14 @@ def main():
         if tools:
             manifest["upstreams"][name] = {"tools": tools}
             detail.append((name, len(tools)))
+
     total = sum(n for _, n in detail)
     tmp = f"{OUT}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=1)
     os.chmod(tmp, 0o600)
     os.replace(tmp, OUT)
+
     print(f"manifest={OUT}")
     print(f"upstreams={len(detail)} tools={total}")
     for name, n in detail:
@@ -94,5 +103,7 @@ def main():
                if u.get("name") not in manifest["upstreams"]]
     if missing:
         print(f"WARN upstreams without tools: {missing}")
+
+
 if __name__ == "__main__":
     main()

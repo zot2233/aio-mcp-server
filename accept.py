@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 SHIM = os.path.join(BASE, "shim.py")
 HUB = os.path.join(BASE, "server.py")
@@ -19,6 +20,8 @@ DEFAULT_SOCK = os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock")
 DEFAULT_LOG_DIR = os.path.expanduser(
     "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/logs/aio-mcp")
 MACREMOTE_TOOLS = os.path.expanduser("~/Library/Application Support/MacRemote/tools.json")
+
+
 class Client:
     def __init__(self, tag, sock, timeout=20):
         env = os.environ.copy()
@@ -46,6 +49,7 @@ class Client:
         if not msg:
             raise RuntimeError(f"{tag} tools/list timeout")
         self.tools = (msg.get("result") or {}).get("tools") or []
+
     def _reader(self):
         for line in self.p.stdout:
             line = line.strip()
@@ -61,6 +65,7 @@ class Client:
             elif "id" in msg:
                 with self.lock:
                     self.responses[msg["id"]] = msg
+
     def send(self, obj):
         try:
             with self.send_lock:
@@ -68,6 +73,7 @@ class Client:
                 self.p.stdin.flush()
         except Exception:
             pass
+
     def wait(self, mid, timeout):
         end = time.time() + timeout
         while time.time() < end:
@@ -79,11 +85,13 @@ class Client:
                 return None
             time.sleep(0.02)
         return None
+
     def request(self, mid, method, params=None, timeout=20):
         """发任意 JSON-RPC 方法（非 tools/call），如 admin/schema_stats。"""
         self.send({"jsonrpc": "2.0", "id": mid, "method": method,
                    "params": {} if params is None else params})
         return self.wait(mid, timeout)
+
     def call(self, mid, name, args=None, token=None, timeout=120):
         params = {"name": name, "arguments": args or {}}
         if token:
@@ -92,11 +100,14 @@ class Client:
         self.send({"jsonrpc": "2.0", "id": mid, "method": "tools/call", "params": params})
         msg = self.wait(mid, timeout)
         return msg, t0, time.time()
+
     def close(self):
         try:
             self.p.terminate()
         except Exception:
             pass
+
+
 def envelope_error(msg):
     """返回 JSON-RPC 信封不合规的原因；合规返回 None。
 
@@ -111,16 +122,22 @@ def envelope_error(msg):
     if not isinstance(msg.get("result"), dict):
         return "result is not an object"
     return None
+
+
 def ok(msg):
     """硬断言：信封合规（jsonrpc=2.0 + result 为对象）且工具未报 isError。"""
     if envelope_error(msg) is not None:
         return False
     return not (msg.get("result") or {}).get("isError")
+
+
 def text(msg, n=160):
     try:
         return " ".join(x.get("text", "") for x in msg["result"]["content"])[:n]
     except Exception:
         return json.dumps(msg, ensure_ascii=False)[:n]
+
+
 def read_log_lines(log_dir, since):
     """解析服务端 JSONL 事件日志，返回 [(epoch, rec)]。
 
@@ -150,11 +167,15 @@ def read_log_lines(log_dir, since):
             pass
     out.sort(key=lambda x: x[0])
     return out
+
+
 def started_notes(client, token):
     with client.lock:
         notes = list(client.notes)
     return [(ts, n) for ts, n in notes
             if (n.get("params") or {}).get("progressToken") == token]
+
+
 def test_smoke(sock, expected=None):
     c = Client("smoke", sock)
     names = [t.get("name") for t in c.tools]
@@ -184,11 +205,14 @@ def test_smoke(sock, expected=None):
         passed = False
     c.close()
     return passed, detail
+
+
 def test_dual_fifo(sock, log_dir):
     c1, c2 = Client("A", sock), Client("B", sock)
     rows = []
     lock = threading.Lock()
     t_start = time.time()
+
     def worker(c, base):
         for i in range(3):
             token = f"{c.tag}-{i}"
@@ -197,6 +221,7 @@ def test_dual_fifo(sock, log_dir):
             with lock:
                 rows.append({"client": c.tag, "i": i, "ok": ok(msg),
                              "t0": t0, "t1": t1, "detail": text(msg, 100)})
+
     ths = [threading.Thread(target=worker, args=(c1, 100)),
            threading.Thread(target=worker, args=(c2, 200))]
     for t in ths:
@@ -204,6 +229,7 @@ def test_dual_fifo(sock, log_dir):
     for t in ths:
         t.join()
     c1.close(); c2.close()
+
     events = read_log_lines(log_dir, t_start - 1)
     starts, dones = {}, []
     for ts, rec in events:
@@ -240,15 +266,19 @@ def test_dual_fifo(sock, log_dir):
                            "按实际缺失判定，不补造时间与位次"),
               "dur": [round(r["t1"] - r["t0"], 2) for r in rows]}
     return passed, detail
+
+
 def test_progress(sock):
     c = Client("P", sock)
     rows = {}
     t_start = time.time()
+
     def go(i):
         token = f"p{i}"
         msg, t0, t1 = c.call(300 + i, "desktop_commander_start_process",
                              {"command": "sleep 3", "timeout_ms": 20000}, token=token)
         rows[token] = (ok(msg), t0, t1)
+
     ths = [threading.Thread(target=go, args=(i,)) for i in range(3)]
     for t in ths:
         t.start()
@@ -280,17 +310,22 @@ def test_progress(sock):
               "eta_nonzero": bool([x for x in eta if x and x > 0]),
               "monotonic": monotonic, "elapsed": round(time.time() - t_start, 2)}
     return passed, detail
+
+
 def test_cross(sock):
     c = Client("X", sock)
     res = {}
+
     def dc():
         msg, t0, t1 = c.call(400, "desktop_commander_start_process",
                              {"command": "sleep 3", "timeout_ms": 20000}, token="x-dc")
         res["dc"] = (ok(msg), t0, t1, text(msg, 80))
+
     def mo():
         time.sleep(0.5)
         msg, t0, t1 = c.call(401, "motrix_list_downloads", {}, token="x-mo")
         res["mo"] = (ok(msg), t0, t1, text(msg, 80))
+
     t1 = threading.Thread(target=dc)
     t2 = threading.Thread(target=mo)
     t1.start(); t2.start(); t1.join(); t2.join()
@@ -301,6 +336,8 @@ def test_cross(sock):
                   "text": v[3]} for k, v in res.items()}
     detail["started_while_dc_running"] = started_while_dc
     return passed, detail
+
+
 def _find_child(server_pid, needle):
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="],
@@ -318,6 +355,8 @@ def _find_child(server_pid, needle):
             except ValueError:
                 pass
     return None
+
+
 def test_fault():
     tmp = tempfile.mkdtemp(prefix="aio-mcp-fault-")
     log_dir = os.path.join(tmp, "logs")
@@ -387,6 +426,8 @@ def test_fault():
         except Exception:
             try: proc.kill()
             except Exception: pass
+
+
 def test_parity(sock):
     # 2026-12-04 交叉审查 R5：macremote 已退役，tools.json 可能不存在。
     # 原实现裸 open 直接 FileNotFoundError 崩掉 full 套件；现如实跳过并标注。
@@ -405,6 +446,8 @@ def test_parity(sock):
     passed = not missing and extra == admin_tools
     return passed, {"admin_tools": len(names), "expected": len(expected),
                     "missing": sorted(missing)[:10], "extra": sorted(extra)[:10]}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite", choices=["stage1", "stage2", "full"], default="stage1")
@@ -412,12 +455,14 @@ def main():
     ap.add_argument("--log-dir", default=DEFAULT_LOG_DIR)
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
+
     # 2026-12-04 交叉审查 R5：默认 socket 指生产中枢，stage1/full 会发真实
     # 工具调用（含 start_process）。这里显式警示；隔离验证请传 --socket。
     if os.path.abspath(args.socket) == os.path.abspath(DEFAULT_SOCK):
         sys.stderr.write(
             "[warn] 目标 socket 是生产中枢（%s）：本套件会发真实工具调用。\n"
             "[warn] 隔离验证请用 --socket /tmp/<隔离目录>/server.sock。\n" % args.socket)
+
     results = {}
     if args.suite == "stage1":
         results["smoke"] = test_smoke(args.socket)
@@ -435,6 +480,7 @@ def main():
         results["cross"] = test_cross(args.socket)
         results["fault"] = test_fault()
         results["parity"] = test_parity(args.socket)
+
     all_pass = True
     for name, (passed, detail) in results.items():
         all_pass = all_pass and passed
@@ -447,5 +493,7 @@ def main():
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False, indent=2)
     return 0 if all_pass else 1
+
+
 if __name__ == "__main__":
     sys.exit(main())
