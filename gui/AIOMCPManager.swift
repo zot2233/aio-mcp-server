@@ -2,19 +2,15 @@ import SwiftUI
 import AppKit
 import QuartzCore
 import Darwin
-
 enum RefreshGate {
     private static var pausedUntil = Date.distantPast
     private static var scrolling = false
-
     static func pause(_ seconds: TimeInterval = 0.5) {
         pausedUntil = max(pausedUntil, Date().addingTimeInterval(seconds))
     }
-
     static func setScrolling(_ value: Bool) {
         if value { noteScrollActivity() } else { scheduleScrollReset() }
     }
-
     private static var scrollResetWork: DispatchWorkItem?
     static func noteScrollActivity() {
         scrolling = true
@@ -26,10 +22,8 @@ enum RefreshGate {
         scrollResetWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
-
     static var isPaused: Bool { Date() < pausedUntil || scrolling }
 }
-
 struct UpstreamInfo: Identifiable, Decodable {
     let name: String
     let display_name: String?
@@ -46,14 +40,12 @@ struct UpstreamInfo: Identifiable, Decodable {
     var id: String { name }
     var displayLabel: String { display_name ?? name }
 }
-
 struct StoreCorruptInfo: Decodable {
     let code: String?
     let path: String?
     let backup: String?
     let error: String?
 }
-
 struct OAuthState: Decodable {
     let provider: String
     let state: String
@@ -65,17 +57,14 @@ struct OAuthState: Decodable {
     /// 2026-12-13 复审 R5：令牌保存失败标记。
     let last_save_error: String?
 }
-
 struct ServerHealthReason: Decodable {
     let code: String?
     let count: Int?
 }
-
 struct ServerHealthSnapshot: Decodable {
     let status: String?
     let reasons: [ServerHealthReason]?
 }
-
 struct ActiveClientInfo: Decodable {
     let client_name: String
     let client_version: String?
@@ -83,7 +72,6 @@ struct ActiveClientInfo: Decodable {
     let identity_source: String?
     let initialized_at: Double?
 }
-
 struct HubStatus: Decodable {
     let pid: Int
     let http: String?
@@ -97,7 +85,6 @@ struct HubStatus: Decodable {
     let active_clients: [ActiveClientInfo]?
     let health: ServerHealthSnapshot?
 }
-
 struct ToolItem: Decodable, Identifiable, Equatable {
     let name: String
     let description: String
@@ -110,11 +97,9 @@ struct ToolItem: Decodable, Identifiable, Equatable {
     var id: String { name }
     var isEnabled: Bool { enabled ?? true }
     var isUpstreamReady: Bool { upstreamReady ?? true }
-
     private enum CodingKeys: String, CodingKey {
         case name, description, enabled, effectiveLimit, configuredLimit, upstreamReady
     }
-
     init(name: String, description: String, enabled: Bool?, effectiveLimit: Int?,
          configuredLimit: Int?, upstreamReady: Bool?) {
         self.name = name
@@ -125,7 +110,6 @@ struct ToolItem: Decodable, Identifiable, Equatable {
         self.upstreamReady = upstreamReady
         flatDescription = Self.flatten(description)
     }
-
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(
@@ -136,7 +120,6 @@ struct ToolItem: Decodable, Identifiable, Equatable {
             configuredLimit: c.decodeIfPresent(Int.self, forKey: .configuredLimit),
             upstreamReady: c.decodeIfPresent(Bool.self, forKey: .upstreamReady))
     }
-
     private static func flatten(_ description: String) -> String {
         let lines = description.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -154,7 +137,6 @@ struct ToolItem: Decodable, Identifiable, Equatable {
         return s
     }
 }
-
 struct LogEvent: Identifiable {
     // 2026-12-04 审查 Q2：id / epoch / durationMs 改为 var。按 ticket 合并同一次调用的
     var id: String
@@ -180,7 +162,6 @@ struct LogEvent: Identifiable {
     var clientName: String?
     var clientVersion: String?
     var bootID: String?
-
     /// 2026-12-04 审查 P3-7：旧回退键「ts-event-seq」在 seq 字段缺失时对所有同类行都返回 0，
     init?(_ o: [String: Any], ordinal: Int = 0) {
         guard let event = o["event"] as? String else { return nil }
@@ -211,7 +192,6 @@ struct LogEvent: Identifiable {
             self.id = "seq:\((o["seq"] as? NSNumber)?.intValue ?? -1):ord:\(ordinal):\(event)"
         }
     }
-
     var isIssue: Bool {
         if let t = tool, t.hasPrefix("__qa_") { return false }
         if errorCode == "MUTEX_BUSY" || reason == "mutex_busy" { return false }
@@ -226,7 +206,6 @@ struct LogEvent: Identifiable {
         }
         return false
     }
-
     var issueText: String {
         if let e = error, !e.isEmpty { return e }
         if let m = msg, !m.isEmpty { return m }
@@ -235,7 +214,6 @@ struct LogEvent: Identifiable {
         return event
     }
 }
-
 enum LogTail {
     struct ClientCall {
         let client: String
@@ -244,14 +222,12 @@ enum LogTail {
         let tool: String
         let epoch: Double
     }
-
     private static let callLock = NSLock()
     private static var callCachePath = ""
     private static var callCacheOffset: UInt64 = 0
     private static var callCacheCalls: [ClientCall] = []
     private static var callCacheSkipLine = false
     private static var callCachePrevPath = ""
-
     private static func parseClientCalls(_ data: Data, skipFirstLine: Bool) -> [ClientCall] {
         var out: [ClientCall] = []
         var lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
@@ -273,7 +249,6 @@ enum LogTail {
         }
         return out
     }
-
     static func readClientCalls(maxBytes: Int = 32 * 1024 * 1024) -> [ClientCall] {
         // 2026-12-13 审查 C12：改用最近两个日志文件。原实现只看最新一个，
         let paths = recentLogPaths(in: directory(), limit: 2)
@@ -329,7 +304,6 @@ enum LogTail {
         }
         return callCacheCalls
     }
-
     static func readHistoricalTools(for keys: Set<String>, maxFiles: Int = 7) -> [String: String] {
         guard !keys.isEmpty else { return [:] }
         let dir = directory()
@@ -368,10 +342,8 @@ enum LogTail {
         }
         return found
     }
-
     private static let fallbackDir = ("~/.config/aisandbox/aio-mcp/logs" as NSString).expandingTildeInPath
     private static let localWorkspaceDir = "/Applications/aisandboxlocal/logs/aio-mcp"
-
     static func directory() -> String {
         if let env = ProcessInfo.processInfo.environment["AIO_MCP_LOG_DIR"], !env.isEmpty {
             return (env as NSString).expandingTildeInPath
@@ -384,7 +356,6 @@ enum LogTail {
         }
         return configuredLogDir() ?? fallbackDir
     }
-
     private static func configuredLogDir() -> String? {
         let cfg = ("~/.config/aisandbox/aio-mcp/upstreams.json" as NSString).expandingTildeInPath
         guard let data = FileManager.default.contents(atPath: cfg),
@@ -393,7 +364,6 @@ enum LogTail {
               let dir = settings["log_dir"] as? String, !dir.isEmpty else { return nil }
         return (dir as NSString).expandingTildeInPath
     }
-
     private static func newestLogDate(_ dir: String) -> Date {
         guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return .distantPast }
         var newest = Date.distantPast
@@ -406,13 +376,11 @@ enum LogTail {
         }
         return newest
     }
-
     private static func dayStamp() -> String {
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd"
         return f.string(from: Date())
     }
-
     static func latestPath(in dir: String) -> String? {
         guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return nil }
         let logs = items.filter {
@@ -423,7 +391,6 @@ enum LogTail {
         let name = logs.contains(today) ? today : (logs.sorted().last ?? today)
         return (dir as NSString).appendingPathComponent(name)
     }
-
     private static let readLock = NSLock()
     private static var readCachePath = ""
     private static var readCacheOffset: UInt64 = 0
@@ -432,7 +399,6 @@ enum LogTail {
     private static var readCachePrevPath = ""
     private static var readCacheOrdinal = 0
     private static var readCacheBootID: String?
-
     private static func recentLogPaths(in dir: String, limit: Int) -> [String] {
         guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
         let logs = items.filter {
@@ -440,7 +406,6 @@ enum LogTail {
         }.sorted(by: >)
         return logs.prefix(limit).map { (dir as NSString).appendingPathComponent($0) }
     }
-
     private static func parseEvents(_ data: Data, skipFirstLine: Bool) -> Int? {
         guard let nl = data.lastIndex(of: 0x0A) else { return nil }
         let consumed = data.subdata(in: data.startIndex..<(nl + 1))
@@ -459,7 +424,6 @@ enum LogTail {
         }
         return consumed.count
     }
-
     private static func trimReadCache() {
         let keepAfter = Date().timeIntervalSince1970 - 7200
         if let firstKeep = readCacheEvents.firstIndex(where: { $0.epoch >= keepAfter }),
@@ -470,7 +434,6 @@ enum LogTail {
             readCacheEvents.removeFirst(readCacheEvents.count - 60000)
         }
     }
-
     static func read(maxBytes: Int = 16 * 1024 * 1024) -> [LogEvent] {
         let dir = directory()
         let paths = recentLogPaths(in: dir, limit: 2)
@@ -522,26 +485,21 @@ enum LogTail {
         return readCacheEvents
     }
 }
-
 private let clockFormatter: DateFormatter = {
     let f = DateFormatter()
     f.dateFormat = "HH:mm:ss"
     return f
 }()
-
 func clockText(_ epoch: Double) -> String {
     guard epoch > 0 else { return "--:--:--" }
     return clockFormatter.string(from: Date(timeIntervalSince1970: epoch))
 }
-
 func durationText(_ ms: Double?) -> String {
     guard let ms else { return "—" }
     return "\(Int(ms.rounded())) ms"
 }
-
 enum Brand {
     static let blue = Color(red: 0.353, green: 0.784, blue: 0.980)
-
     static let cardFill: Color = {
         let light = NSColor(srgbRed: 0xE4 / 255.0, green: 0xE3 / 255.0, blue: 0xE2 / 255.0, alpha: 1)
         let dark = NSColor(srgbRed: 0.235, green: 0.235, blue: 0.243, alpha: 1)
@@ -551,13 +509,11 @@ enum Brand {
         return Color(nsColor: dynamic)
     }()
 }
-
 enum UpstreamConfigStore {
     static var configURL: URL {
         URL(fileURLWithPath: NSHomeDirectory())
             .appendingPathComponent(".config/aisandbox/aio-mcp/upstreams.json")
     }
-
     static func deleteEntry(name: String) throws -> String {
         let url = configURL
         let data = try Data(contentsOf: url)
@@ -582,38 +538,30 @@ enum UpstreamConfigStore {
         return backup.path
     }
 }
-
 enum Motion {
     static let speed: Double = 0.9
-
     static func scaled(_ base: Double) -> Double { base / speed }
-
     static func easeOut(_ base: Double) -> Animation { .easeOut(duration: scaled(base)) }
     static func easeInOut(_ base: Double) -> Animation { .easeInOut(duration: scaled(base)) }
     static func smooth(_ base: Double) -> Animation { .smooth(duration: scaled(base)) }
-
     static func spring(duration base: Double, bounce: Double) -> Animation {
         .spring(duration: scaled(base), bounce: bounce)
     }
 }
-
 enum Radii {
     static let window: CGFloat = 26
     static let gutter: CGFloat = 8
     static let card: CGFloat = 8
     static let statTile: CGFloat = 8
 }
-
 private enum SidebarGrid {
     static let rowInset: CGFloat = 8                    // 行内容相对内容区左边缘
     static let dotSlot: CGFloat = 16                    // 绿点槽（居中放 8pt 点）
     static let iconSlot: CGFloat = 40                   // 图标槽（放大一倍：32pt 图标）
     static let textGap: CGFloat = 8                     // 图标槽→文字固定间距
-
     static let dockColumnCenter: CGFloat = rowInset + dotSlot + iconSlot / 2
     static let dockTextInset: CGFloat = dockColumnCenter - IDEIconStyle.squareDisplaySize / 2
 }
-
 private struct SidebarGlassBackground: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
@@ -623,39 +571,32 @@ private struct SidebarGlassBackground: NSViewRepresentable {
         view.isEmphasized = false
         return view
     }
-
     func updateNSView(_ view: NSVisualEffectView, context: Context) {
         view.material = .sidebar
         view.blendingMode = .behindWindow
     }
 }
-
 private struct WindowFrameReporter: NSViewRepresentable {
     var onChange: (CGRect) -> Void
-
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async { report(view) }
         return view
     }
-
     func updateNSView(_ view: NSView, context: Context) {
         DispatchQueue.main.async { report(view) }
     }
-
     private func report(_ view: NSView) {
         guard view.window != nil else { return }
         onChange(view.convert(view.bounds, to: nil))
     }
 }
-
 private struct LiquidGlassSurface: ViewModifier {
     var shape: AnyShape
     var tint: Color?
     var veil: Color?
     var level: Int
     @Environment(\.colorScheme) private var scheme
-
     func body(content: Content) -> some View {
         let dark = scheme == .dark
         let floating = level >= 2
@@ -677,39 +618,33 @@ private struct LiquidGlassSurface: ViewModifier {
             }
             .overlay(shape.stroke(border, lineWidth: floating ? 0.6 : 0.8))
     }
-
     private var glassStyle: Glass {
         if let tint { return .regular.tint(tint) }
         return .regular
     }
 }
-
 private extension View {
     func liquidGlassCard(_ radius: CGFloat, tint: Color? = nil) -> some View {
         modifier(LiquidGlassSurface(
             shape: AnyShape(RoundedRectangle(cornerRadius: radius, style: .continuous)),
             tint: tint, level: 1))
     }
-
     func liquidGlassCapsule(tint: Color? = nil, veil: Color? = nil) -> some View {
         modifier(LiquidGlassSurface(shape: AnyShape(Capsule(style: .continuous)),
                                     tint: tint, veil: veil, level: 2))
     }
 }
-
 private struct GlassCardModifier: ViewModifier {
     var radius: CGFloat
     func body(content: Content) -> some View {
         content.liquidGlassCard(radius)
     }
 }
-
 private struct ConcentricCardModifier: ViewModifier {
     func body(content: Content) -> some View {
         content.liquidGlassCard(8)
     }
 }
-
 private extension View {
     func concentricCard() -> some View {
         modifier(ConcentricCardModifier())
@@ -718,13 +653,11 @@ private extension View {
         modifier(GlassCardModifier(radius: radius))
     }
 }
-
 private struct StatTileContent: View {
     let value: String
     let label: String
     let icon: String
     let tint: Color
-
     var body: some View {
         HStack(spacing: 0) {
             Text(value)
@@ -752,14 +685,12 @@ private struct StatTileContent: View {
         .padding(.horizontal, 8)
     }
 }
-
 struct HubHealth {
     enum Level {
         case ok, warn, error
     }
     let level: Level
     let reasons: [String]
-
     var color: Color {
         switch level {
         case .ok: return .green
@@ -767,7 +698,6 @@ struct HubHealth {
         case .error: return .red
         }
     }
-
     var title: String {
         switch level {
         case .ok: return T("health.ok")
@@ -775,12 +705,10 @@ struct HubHealth {
         case .error: return T("health.error")
         }
     }
-
     var helpText: String {
         reasons.isEmpty ? T("health.help.ok") : reasons.joined(separator: " · ")
     }
 }
-
 enum Health {
     static let recentWindow: TimeInterval = 30 * 60
     static func isError(_ e: LogEvent) -> Bool {
@@ -796,18 +724,15 @@ enum Health {
         if e.event == "process_done" { return e.ok == false }
         return false
     }
-
     static func isWarn(_ e: LogEvent) -> Bool {
         e.level == "warn"
     }
-
     static func evaluate(status: HubStatus?, logs: [LogEvent]) -> HubHealth {
         guard let status else {
             return HubHealth(level: .error, reasons: [T("health.no_status")])
         }
         let now = Date().timeIntervalSince1970
         let recent = logs.filter { $0.epoch > 0 && now - $0.epoch <= recentWindow }
-
         let errorLogs = recent.filter(isError)
         let warnLogs = recent.filter(isWarn)
         let notReady = status.upstreams.filter { $0.enabled && !$0.ready }
@@ -833,7 +758,6 @@ enum Health {
             }
             consecutiveFailures = perTool.values.max() ?? 0
         }
-
         var red: [String] = []
         if !notReady.isEmpty {
             let names = notReady.map(\.displayLabel).joined(separator: T("list.sep"))
@@ -846,7 +770,6 @@ enum Health {
         if consecutive {
             red.append(T("health.reason.consecutive", consecutiveFailures))
         }
-
         var yellow: [String] = []
         if !errorLogs.isEmpty && !consecutive {
             yellow.append(T("health.reason.tool_warn", errorLogs.count))
@@ -854,17 +777,14 @@ enum Health {
         if queued > 0 { yellow.append(T("health.reason.queued", queued)) }
         if running > 0 { yellow.append(T("health.reason.running", running)) }
         if !warnLogs.isEmpty { yellow.append(T("health.reason.warn", warnLogs.count)) }
-
         if !red.isEmpty {
             return HubHealth(level: .error, reasons: red + yellow)
         }
         return HubHealth(level: .ok, reasons: yellow)
     }
 }
-
 enum UpstreamState {
     case idle, busy, failed, off
-
     var label: String {
         switch self {
         case .idle: return T("state.idle")
@@ -873,7 +793,6 @@ enum UpstreamState {
         case .off: return T("state.off")
         }
     }
-
     var color: Color {
         switch self {
         case .idle: return .green
@@ -883,7 +802,6 @@ enum UpstreamState {
         }
     }
 }
-
 func ideTint(_ key: String) -> Color {
     switch key {
     case "trae": return .blue
@@ -907,29 +825,22 @@ func ideTint(_ key: String) -> Color {
     default: return .accentColor
     }
 }
-
 func shortAppName(_ s: String) -> String {
     ClientCatalog.shortAppName(s)
 }
-
 let appDisplayName = shortAppName("AIO MCP Manager")
-
 func ideKey(_ clientName: String) -> String? {
     ClientCatalog.key(for: clientName)
 }
-
 func isDownstreamClient(_ client: String) -> Bool {
     ClientCatalog.isVisibleDownstream(client)
 }
-
 func ideDisplayName(_ client: String) -> String {
     ClientCatalog.displayName(for: client, unknownLabel: T("client.unknown"))
 }
-
 func normUpstream(_ s: String) -> String {
     s.replacingOccurrences(of: "-", with: "_").lowercased()
 }
-
 /// 2026-12-04 审查 P2-5：旧实现每判一条就新建一个 DateFormatter——上游详情页每次渲染都要对
 private enum TodayStamp {
     private static let fmt: DateFormatter = {
@@ -939,7 +850,6 @@ private enum TodayStamp {
     }()
     private static var cached = ""
     private static var cachedAt = 0.0
-
     static func prefix() -> String {
         let now = Date()
         let t = now.timeIntervalSince1970
@@ -950,11 +860,9 @@ private enum TodayStamp {
         return cached
     }
 }
-
 private func isToday(_ e: LogEvent) -> Bool {
     e.ts.hasPrefix(TodayStamp.prefix())
 }
-
 /// 2026-12-04 审查 P3-1：旧第三项写死 `/Users/pcrzot/...` 开发者绝对路径——分发的 .app
 private func loadBundledPNG(_ resource: String) -> NSImage? {
     let devURL = URL(fileURLWithPath: #filePath)
@@ -970,20 +878,16 @@ private func loadBundledPNG(_ resource: String) -> NSImage? {
     }
     return nil
 }
-
 private struct IDEIcon: View {
     @Environment(\.colorScheme) private var scheme
-
     let key: String
     let label: String
     let online: Bool
     var size: CGFloat = 22
     var showsHelp: Bool = true
     var fitSlot: Bool = false
-
     private static let pngs: [String: NSImage?] = Dictionary(
         uniqueKeysWithValues: IDEIconStyle.allResourceNames.map { ($0, loadBundledPNG($0)) })
-
     var body: some View {
         let descriptor = IDEIconStyle.descriptor(for: key)
         let resource = scheme == .dark ? (descriptor.dark ?? descriptor.light) : descriptor.light
@@ -1010,7 +914,6 @@ private struct IDEIcon: View {
         }
     }
 }
-
 private func upstreamSymbol(_ name: String) -> String? {
     switch normUpstream(name) {
     case "desktop_commander": return "folder"
@@ -1027,7 +930,6 @@ private func upstreamSymbol(_ name: String) -> String? {
     default: return nil
     }
 }
-
 private func upstreamSymbolTint(_ name: String) -> Color {
     switch normUpstream(name) {
     case "sop_minimal_fix": return .orange
@@ -1040,13 +942,10 @@ private func upstreamSymbolTint(_ name: String) -> Color {
     default: return .secondary
     }
 }
-
 private struct UpstreamIcon: View {
     @Environment(\.colorScheme) private var scheme
-
     let name: String
     var size: CGFloat = 28
-
     private static let kimiIcon: NSImage? = loadBundledPNG("ide-kimi")
     private static let githubMark: NSImage? = loadBundledPNG("github-mark")
     private static let motrixIcon: NSImage? = loadBundledPNG("motrix-icon")
@@ -1056,7 +955,6 @@ private struct UpstreamIcon: View {
     private static let motrixIconDark: NSImage? = loadBundledPNG("motrix-icon-dark")
     private static let desktopCommanderIconDark: NSImage? = loadBundledPNG("desktop-commander-color-dark")
     private static let appIntentIconDark: NSImage? = loadBundledPNG("appintent-dark")
-
     private static func officialImage(for name: String, dark: Bool) -> NSImage? {
         switch normUpstream(name) {
         case "kimi_cu_browser": return dark ? kimiIconDark : kimiIcon
@@ -1066,7 +964,6 @@ private struct UpstreamIcon: View {
         default: return nil
         }
     }
-
     var body: some View {
         Group {
             if normUpstream(name) == "session_hub" {
@@ -1092,16 +989,13 @@ private struct UpstreamIcon: View {
         .frame(width: size, height: size)
     }
 }
-
 private func copyText(_ text: String) {
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(text, forType: .string)
 }
-
 final class HubClient: ObservableObject {
     @Published var connected = false
     @Published var lastError: String?
-
     private let sockPath: String
     private let queue = DispatchQueue(label: "aio.mcp.gui.client")
     private let lock = NSLock()
@@ -1111,13 +1005,11 @@ final class HubClient: ObservableObject {
     private var buffer = Data()
     private var pending: [Int: ([String: Any]) -> Void] = [:]
     private var nextId = 1
-
     init(sockPath: String = ProcessInfo.processInfo.environment["AIO_MCP_SOCK"]
          ?? (("~/.config/aisandbox/aio-mcp/server.sock") as NSString).expandingTildeInPath) {
         self.sockPath = sockPath
         connect()
     }
-
     func connect() {
         queue.async { [weak self] in
             guard let self else { return }
@@ -1178,7 +1070,6 @@ final class HubClient: ObservableObject {
             Thread.detachNewThread { [weak self] in self?.readLoop(generation: generation, fd: s) }
         }
     }
-
     private func scheduleReconnect(generation: Int, message: String? = nil) {
         lock.lock()
         guard generation == connectionGeneration, !reconnectScheduled else {
@@ -1195,7 +1086,6 @@ final class HubClient: ObservableObject {
             self.connect()
         }
     }
-
     private func readLoop(generation: Int, fd: Int32) {
         var buf = [UInt8](repeating: 0, count: 65536)
         while true {
@@ -1226,7 +1116,6 @@ final class HubClient: ObservableObject {
         lock.unlock()
         if shouldReconnect { scheduleReconnect(generation: generation) }
     }
-
     private func drainLocked() -> [([String: Any], ([String: Any]) -> Void)] {
         var responses: [([String: Any], ([String: Any]) -> Void)] = []
         while let idx = buffer.firstIndex(of: 0x0A) {
@@ -1241,7 +1130,6 @@ final class HubClient: ObservableObject {
         }
         return responses
     }
-
     /// 单次请求的等待预算。2026-12-04 审查 P3-6：原先所有调用共用 15 秒，
     static func timeout(for method: String) -> TimeInterval {
         switch method {
@@ -1254,7 +1142,6 @@ final class HubClient: ObservableObject {
             return 15
         }
     }
-
     func call(_ method: String, _ params: [String: Any] = [:],
               completion: @escaping ([String: Any]) -> Void) {
         queue.async { [weak self] in
@@ -1325,7 +1212,6 @@ final class HubClient: ObservableObject {
         }
     }
 }
-
 struct ContentView: View {
     @Environment(\.controlActiveState) private var controlActiveState
     @StateObject private var client = HubClient()
@@ -1370,7 +1256,6 @@ struct ContentView: View {
     @State private var statusTimer: Timer?
     @State private var logTimer: Timer?
     @State private var ideTimer: Timer?
-
     private var deviceSymbol: String {
         let name = deviceModel.isEmpty ? hwModelRaw : deviceModel
         if name.contains("MacBook Pro") || name.contains("MacBookPro") { return "macbook.gen2" }
@@ -1410,15 +1295,12 @@ struct ContentView: View {
             DispatchQueue.main.async { if !name.isEmpty { deviceModel = name } }
         }
     }
-
 let ideOnlineWindow: Double = 300
 let ideHideWindow: Double = 1800
-
 /// 2026-12-04 审查 P2-6：同一份聚合在一次渲染里被引用 5 处（空态判断、ForEach、每枚图标的
 private static var downstreamCache: (key: String, value: [DownstreamIDE])?
 private static var historicalTools: [String: String] = [:]
 private static var historicalToolStamp = ""
-
 private var downstreamIDEs: [DownstreamIDE] {
     let stamp = Int(ideNow.timeIntervalSince1970)
     let key = "\(stamp)|\(clientCalls.count)|\(clientCalls.first?.epoch ?? 0)"
@@ -1430,7 +1312,6 @@ private var downstreamIDEs: [DownstreamIDE] {
     Self.downstreamCache = (key, value)
     return value
 }
-
 private var activeDownstreamPresence: [DownstreamPresence] {
     (status?.active_clients ?? []).compactMap { item in
         guard let raw = ClientCatalog.preferredRawName(clientName: item.client_name,
@@ -1441,7 +1322,6 @@ private var activeDownstreamPresence: [DownstreamPresence] {
                                     ?? Date().timeIntervalSince1970)
     }
 }
-
 private var visibleDownstreamIDEs: [DownstreamIDE] {
     DownstreamVisibility.topVisible(history: downstreamIDEs,
                                   presence: activeDownstreamPresence,
@@ -1449,7 +1329,6 @@ private var visibleDownstreamIDEs: [DownstreamIDE] {
                                   onlineWindow: ideOnlineWindow,
                                   hideWindow: ideHideWindow)
 }
-
 private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                                            now: Double,
                                            onlineWindow: Double,
@@ -1492,7 +1371,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         return a.name.localizedStandardCompare(b.name) == .orderedAscending
     }
 }
-
     var body: some View {
         ZStack {
             NavigationSplitView(columnVisibility: .constant(.all)) {
@@ -1547,7 +1425,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             Text(T("delete.body", pendingDelete?.displayLabel ?? ""))
         }
     }
-
     private var sidebarDownstreamDock: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 0) {
@@ -1566,7 +1443,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 Spacer(minLength: 0)
             }
             .padding(.leading, 8).padding(.trailing, 8)
-
             if visibleDownstreamIDEs.isEmpty {
                 Text(T("downstream.empty"))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -1638,7 +1514,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .padding(.vertical, 2)
         .onAppear(perform: loadDeviceModel)
     }
-
     private func downstreamDockButton(_ d: DownstreamIDE) -> some View {
         let online = ideIsOnline(d)
         let showing = displayedIDE?.key == d.key
@@ -1656,11 +1531,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .accessibilityValue(Text(online ? T("connected") : T("disconnected")))
         .accessibilityAddTraits(showing ? AccessibilityTraits.isSelected : AccessibilityTraits())
     }
-
     private func ideIsOnline(_ d: DownstreamIDE) -> Bool {
         d.present || (d.lastCall > 0 && ideNow.timeIntervalSince1970 - d.lastCall <= ideOnlineWindow)
     }
-
     /// 2026-12-04 审查 P3-8：过去手选项一旦掉出 30 分钟隐藏窗就直接返回 nil——胶囊整块信息
     private var displayedIDE: DownstreamIDE? {
         if let key = expandedIDE, let picked = visibleDownstreamIDEs.first(where: { $0.key == key }) {
@@ -1670,11 +1543,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             ?? visibleDownstreamIDEs.first(where: { ideIsOnline($0) })
             ?? visibleDownstreamIDEs.first
     }
-
     private static func hasDisplayData(_ d: DownstreamIDE) -> Bool {
         !d.recentTools.isEmpty || d.latestTool != nil || !d.upstreams.isEmpty
     }
-
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 8) {
@@ -1708,7 +1579,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             }
             .padding(.top, 9.5)
             .padding(.leading, 8)
-
             HStack(alignment: .center, spacing: 6) {
                 Text(T("upstreams"))
                     .font(.system(size: 14, weight: .semibold))
@@ -1733,7 +1603,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                      + SidebarGrid.iconSlot + SidebarGrid.textGap)
             .padding(.trailing, 0)
             .padding(.top, 7.5)
-
             if !deleteNotice.isEmpty {
                 Text(deleteNotice)
                     // 2026-12-13 复审 R4：元数据文字下限 11pt。
@@ -1746,7 +1615,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                         if !Task.isCancelled { deleteNotice = "" }
                     }
             }
-
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(sortedUpstreams(status?.upstreams ?? [])) { up in
@@ -1763,9 +1631,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, _ in
                 RefreshGate.noteScrollActivity()
             }
-
             sidebarDownstreamDock
-
             HStack(spacing: 6) {
                 langButton(.zh)
                 langButton(.en)
@@ -1787,7 +1653,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         .navigationSplitViewColumnWidth(min: 264, ideal: 264, max: 264)
     }
-
     private func toolbarCircleButton(symbol: String, help: String,
                                      identifier: String,
                                      dimmed: Bool = false,
@@ -1808,7 +1673,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .accessibilityLabel(Text(help))
         .accessibilityIdentifier(identifier)
     }
-
     /// 2026-12-04 审查 P2-7：三个定时器过去无条件跑——2 秒拉 status/tools、3 秒读整窗日志、
     private func startTimers() {
         stopTimers()
@@ -1828,17 +1692,14 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             RunLoop.main.add(timer, forMode: .common)
         }
     }
-
     private static var windowIsResizing: Bool {
         NSApp.windows.contains { $0.inLiveResize }
     }
-
     private func stopTimers() {
         statusTimer?.invalidate(); statusTimer = nil
         logTimer?.invalidate(); logTimer = nil
         ideTimer?.invalidate(); ideTimer = nil
     }
-
     private func tickIDE() {
         let now = Date().timeIntervalSince1970
         let nextFlip = downstreamIDEs
@@ -1854,7 +1715,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             refreshClientCalls()
         }
     }
-
     private func navigate(to target: String?) {
         guard let target, target != selected else { return }
         RefreshGate.pause(0.6)
@@ -1864,12 +1724,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             selected = target
         }
     }
-
     private var canGoBack: Bool {
         if !navHistory.isEmpty { return true }
         return (selected ?? HomeKey.id) != HomeKey.id
     }
-
     private func goBack() {
         while let last = navHistory.popLast() {
             if last != selected {
@@ -1885,11 +1743,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             }
         }
     }
-
     private var health: HubHealth {
         Health.evaluate(status: status, logs: logs)
     }
-
     @ViewBuilder
     private var detail: some View {
         GeometryReader { geo in
@@ -1948,7 +1804,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .background(Brand.cardFill.ignoresSafeArea(edges: .top))
         .containerShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
     }
-
     private func finalizeRow(_ name: String, base: CGFloat) {
         let rightAmount = rightAccum[name] ?? 0
         rightAccum[name] = 0
@@ -1969,7 +1824,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         swipedRow = open ? name : nil
     }
-
     private func installScrollMonitor() {
         guard scrollMonitor == nil else { return }
         scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
@@ -2042,11 +1896,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             return nil
         }
     }
-
     private var pinnedNames: [String] {
         pinnedRaw.split(separator: ",").map(String.init).filter { !$0.isEmpty }
     }
-
     private func togglePin(_ name: String) {
         var list = pinnedNames
         if let i = list.firstIndex(of: name) { list.remove(at: i) } else { list.append(name) }
@@ -2056,7 +1908,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             pinnedRaw = list.joined(separator: ",")
         }
     }
-
     private func sortedUpstreams(_ all: [UpstreamInfo]) -> [UpstreamInfo] {
         let all = all.filter { !removedNames.contains($0.name) }
         let pins = pinnedNames
@@ -2065,7 +1916,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .sorted { $0.displayLabel.localizedStandardCompare($1.displayLabel) == .orderedAscending }
         return head + rest
     }
-
     private func swipeCircle(symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
@@ -2076,7 +1926,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         .buttonStyle(.plain)
     }
-
     private func performDelete() {
         guard let up = pendingDelete else { return }
         pendingDelete = nil
@@ -2091,7 +1940,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             deleteNotice = T("delete.failed", error.localizedDescription)
         }
     }
-
     private func sidebarUpstreamRow(_ up: UpstreamInfo) -> some View {
         let isSelected = selected == up.name
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -2115,7 +1963,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .frame(width: max(0, -offset), alignment: .trailing)
             .clipped()
             .allowsHitTesting(revealed)
-
             HStack(alignment: .center, spacing: 0) {
                 Circle()
                     .fill(up.enabled ? (up.ready ? Color.green : Color.orange) : Color.gray)
@@ -2216,7 +2063,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         )
         }
     }
-
     private func sidebarStatus(_ up: UpstreamInfo) -> String {
         var parts = [T("upstream.tools", up.tools), T("policy." + up.mode)]
         if !up.enabled { parts.append(T("state.off")) }
@@ -2226,7 +2072,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         return parts.joined(separator: " · ")
     }
-
     private func sideTag(_ s: String, width: CGFloat) -> some View {
         Text(s)
             // 2026-12-13 复审 R4：侧栏模式/工具数标签从 9pt 提到 11pt。
@@ -2237,7 +2082,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .frame(width: width, height: 16)
             .background(Color.primary.opacity(0.07), in: Capsule())
     }
-
     private func langButton(_ l: AppLang) -> some View {
         Button {
             i18n.lang = l
@@ -2263,7 +2107,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .accessibilityAddTraits(i18n.lang == l ? AccessibilityTraits.isSelected : AccessibilityTraits())
         .accessibilityHint(Text(T("language")))
     }
-
     private func errorText(_ resp: [String: Any], fallback: String) -> String {
         if let err = resp["error"] as? [String: Any] {
             if let msg = err["message"] as? String, !msg.isEmpty { return msg }
@@ -2272,7 +2115,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         if let msg = resp["error"] as? String, !msg.isEmpty { return msg }
         return fallback
     }
-
     private func refresh(completion: (() -> Void)? = nil) {
         refreshSeq += 1
         let seq = refreshSeq
@@ -2351,7 +2193,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         group.notify(queue: .main) { completion?() }
     }
-
     /// 2026-12-04 审查 P2-8：更新判据过去是「条数不同 或 末条 epoch 不同」。两个漏点：
     private func refreshClientCalls() {
         clientCallsScanSeq += 1
@@ -2383,7 +2224,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             }
         }
     }
-
     private static func sameClientCalls(_ a: [LogTail.ClientCall],
                                         _ b: [LogTail.ClientCall]) -> Bool {
         guard a.count == b.count else { return false }
@@ -2396,7 +2236,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         return true
     }
-
     private func refreshLogs() {
         logsScanSeq += 1
         let seq = logsScanSeq
@@ -2420,7 +2259,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
     }
 }
-
 private final class WindowBindingProxy: NSView {
     var onWindowChange: ((NSWindow) -> Void)?
     override func viewDidMoveToWindow() {
@@ -2428,7 +2266,6 @@ private final class WindowBindingProxy: NSView {
         if let window { onWindowChange?(window) }
     }
 }
-
 private struct WindowSizeNormalizer: NSViewRepresentable {
     final class Coordinator: NSObject {
         weak var window: NSWindow?
@@ -2446,11 +2283,9 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
         private var minimumHeightConstraint: NSLayoutConstraint?
         private var doubleClickMonitor: Any?
         private var detachedContent: NSView?
-
         deinit {
             if let doubleClickMonitor { NSEvent.removeMonitor(doubleClickMonitor) }
         }
-
         func bind(_ window: NSWindow) {
             guard observing !== window else { return }
             let center = NotificationCenter.default
@@ -2488,11 +2323,9 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             center.addObserver(self, selector: #selector(windowWillClose(_:)),
                                name: NSWindow.willCloseNotification, object: window)
         }
-
         @objc private func windowWillClose(_ note: Notification) {
             invalidateFrameAnimation()
         }
-
         private func installDoubleClickMonitor() {
             guard doubleClickMonitor == nil else { return }
             doubleClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
@@ -2514,7 +2347,6 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
                 return nil
             }
         }
-
         private func toggleMaximized(_ window: NSWindow) {
             guard let screen = window.screen ?? NSScreen.main else { return }
             pendingReset = false
@@ -2526,7 +2358,6 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
                 visibleFrame: screen.visibleFrame)
             animateFrame(window, to: target)
         }
-
         private static func minimumContentSize(for window: NSWindow) -> CGSize {
             // 2026-12-13 复审 R7：与两处开窗共用 WindowLayout.windowSizing，
             let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? .zero
@@ -2536,7 +2367,6 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             return WindowLayout.windowSizing(visibleFrame: visible,
                                              chrome: chrome).minimum
         }
-
         private func installMinimumContentConstraints(_ window: NSWindow) {
             guard let content = window.contentView else { return }
             let minimum = Self.minimumContentSize(for: window)
@@ -2554,7 +2384,6 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             minimumConstraints = [width, height]
             NSLayoutConstraint.activate(minimumConstraints)
         }
-
         private func setMinimumConstraintsActive(_ active: Bool, window: NSWindow) {
             if active {
                 installMinimumContentConstraints(window)
@@ -2565,26 +2394,22 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
                 minimumHeightConstraint = nil
             }
         }
-
         @objc private func windowWillEnterFullScreen(_ note: Notification) {
             guard let window else { return }
             pendingReset = false
             RefreshGate.pause(1.5)
             setMinimumConstraintsActive(false, window: window)
         }
-
         private func isTiled(_ window: NSWindow) -> Bool {
             guard let screen = window.screen ?? NSScreen.main else { return false }
             return WindowLayout.isTiled(frame: window.frame, visibleFrame: screen.visibleFrame)
         }
-
         @objc private func windowDidExitFullScreen(_ note: Notification) {
             RefreshGate.pause(0.6)
             guard let window, !window.styleMask.contains(.fullScreen) else { return }
             wasTiled = isTiled(window)
             restoreMinimumConstraintsIfNeeded(window)
         }
-
         @objc private func windowDidMove(_ note: Notification) {
             guard let window else { return }
             if window.styleMask.contains(.fullScreen) || isAnimatingFrame { return }
@@ -2600,17 +2425,14 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             wasTiled = tiledNow
             if !tiledNow { setMinimumConstraintsActive(true, window: window) }
         }
-
         @objc private func windowWillStartLiveResize(_ note: Notification) {
             invalidateFrameAnimation()
             pendingReset = false
         }
-
         @objc private func windowDidResize(_ note: Notification) {
             guard !isAnimatingFrame else { return }
             RefreshGate.pause(0.25)
         }
-
         @objc private func windowDidEndLiveResize(_ note: Notification) {
             guard let window, !window.styleMask.contains(.fullScreen) else { return }
             invalidateFrameAnimation()
@@ -2624,7 +2446,6 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
                 scheduleFallback()
             }
         }
-
         private func scheduleFallback() {
             guard !fallbackScheduled else { return }
             fallbackScheduled = true
@@ -2634,7 +2455,6 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
                 self.runPendingReset()
             }
         }
-
         private func runPendingReset() {
             guard let window, pendingReset else { return }
             if NSEvent.pressedMouseButtons & 1 != 0 {
@@ -2654,24 +2474,20 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             pendingReset = false
             animateToMinimumSize(window)
         }
-
         private func animateToMinimumSize(_ window: NSWindow) {
             animateFrame(window, to: Self.minimumFrame(for: window))
         }
-
         private func invalidateFrameAnimation() {
             frameAnimationGeneration += 1
             isAnimatingFrame = false
             frameAnimationTarget = nil
             if let window { restoreDetachedContent(in: window) }
         }
-
         private func restoreDetachedContent(in window: NSWindow) {
             guard let pending = detachedContent else { return }
             window.contentView = pending
             detachedContent = nil
         }
-
         private func animateFrame(_ window: NSWindow, to target: CGRect) {
             let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
             let start = window.frame
@@ -2714,7 +2530,6 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
                 self.restoreMinimumConstraintsIfNeeded(window)
             }
         }
-
         private static func snapshot(of view: NSView) -> NSImage? {
             let bounds = view.bounds
             guard bounds.width > 1, bounds.height > 1,
@@ -2725,12 +2540,10 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             image.addRepresentation(rep)
             return image
         }
-
         private func restoreMinimumConstraintsIfNeeded(_ window: NSWindow) {
             guard !window.styleMask.contains(.fullScreen), !isTiled(window) else { return }
             setMinimumConstraintsActive(true, window: window)
         }
-
         static func minimumFrame(for window: NSWindow) -> CGRect {
             let contentSize = Self.minimumContentSize(for: window)
             let frame = window.frame
@@ -2741,9 +2554,7 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             return WindowLayout.centeredFrame(in: frame, targetSize: targetSize)
         }
     }
-
     func makeCoordinator() -> Coordinator { Coordinator() }
-
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         let proxy = WindowBindingProxy()
@@ -2754,18 +2565,11 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
         context.coordinator.proxy = proxy
         return view
     }
-
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
-
 enum HomeKey {
     static let id = "__home__"
 }
-
-func isOwnClientName(_ name: String) -> Bool {
-    ClientCatalog.isOwnClient(name)
-}
-
 struct HomeDashboard: View {
     @Environment(\.controlActiveState) private var controlActiveState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2779,7 +2583,6 @@ struct HomeDashboard: View {
     let onRefresh: (@escaping () -> Void) -> Void
     let onRefreshLogs: () -> Void
     let onSelectUpstream: (String) -> Void
-
     @State private var issueLabelIsCopy = false   // 点异常卡：「异常」动画变「复制」
     @State private var entered = false
     @State private var resultFilter = "all"
@@ -2802,12 +2605,10 @@ struct HomeDashboard: View {
         let duration: CGFloat
         let spacing: CGFloat = 8
         let horizontalPadding: CGFloat = 4
-
         var track: CGFloat {
             tool + client + result + time + upstream + duration + spacing * 5
         }
     }
-
     private func callColumns(_ width: CGFloat) -> CallColumns {
         let ratios: [CGFloat] = [0.29, 0.22, 0.09, 0.10, 0.18, 0.12]
         let available = max(0, width - 5 * 8 - 2 * 4)
@@ -2816,16 +2617,13 @@ struct HomeDashboard: View {
         return CallColumns(tool: widths[0], client: widths[1], result: widths[2],
                            time: widths[3], upstream: widths[4], duration: widths[5])
     }
-
     private func clientLabel(_ raw: String?) -> String {
         guard let raw, !raw.isEmpty, raw != "unknown" else { return T("client.unknown") }
         return ideDisplayName(raw)
     }
-
     private func clientLabel(_ call: LogEvent) -> String {
         clientLabel(call.clientName)
     }
-
     private func matchesClientFilter(_ e: LogEvent, clientFilter: String) -> Bool {
         let raw = e.clientName?.isEmpty == false ? e.clientName! : "unknown"
         if clientFilter == "__unknown__" {
@@ -2833,9 +2631,7 @@ struct HomeDashboard: View {
         }
         return ideKey(raw) == clientFilter || raw == clientFilter
     }
-
     private static var onlineKeyCache: (key: String, value: Set<String>)?
-
     private var onlineClientKeys: Set<String> {
         let stamp = Int(Date().timeIntervalSince1970 / 5)
         let activeCount = status?.active_clients?.count ?? 0
@@ -2855,18 +2651,15 @@ struct HomeDashboard: View {
         Self.onlineKeyCache = (key, keys)
         return keys
     }
-
     private func clientOnline(_ call: LogEvent) -> Bool {
         guard let raw = call.clientName, let key = ideKey(raw) else { return false }
         return onlineClientKeys.contains(key)
     }
-
     private var selectedClientLabel: String {
         if clientFilter == "__unknown__" { return T("client.unknown") }
         if let hit = knownClients.first(where: { $0.key == clientFilter }) { return hit.label }
         return clientLabel(clientFilter)
     }
-
     private var knownClients: [(key: String, label: String)] {
         var byKey: [String: String] = [:]
         for call in clientCalls {
@@ -2878,20 +2671,16 @@ struct HomeDashboard: View {
         return byKey.map { ($0.key, $0.value) }
             .sorted { $0.label < $1.label }
     }
-
     private var currentNames: Set<String> {
         Set((status?.upstreams ?? []).map { normUpstream($0.name) })
     }
-
     private func belongsHere(_ e: LogEvent) -> Bool {
         guard let upstream = e.upstream else { return true }
         if upstream == "native" || upstream == "process" { return true }
         return currentNames.contains(normUpstream(upstream))
     }
-
     /// 2026-12-04 审查 Q2：同一次调用（同 ticket）此前被拆成 queue_enqueue / queue_start /
     private static var callsCache: (key: String, value: [LogEvent])?
-
     private var calls: [LogEvent] {
         let key = "\(Int(Date().timeIntervalSince1970 / 5))"
             + "|\(logs.count)|\(logs.first?.id ?? "")|\(logs.last?.id ?? "")"
@@ -2901,7 +2690,6 @@ struct HomeDashboard: View {
         Self.callsCache = (key, value)
         return value
     }
-
     private func buildCalls() -> [LogEvent] {
         let cutoff = callCutoff
         let scopeFiltered = logs.filter { e in
@@ -2945,11 +2733,9 @@ struct HomeDashboard: View {
             a.epoch != b.epoch ? a.epoch > b.epoch : a.id < b.id
         }
     }
-
     private var callCutoff: Double {
         Date().timeIntervalSince1970 - Double(logWindow)
     }
-
     private func phaseRank(_ s: CallState) -> Int {
         switch s {
         case .info: return 0
@@ -2960,11 +2746,9 @@ struct HomeDashboard: View {
         case .failed: return 5
         }
     }
-
     private func isTerminalPhase(_ s: CallState) -> Bool {
         s == .ok || s == .failed || s == .timeout
     }
-
     private func mergeByTicket(_ base: [LogEvent]) -> [LogEvent] {
         var slotOfGroup: [String: Int] = [:]      // 启动世代#ticket -> out 下标（该组仍开放）
         var out: [LogEvent] = []
@@ -2999,11 +2783,9 @@ struct HomeDashboard: View {
         }
         return out
     }
-
     private var issues: [LogEvent] {
         calls.filter { callState($0) == .failed }
     }
-
     var body: some View {
         // 2026-12-13 审查 C10：统计卡与调用表必须同一口径。列表在冻结期
         let rows = frozenCalls ?? calls
@@ -3028,7 +2810,6 @@ struct HomeDashboard: View {
             DispatchQueue.main.async { entered = true }
         }
     }
-
     private var header: some View {
         HStack(alignment: .center, spacing: 16) {
             HStack(spacing: 10) {
@@ -3110,12 +2891,10 @@ struct HomeDashboard: View {
         .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .center)
         .concentricCard()
     }
-
     private func finishRefresh(gen: Int) {
         guard gen == refreshGeneration else { return }
         refreshing = false
     }
-
     private func metrics(_ rows: [LogEvent]) -> some View {
         let queuedCount = rows.filter { callState($0) == .queued }.count
         let runningCount = rows.filter { callState($0) == .running }.count
@@ -3173,7 +2952,6 @@ struct HomeDashboard: View {
             }
         }
     }
-
     private func metric(_ title: String, _ value: String,
                         _ icon: String, _ tint: Color, id: String) -> some View {
         StatTileContent(value: value, label: title, icon: icon, tint: tint)
@@ -3184,7 +2962,6 @@ struct HomeDashboard: View {
             .accessibilityIdentifier(id)
             .glassCard(Radii.statTile)
     }
-
     private func menuItem(_ title: String, selected: Bool,
                           action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -3198,7 +2975,6 @@ struct HomeDashboard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
-
     @ViewBuilder
     private func filterMenu<Content: View>(_ label: String, value: String,
                                           active: Bool, id: String,
@@ -3228,16 +3004,13 @@ struct HomeDashboard: View {
         .accessibilityLabel(Text(label + " " + value))
         .accessibilityAddTraits(active ? AccessibilityTraits.isSelected : AccessibilityTraits())
     }
-
     private var logWindowLabel: String {
         logWindow > 3600 ? T("filter.hours", logWindow / 3600)
                          : T("filter.minutes", logWindow / 60)
     }
-
     private var filterSignature: String {
         "\(resultFilter)|\(upstreamFilter)|\(clientFilter)|\(logWindow)"
     }
-
     private func callsCard(_ allRows: [LogEvent]) -> some View {
         let rows = frozenCalls ?? allRows
         return VStack(alignment: .leading, spacing: 6) {
@@ -3301,7 +3074,6 @@ struct HomeDashboard: View {
                 }
             }
             .scrollIndicators(.hidden)
-
             GeometryReader { geo in
                 let cols = callColumns(geo.size.width)
                 VStack(spacing: 6) {
@@ -3325,9 +3097,7 @@ struct HomeDashboard: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, cols.horizontalPadding)
-
                     Divider().opacity(0.25)
-
                     if rows.isEmpty {
                         emptyState(T("calls.empty"))
                     } else {
@@ -3394,11 +3164,9 @@ struct HomeDashboard: View {
                alignment: .topLeading)
         .glassCard(Radii.card)
     }
-
     private enum CallState {
         case ok, queued, running, timeout, failed, info
     }
-
     private func callState(_ c: LogEvent) -> CallState {
         switch c.event {
         case "queue_enqueue": return .queued
@@ -3420,7 +3188,6 @@ struct HomeDashboard: View {
         if c.ok == false || c.status == "error" { return .failed }
         return .ok
     }
-
     private func callStateText(_ c: LogEvent) -> String {
         switch callState(c) {
         case .ok: return T("result.ok")
@@ -3433,7 +3200,6 @@ struct HomeDashboard: View {
         case .info: return T("call.info")
         }
     }
-
     private func callStateColor(_ c: LogEvent) -> Color {
         switch callState(c) {
         case .ok: return .green
@@ -3443,7 +3209,6 @@ struct HomeDashboard: View {
         case .info: return .secondary
         }
     }
-
     private func fetchTaskResult(_ ticket: Int) {
         taskNotice = T("call.fetch_result")
         let args: [String: Any] = ["ticket": ticket, "offset": 0]
@@ -3470,7 +3235,6 @@ struct HomeDashboard: View {
             taskNotice = T("call.result_copied", ticket)
         }
     }
-
     private func callRow(_ c: LogEvent, columns: CallColumns) -> some View {
         let isSelected = selectedCallId == c.id
         return HStack(spacing: columns.spacing) {
@@ -3556,14 +3320,12 @@ struct HomeDashboard: View {
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { selectedCallId = c.id }
     }
-
     private func callRowLabel(_ c: LogEvent) -> String {
         let tool = c.tool ?? c.event
         return [tool, clientLabel(c), clockText(c.epoch),
                 c.upstream ?? "native", durationText(c.durationMs)]
             .joined(separator: " · ")
     }
-
     private func formattedIssue(_ e: LogEvent) -> String {
         var head = "[\(clockText(e.epoch))]"
         if let up = e.upstream { head += " \(up)" }
@@ -3572,12 +3334,10 @@ struct HomeDashboard: View {
         let body = e.issueText
         return body.isEmpty ? head : "\(head) · \(body)"
     }
-
     private func copyAllIssues() {
         let text = issues.map(formattedIssue).joined(separator: "\n")
         copyText(text)
     }
-
     private func emptyState(_ text: String) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "clock.arrow.circlepath").foregroundStyle(.tertiary)
@@ -3587,11 +3347,9 @@ struct HomeDashboard: View {
         .padding(.vertical, 24)
     }
 }
-
 private final class ContentSizeBox {
     var size: CGSize = CGSize(width: 1100, height: 820)
 }
-
 private final class ResizeResetBox {
     private var work: DispatchWorkItem?
     func schedule(_ reset: @escaping () -> Void) {
@@ -3601,7 +3359,6 @@ private final class ResizeResetBox {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
     }
 }
-
 private final class PageIdentity {
     var upstreamName = ""
     var generation = UUID()
@@ -3610,27 +3367,22 @@ private final class PageIdentity {
         generation = UUID()
     }
 }
-
 private enum UpstreamLogScan {
     struct Result {
         var issues: [LogEvent] = []
         var recentIssues: [LogEvent] = []
         var toolLimits: [String: Int] = [:]
     }
-
     private static var cache: (key: String, value: Result)?
-
     static func value(name: String, rawName: String?, logs: [LogEvent], norm: String) -> Result {
         let now = Date()
         let key = "\(name)|\(Int(now.timeIntervalSince1970))|\(logs.count)"
             + "|\(logs.first?.id ?? "")|\(logs.last?.id ?? "")"
         if let hit = cache, hit.key == key { return hit.value }
-
         let cutoff = now.timeIntervalSince1970 - Health.recentWindow
         var issues: [LogEvent] = []
         var recent: [LogEvent] = []
         var limits: [String: Int] = [:]
-
         for e in logs {
             if let t = e.tool, let l = e.toolLimit { limits[t] = l }
             guard e.isIssue else { continue }
@@ -3646,7 +3398,6 @@ private enum UpstreamLogScan {
             if e.epoch > cutoff { recent.append(e) }
             if isToday(e) { issues.append(e) }
         }
-
         let result = Result(issues: Array(issues.reversed()),
                             recentIssues: recent,
                             toolLimits: limits)
@@ -3654,7 +3405,6 @@ private enum UpstreamLogScan {
         return result
     }
 }
-
 struct UpstreamDetail: View {
     @Environment(\.controlActiveState) private var controlActiveState
     let client: HubClient
@@ -3666,7 +3416,6 @@ struct UpstreamDetail: View {
     let globalMax: Int?
     @Binding var limitConcurrency: Int?
     let onChanged: () -> Void
-
     @State private var mode: String = "fifo"
     @State private var concurrency: String = "1"
     @State private var timeout: String = "60"
@@ -3687,34 +3436,27 @@ struct UpstreamDetail: View {
     @State private var enabledOverride: Bool?
     @State private var enabledMessage: String = ""
     @State private var awaitingOAuth = false
-
     private struct ServerQueue: Equatable {
         var name: String
         var mode: String
         var maxConcurrency: Int
         var timeout: Double
         var priority: Int
-
         static let unknown = ServerQueue(name: "", mode: "", maxConcurrency: 0,
                                         timeout: 0, priority: 0)
-
         var displayConcurrency: String { mode == "off" ? "—" : String(maxConcurrency) }
         var displayTimeout: String { String(Int(timeout)) }
         var displayPriority: String { String(PriorityScale.normalized(priority)) }
     }
-
     private enum QueueField: Hashable {
         case concurrency, timeout, priority
     }
-
     private var displayName: String { displayNameOverride ?? up.displayLabel }
     private var enabledNow: Bool { enabledOverride ?? up.enabled }
-
     private var serverQueue: ServerQueue {
         ServerQueue(name: up.name, mode: up.mode, maxConcurrency: up.max_concurrency,
                     timeout: up.timeout_sec, priority: up.priority)
     }
-
     var body: some View {
         GeometryReader { geo in
             VStack(alignment: .leading, spacing: 10) {
@@ -3730,7 +3472,6 @@ struct UpstreamDetail: View {
                                       globalMax: globalMax, toolLimits: logScan.toolLimits,
                                       windowActive: windowActive, onChanged: onChanged)
                                 .equatable()
-
                         }
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
@@ -3797,13 +3538,11 @@ struct UpstreamDetail: View {
             }
         }
     }
-
     /// 2026-12-13 审查 C2 + 复审 R6：标签会缩字，按实测自然宽重新定宽。
     /// 复审实测（12pt medium）：中文「并发：「29.9pt；英文「Timeout: 」54.5pt。
     private var policyFieldWidth: CGFloat {
         L10n.current == .en ? 146 : 126
     }
-
     private var policyInline: some View {
         HStack(spacing: 6) {
             GlassNumberField(label: T("policy.conc_short"), text: $concurrency,
@@ -3825,9 +3564,7 @@ struct UpstreamDetail: View {
         }
         .fixedSize()
     }
-
     private let detailTitleMaxWidth: CGFloat = 320
-
     private var header: some View {
         HStack(alignment: .center, spacing: 10) {
             HStack(spacing: 10) {
@@ -3977,7 +3714,6 @@ struct UpstreamDetail: View {
         .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .center)
         .concentricCard()
     }
-
     private func installOutsideClickMonitor() {
         guard outsideClickMonitor == nil else { return }
         outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { event in
@@ -3989,14 +3725,12 @@ struct UpstreamDetail: View {
             return event
         }
     }
-
     private func removeOutsideClickMonitor() {
         if let monitor = outsideClickMonitor {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil
         }
     }
-
     private static func isTextControl(_ view: NSView) -> Bool {
         var current: NSView? = view
         while let v = current {
@@ -4008,7 +3742,6 @@ struct UpstreamDetail: View {
         }
         return false
     }
-
     private func cancelNameEdit() {
         displayNameOverride = nil
         draftName = up.displayLabel
@@ -4016,14 +3749,12 @@ struct UpstreamDetail: View {
         nameFocused = false
         nameMessage = ""
     }
-
     private func beginNameEdit() {
         draftName = displayName
         nameMessage = ""
         editingName = true
         DispatchQueue.main.async { nameFocused = true }
     }
-
     private func commitName() {
         guard editingName else { return }
         editingName = false
@@ -4059,13 +3790,11 @@ struct UpstreamDetail: View {
             self.onChanged()
         }
     }
-
     private func renameFailed() {
         displayNameOverride = nil
         draftName = up.displayLabel
         nameMessage = T("detail.rename_failed")
     }
-
     private var liveStats: some View {
         HStack(spacing: 12) {
             statTile("\(up.qlen)", T("stat.queue"), "hourglass", .orange,
@@ -4077,7 +3806,6 @@ struct UpstreamDetail: View {
         }
         .frame(maxWidth: .infinity)
     }
-
     private func statTile(_ value: String, _ label: String,
                           _ icon: String, _ tint: Color, id: String) -> some View {
         StatTileContent(value: value, label: label, icon: icon, tint: tint)
@@ -4088,11 +3816,9 @@ struct UpstreamDetail: View {
             .accessibilityIdentifier(id)
             .glassCard(Radii.statTile)
     }
-
     @ViewBuilder private var controls: some View {
         if http != nil {
         VStack(alignment: .leading, spacing: 8) {
-
             if let http {
                 Divider().opacity(0.3)
                 HStack(spacing: 10) {
@@ -4137,7 +3863,6 @@ struct UpstreamDetail: View {
         .glassCard(Radii.card)
         }
     }
-
     private func applyQueue(mode overrideMode: String? = nil,
                              changed: Set<QueueField> = []) {
         let identity = pageIdentity
@@ -4191,16 +3916,12 @@ struct UpstreamDetail: View {
             onChanged()
         }
     }
-
     private var normName: String { normUpstream(up.name) }
-
     private var logScan: UpstreamLogScan.Result {
         UpstreamLogScan.value(name: up.name, rawName: up.raw_name,
                               logs: logs, norm: normName)
     }
-
     private var upIssues: [LogEvent] { logScan.issues }
-
     private var state: UpstreamState {
         if !up.enabled { return .off }
         if !up.ready { return .failed }
@@ -4208,13 +3929,10 @@ struct UpstreamDetail: View {
         if up.qlen > 0 || up.active > 0 { return .busy }
         return .idle
     }
-
     private var recentUpIssues: [LogEvent] { logScan.recentIssues }
-
     private func toolLimit(_ tool: String) -> Int {
         logScan.toolLimits[tool] ?? up.max_concurrency
     }
-
     private func label(_ s: String) -> String {
         switch s {
         case "authorized": return T("oauth.authorized")
@@ -4223,7 +3941,6 @@ struct UpstreamDetail: View {
         default: return T("oauth.none")
         }
     }
-
     private func sync(_ q: ServerQueue) {
         mode = q.mode
         concurrency = q.displayConcurrency
@@ -4232,7 +3949,6 @@ struct UpstreamDetail: View {
         priority = q.displayPriority
         lastServerQueue = q
     }
-
     private func syncQueueFieldsFromServer(_ q: ServerQueue) {
         if mode == lastServerQueue.mode { mode = q.mode }
         if concurrency == lastServerQueue.displayConcurrency { concurrency = q.displayConcurrency }
@@ -4241,24 +3957,19 @@ struct UpstreamDetail: View {
         if q.mode == "limit" { limitConcurrency = q.maxConcurrency }
         lastServerQueue = q
     }
-
     private func commitConcurrency() {
         if let typed = Int(concurrency), typed >= 1 { limitConcurrency = typed }
         applyQueue(changed: [.concurrency])
     }
-
     private func copy(_ value: String, tag: String, silent: Bool = false) {
         copyText(value)
         copied = silent ? T("copy.token_done") : T("copy.tag", tag)
     }
 }
-
 struct AIOMMark: View {
     var size: CGFloat = 24
     var monochrome: Bool = false
-
     private var ink: Color { monochrome ? .black : Brand.blue }
-
     var body: some View {
         ZStack {
             if !monochrome {
@@ -4277,7 +3988,6 @@ struct AIOMMark: View {
         .accessibilityLabel("AIO MCP")
     }
 }
-
 private struct AIOMarkA: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
@@ -4301,7 +4011,6 @@ private struct AIOMarkA: Shape {
             .applying(CGAffineTransform(translationX: rect.minX, y: rect.minY))
     }
 }
-
 private struct AIOMarkI: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
@@ -4317,11 +4026,9 @@ private struct AIOMarkI: Shape {
             .applying(CGAffineTransform(translationX: rect.minX, y: rect.minY))
     }
 }
-
 private func markPoint(_ x: CGFloat, _ y: CGFloat, in rect: CGRect) -> CGPoint {
     CGPoint(x: x, y: y)
 }
-
 private enum SetupGuide {
     static let markdown = #"""
 # aio-mcp 接入教程（Claude / WorkBuddy）
@@ -4410,11 +4117,9 @@ description: 通过 aio-mcp 调用本机上游工具、查日志与排队。当�
 生成：aio-mcp 管理端「添加 MCP」内置教程，可直接复制全文。
 """#
 }
-
 private struct AddMCPSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -4454,7 +4159,6 @@ private struct AddMCPSheet: View {
         .frame(width: 720, height: 560)
     }
 }
-
 private struct GlassNumberField: View {
     let label: String
     @Binding var text: String
@@ -4470,11 +4174,9 @@ private struct GlassNumberField: View {
     @State private var draft = ""
     @State private var selection: TextSelection? = nil
     @FocusState private var focused: Bool
-
     private var intValue: Int { Int(text) ?? minValue }
     /// 2026-12-13 审查 C9：显示值唯一来源（禁用态统一显示 1）。
     private var shownValue: String { enabled ? text : "1" }
-
     var body: some View {
         // 2026-12-13 复审 R6：间距 4→2，为标签腾出 8pt（英文「Timeout:」需要）。
         HStack(spacing: 2) {
@@ -4573,7 +4275,6 @@ private struct GlassNumberField: View {
             if !f && editing { commit() }
         }
     }
-
     private func beginEdit() {
         draft = text
         editing = true
@@ -4583,7 +4284,6 @@ private struct GlassNumberField: View {
             selection = TextSelection(range: full.startIndex..<full.endIndex)
         }
     }
-
     private func step(_ delta: Int) {
         // 2026-12-13 审查 C9：allowsHitTesting 只挡鼠标，AXPress 仍能触发步进；
         guard enabled else { return }
@@ -4592,7 +4292,6 @@ private struct GlassNumberField: View {
         text = String(v)
         onCommit?()
     }
-
     private func commit() {
         guard editing, enabled else { return }
         let oldText = draft
@@ -4610,7 +4309,6 @@ private struct GlassNumberField: View {
         if oldValue != v { onCommit?() }
     }
 }
-
 private struct TipArrow: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
@@ -4621,7 +4319,6 @@ private struct TipArrow: Shape {
         return p
     }
 }
-
 private struct ToolsCard: View, Equatable {
     let client: HubClient
     let upstreamName: String
@@ -4632,7 +4329,6 @@ private struct ToolsCard: View, Equatable {
     let toolLimits: [String: Int]
     let windowActive: Bool
     let onChanged: () -> Void
-
     static func == (a: ToolsCard, b: ToolsCard) -> Bool {
         a.client === b.client && a.upstreamName == b.upstreamName
             && a.upstreamMode == b.upstreamMode
@@ -4640,7 +4336,6 @@ private struct ToolsCard: View, Equatable {
             && a.tools == b.tools && a.globalMax == b.globalMax
             && a.toolLimits == b.toolLimits && a.windowActive == b.windowActive
     }
-
     @Environment(\.controlActiveState) private var controlActiveState
     @State private var enabledOverrides: [String: Bool] = [:]
     @State private var limitOverrides: [String: Int] = [:]
@@ -4654,11 +4349,9 @@ private struct ToolsCard: View, Equatable {
     @State private var helpFrames = HelpFrameBox()
     @State private var hoverHelp: String?
     @State private var hoverPoint: CGPoint = .zero
-
     private var pickerAnchor: CGRect {
         helpFrames.frames[pickerTool ?? ""] ?? .zero
     }
-
     private func pickerValues(for t: ToolItem) -> (cap: Int, current: Int, effective: Int) {
         let cap = max(1, min(upstreamMode == "off" ? (globalMax ?? 8) : upstreamMaxConcurrency,
                              globalMax ?? 8))
@@ -4671,7 +4364,6 @@ private struct ToolsCard: View, Equatable {
         }
         return (cap, min(max(0, configuredLimit ?? 0), cap), effective)
     }
-
     var body: some View {
         toolsCard
             .onAppear { pageIdentity.begin(upstreamName) }
@@ -4690,7 +4382,6 @@ private struct ToolsCard: View, Equatable {
             .onChange(of: upstreamMaxConcurrency) { _, _ in limitOverrides.removeAll() }
             .onChange(of: globalMax) { _, _ in limitOverrides.removeAll() }
     }
-
     private var toolsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -4756,7 +4447,6 @@ private struct ToolsCard: View, Equatable {
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard(Radii.card)
     }
-
     private func toolRow(_ t: ToolItem) -> some View {
         let enabled = enabledOverrides[t.name] ?? t.isEnabled
         let cap = max(1, min(upstreamMode == "off" ? (globalMax ?? 8) : upstreamMaxConcurrency,
@@ -4839,7 +4529,6 @@ private struct ToolsCard: View, Equatable {
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
-
                 Toggle("", isOn: Binding(
                     get: { enabled },
                     set: { v in
@@ -4929,7 +4618,6 @@ private struct ToolsCard: View, Equatable {
             }
         }
     }
-
     private func setToolLimit(_ tool: String, _ wanted: Int) {
         let cap = max(1, min(upstreamMode == "off" ? (globalMax ?? 8) : upstreamMaxConcurrency,
                              globalMax ?? 8))
@@ -4954,9 +4642,7 @@ private struct ToolsCard: View, Equatable {
                         }
                     }
     }
-
 }
-
 private final class HelpFrameBox {
     var frames: [String: CGRect] = [:]
     var texts: [String: String] = [:]
@@ -4967,7 +4653,6 @@ private final class HelpFrameBox {
         return nil
     }
 }
-
 private struct HelpBubble: View {
     let text: String
     var body: some View {
@@ -4989,7 +4674,6 @@ private struct HelpBubble: View {
         .fixedSize()
     }
 }
-
 private struct ToolLimitPicker: View {
     @Environment(\.controlActiveState) private var controlActiveState
     let cap: Int
@@ -4997,9 +4681,7 @@ private struct ToolLimitPicker: View {
     let effective: Int
     var accessibilityID: String = "tool.limit"
     let pick: (Int) -> Void
-
     private var values: [Int] { [0] + Array(1...max(1, cap)) }
-
     var body: some View {
         ScrollView {
             VStack(spacing: 2) {

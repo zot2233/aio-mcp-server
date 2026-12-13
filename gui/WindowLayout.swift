@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-
 enum WindowLayout {
     static let minimumContentSize = CGSize(width: 1100, height: 820)
     static let tolerance: CGFloat = 28
@@ -8,14 +7,11 @@ enum WindowLayout {
     static func detailTopInset(safeAreaTop: CGFloat) -> CGFloat {
         safeAreaTop - 18
     }
-
     static func detailBottomInset(safeAreaBottom: CGFloat) -> CGFloat {
         max(12, safeAreaBottom + 8)
     }
-
     static let frameAnimationMinDuration: TimeInterval = 0.28
     static let frameAnimationMaxDuration: TimeInterval = 0.45
-
     static func frameAnimationDuration(from start: CGRect,
                                        to end: CGRect,
                                        visibleFrame: CGRect) -> TimeInterval {
@@ -28,7 +24,6 @@ enum WindowLayout {
         return frameAnimationMinDuration
             + (frameAnimationMaxDuration - frameAnimationMinDuration) * progress
     }
-
     static func isMaximized(frame: CGRect, visibleFrame: CGRect) -> Bool {
         guard visibleFrame.width > 0, visibleFrame.height > 0 else { return false }
         return abs(frame.width - visibleFrame.width) <= tolerance
@@ -36,7 +31,6 @@ enum WindowLayout {
             && abs(frame.minX - visibleFrame.minX) <= tolerance
             && abs(frame.maxY - visibleFrame.maxY) <= tolerance
     }
-
     static func isTiled(frame: CGRect, visibleFrame: CGRect) -> Bool {
         guard visibleFrame.width > 0, visibleFrame.height > 0 else { return false }
         let width = frame.width
@@ -50,20 +44,17 @@ enum WindowLayout {
         return nearFullHeight && anchoredTop
             && (nearFullWidth || (nearHalfWidth && (anchoredLeft || anchoredRight)))
     }
-
     static func shouldScheduleFallback(wasTiled: Bool,
                                        isTiled: Bool,
                                        isFullScreen: Bool,
                                        isAnimating: Bool) -> Bool {
         wasTiled && !isTiled && !isFullScreen && !isAnimating
     }
-
     static func contentSize(preferred: CGSize, maximum: CGSize) -> CGSize {
         guard maximum.width > 0, maximum.height > 0 else { return preferred }
         return CGSize(width: min(preferred.width, maximum.width),
                       height: min(preferred.height, maximum.height))
     }
-
     /// 开窗目标与窗口最小约束的唯一口径（2026-12-13 复审 R7）。
     static func windowSizing(visibleFrame: CGRect,
                              chrome: CGSize,
@@ -77,14 +68,12 @@ enum WindowLayout {
         let size = contentSize(preferred: minimumContentSize, maximum: maxContent)
         return (size, size)
     }
-
     static func centeredFrame(in frame: CGRect, targetSize: CGSize) -> CGRect {
         CGRect(x: frame.midX - targetSize.width / 2,
                y: frame.midY - targetSize.height / 2,
                width: targetSize.width,
                height: targetSize.height)
     }
-
     static func frame(from start: CGRect, to end: CGRect, progress: CGFloat) -> CGRect {
         let t = min(1, max(0, progress))
         if t == 0 { return start }
@@ -95,7 +84,6 @@ enum WindowLayout {
                       width: lerp(start.width, end.width),
                       height: lerp(start.height, end.height))
     }
-
     static func toggleTarget(current: CGRect,
                              minimumFrame: CGRect,
                              visibleFrame: CGRect) -> CGRect {

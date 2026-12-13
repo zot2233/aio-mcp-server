@@ -24,16 +24,11 @@ import json
 import os
 import socket
 import sys
-
 UPSTREAM_RUNTIME_FIELDS = ("enabled", "display_name")
 UPSTREAM_RUNTIME_QUEUE = ("mode", "max_concurrency", "timeout_sec", "priority")
 RUNTIME_TOP_BLOCKS = ("kill_switch", "tool_switches", "error_policy")
-
-
 def _j(v):
     return json.dumps(v, ensure_ascii=False, sort_keys=True)
-
-
 def _flatten(cfg):
     """把配置摊平成「点路径 → 值」；upstreams 按 name 对齐（而非数组下标）。"""
     flat = {}
@@ -64,13 +59,10 @@ def _flatten(cfg):
         else:
             flat[k] = v
     return flat
-
-
 def merge_configs(repo, live):
     """返回 (merged, diffs)。diffs 为 [path, live_repr, repo_repr, chosen, note] 列表。"""
     merged = copy.deepcopy(repo)
     diffs = []
-
     # 1) limits.tools：工具级并发上限由管理面运行时写，逐工具以在役为准；仓库补充新键
     repo_tools = ((repo.get("limits") or {}).get("tools") or {})
     live_tools = ((live.get("limits") or {}).get("tools") or {})
@@ -82,14 +74,12 @@ def merge_configs(repo, live):
             out_tools[k] = copy.deepcopy(repo_tools[k])
     if out_tools:
         merged.setdefault("limits", {})["tools"] = out_tools
-
     # 2) limits.global.*：运行时可调，在役优先
     lg = (live.get("limits") or {}).get("global")
     if isinstance(lg, dict):
         mg = merged.setdefault("limits", {}).setdefault("global", {})
         for k, v in lg.items():
             mg[k] = copy.deepcopy(v)
-
     # 2b) limits.mutex_groups：2026-12-04 交叉审查 R3——互斥组是运行时
     #     可写路径（管理面可改组成员/基准），原实现整段取仓库基线，
     #     在役改动被静默覆盖且不进 diff。现逐组在役优先，仓库补充新组。
@@ -101,7 +91,6 @@ def merge_configs(repo, live):
             if k in live_groups:
                 out_groups[k] = copy.deepcopy(live_groups[k])
         merged.setdefault("limits", {})["mutex_groups"] = out_groups
-
     # 3) upstreams：按 name 对齐；运行时字段在役优先；其余取仓库基线；
     #    仓库没有但在役有的上游整体保留。
     repo_ups = {u.get("name"): u for u in (repo.get("upstreams") or [])}
@@ -132,7 +121,6 @@ def merge_configs(repo, live):
         out_ups.append(base)
     if out_ups:
         merged["upstreams"] = out_ups
-
     # 4) kill_switch / tool_switches / error_policy：运行时可调，逐键以在役为准
     for key in RUNTIME_TOP_BLOCKS:
         lv = live.get(key)
@@ -140,12 +128,10 @@ def merge_configs(repo, live):
             tgt = merged.setdefault(key, {})
             for k, v in lv.items():
                 tgt[k] = copy.deepcopy(v)
-
     # 5) 其余顶层段：仓库基线优先，在役独有的顶层键保留
     for k in live:
         if k not in merged:
             merged[k] = copy.deepcopy(live[k])
-
     # 6) 完整 diff 账目：逐点路径比较「在役」与「合并结果」，
     #    凡是合并结果与在役不同的地方都必须列出，并注明取值来源。
     live_flat = _flatten(live)
@@ -171,7 +157,6 @@ def merge_configs(repo, live):
         if isinstance(live.get(key), dict):
             for k in live[key]:
                 runtime_paths.add(key + "." + str(k))
-
     for path in sorted(set(live_flat) | set(merged_flat)):
         lv = live_flat.get(path, "<缺失>")
         mv = merged_flat.get(path, "<缺失>")
@@ -186,8 +171,6 @@ def merge_configs(repo, live):
             note = "merged"
         diffs.append([path, _j(lv), _j(rv), note, _j(mv)])
     return merged, diffs
-
-
 def _write_merged(out_path, text):
     """落盘合并结果：优先原子替换；不可用时回退直写（失败则原样恢复旧文件）。"""
     orig = None
@@ -239,8 +222,6 @@ def _write_merged(out_path, text):
                 sys.stderr.write("cfg_merge: 写入失败（原文件不存在，无可恢复）\n")
             sys.stderr.write("cfg_merge: 写入失败(%s)\n" % e2)
             return 2, "failed"
-
-
 def cmd_merge_config(args):
     try:
         with open(args.repo, encoding="utf-8") as f:
@@ -287,8 +268,6 @@ def cmd_merge_config(args):
         print("cfg_diff path=%s live=%s repo=%s chosen=%s merged=%s" % (path, lv, rv, note, mv))
     print("cfg_merge diffs=%d write=%s" % (len(diffs), how))
     return 0
-
-
 def cmd_health_check(args):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(args.timeout)
@@ -321,8 +300,6 @@ def cmd_health_check(args):
             pass
     print("health_ok socket=%s" % args.socket)
     return 0
-
-
 def main():
     ap = argparse.ArgumentParser(description="deploy.sh 配套工具")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -337,7 +314,5 @@ def main():
     h.set_defaults(func=cmd_health_check)
     args = ap.parse_args()
     return args.func(args)
-
-
 if __name__ == "__main__":
     sys.exit(main())

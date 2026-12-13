@@ -1,12 +1,10 @@
 import CoreGraphics
 import Foundation
-
 struct ClientCatalogEntry {
     let key: String
     let label: String
     let needles: [String]
 }
-
 enum ClientCatalog {
     static let entries: [ClientCatalogEntry] = [
         .init(key: "qoder", label: "Qoder", needles: ["qoder"]),
@@ -37,14 +35,11 @@ enum ClientCatalog {
         .init(key: "qwen", label: "Qwen", needles: ["qwen"]),
         .init(key: "xcode", label: "Xcode", needles: ["xcode"]),
     ]
-
     static func tokens(_ s: String) -> [String] {
         s.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     }
-
     private static let denyTokens: Set<String> = ["traefik", "customized", "typescript", "cambridge"]
     private static let shortNeedles: Set<String> = ["trae", "cursor", "zed"]
-
     private final class Memo<V> {
         private var store: [String: V] = [:]
         private let lock = NSLock()
@@ -62,11 +57,9 @@ enum ClientCatalog {
     private static let automationMemo = Memo<Bool>()
     private static let infraMemo = Memo<Bool>()
     private static let visibleMemo = Memo<Bool>()
-
     static func match(_ clientName: String) -> ClientCatalogEntry? {
         matchMemo.value(clientName) { computeMatch(clientName) }
     }
-
     private static func computeMatch(_ clientName: String) -> ClientCatalogEntry? {
         let n = clientName.lowercased()
         let toks = tokens(clientName)
@@ -87,7 +80,6 @@ enum ClientCatalog {
             }
         }
     }
-
     static func key(for clientName: String) -> String? {
         let trimmed = clientName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != "?" else { return nil }
@@ -98,7 +90,6 @@ enum ClientCatalog {
             .replacingOccurrences(of: "_", with: "-")
         return "x-" + normalized
     }
-
     static func displayName(for clientName: String, unknownLabel: String) -> String {
         let trimmed = clientName.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == "?" || trimmed.lowercased() == "unknown" {
@@ -107,7 +98,6 @@ enum ClientCatalog {
         if let hit = match(trimmed) { return hit.label }
         return shortAppName(trimmed)
     }
-
     static func shortAppName(_ name: String) -> String {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard trimmed.lowercased().hasSuffix(" manager") else { return trimmed }
@@ -115,12 +105,10 @@ enum ClientCatalog {
             .trimmingCharacters(in: .whitespaces)
         return shortened.isEmpty ? trimmed : shortened
     }
-
     static func isOwnClient(_ name: String) -> Bool {
         let n = name.lowercased()
         return n.contains("aio-mcp") || n.contains("aiomcp") || n.contains("aio mcp")
     }
-
     static func isAutomationClient(_ name: String) -> Bool {
         automationMemo.value(name) {
             let n = name.lowercased()
@@ -135,14 +123,11 @@ enum ClientCatalog {
             return false
         }
     }
-
     private static let terminalHosts: Set<String> = ["warp", "hyper", "console", "tmux", "screen"]
     private static let infraTokens: Set<String> = ["adaptor", "adapter", "proxy", "bridge", "relay",
                                                    "router", "gateway", "shim", "hook", "executor",
                                                    "terminal"]
-
     private static let blacklistedKeys: Set<String> = ["xcode"]
-
     static func isInfrastructureClient(_ name: String) -> Bool {
         infraMemo.value(name) {
             let toks = tokens(name)
@@ -153,14 +138,11 @@ enum ClientCatalog {
             return toks.contains { infraTokens.contains($0) }
         }
     }
-
     static func isWhitelisted(_ client: String) -> Bool {
         match(client) != nil
     }
-
     private static let bannedTokens: Set<String> = ["test", "probe", "script", "smoke", "verify",
                                                     "recheck", "snap", "shot", "benchmark", "stress"]
-
     static func isVisibleDownstream(_ client: String) -> Bool {
         visibleMemo.value(client) {
             let c = client.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -180,7 +162,6 @@ enum ClientCatalog {
             return isWhitelisted(c)
         }
     }
-
     static func preferredRawName(clientName: String?, appName: String?) -> String? {
         let client = (clientName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !client.isEmpty, client != "?", client.lowercased() != "unknown" {
@@ -191,7 +172,6 @@ enum ClientCatalog {
         return app
     }
 }
-
 struct DownstreamIDE: Identifiable {
     let key: String
     let name: String
@@ -202,13 +182,11 @@ struct DownstreamIDE: Identifiable {
     var present: Bool = false
     var id: String { key }
 }
-
 struct DownstreamPresence {
     let key: String
     let name: String
     let initializedAt: Double
 }
-
 enum DownstreamToolHistory {
     static func mergeLatestTools(_ latest: [String: String],
                                  older: [String: String]) -> [String: String] {
@@ -216,7 +194,6 @@ enum DownstreamToolHistory {
         for (key, value) in latest where !value.isEmpty { result[key] = value }
         return result
     }
-
     static func recentTools(_ lastSeen: [String: Double], limit: Int = 2) -> [String] {
         lastSeen.sorted { lhs, rhs in
             if lhs.value != rhs.value { return lhs.value > rhs.value }
@@ -224,31 +201,25 @@ enum DownstreamToolHistory {
         }.prefix(max(0, limit)).map(\.key)
     }
 }
-
 enum ToolListLimit {
     static let initialCount = 5
     static let pageSize = 10
-
     static func visible<T>(_ items: [T], count: Int) -> [T] {
         Array(items.prefix(max(0, count)))
     }
-
     static func nextCount(current: Int, total: Int) -> Int {
         min(max(0, total), max(initialCount, current) + pageSize)
     }
 }
-
 enum PriorityScale {
     static let minValue = 1
     static let maxValue = 5
-
     static func normalized(_ raw: Int) -> Int {
         if raw >= minValue && raw <= maxValue { return raw }
         if raw < minValue { return minValue }
         return max(minValue, min(maxValue, 1 + ((raw - 10) * 4 + 45) / 90))
     }
 }
-
 enum DownstreamDockLayout {
     static let slotCount = 5
     static let slotGap: CGFloat = 6
@@ -256,7 +227,6 @@ enum DownstreamDockLayout {
         CGFloat(index) * (IDEIconStyle.squareDisplaySize + slotGap)
     }
 }
-
 enum DownstreamVisibility {
     static func topVisible(history: [DownstreamIDE],
                            presence: [DownstreamPresence],

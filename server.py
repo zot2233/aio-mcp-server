@@ -31,10 +31,8 @@ import threading
 import time
 import traceback
 import uuid
-
 import auth
 import http_transport
-
 HOME = os.path.expanduser("~")
 BASE = os.path.dirname(os.path.abspath(__file__))
 VERSION = "0.1.3"
@@ -48,19 +46,15 @@ FALLBACK_LOG_DIR = os.path.join(HOME, ".config/aisandbox/aio-mcp/logs")
 FALLBACK_PROC = os.path.join(BASE, "process_tools.json")
 TOOL_MANIFEST_NAME = "tool_manifest.json"
 TOOL_MANIFEST_VERSION = 1
-
 TASKS = {}
 TASKS_LOCK = threading.Lock()
 TICKET = 0
 TICKET_LOCK = threading.Lock()
-
 def expand(p):
     return os.path.expanduser(os.path.expandvars(str(p)))
-
 def public_name(name):
     """对外暴露名：连字符统一转为下划线，其余字符保持不变。"""
     return str(name or "").replace("-", "_")
-
 def allocate_name(desired, raw, owner, seen):
     """分配不撞车的对外名；撞车时加可读后缀，避免无意义数字尾随。
 
@@ -89,7 +83,6 @@ def allocate_name(desired, raw, owner, seen):
         if cand not in seen:
             return cand
     raise ValueError(f"cannot allocate public name for {desired}")
-
 _SECRET_KEY_RE = re.compile( r"(pass(word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|"
     r"client[_-]?secret|cookie|authorization|credential|refresh[_-]?token)",
     re.I,
@@ -105,7 +98,6 @@ _SECRET_VALUE_RES = [ (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}"), r
     (re.compile(r"\bAKIA[0-9A-Z]{12,}"), "AKIA***"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "***JWT***"),
 ]
-
 def _redact_text(text):
     if not isinstance(text, str):
         text = str(text)
@@ -113,7 +105,6 @@ def _redact_text(text):
     for pat, repl in _SECRET_VALUE_RES:
         text = pat.sub(repl, text)
     return text
-
 def _redact_value(value, key=None, depth=0):
     if depth > 10:
         return "<max-depth>"
@@ -128,14 +119,12 @@ def _redact_value(value, key=None, depth=0):
     if isinstance(value, str):
         return _redact_text(value)
     return value
-
 def _clip(text, limit):
     text = str(text)
     if limit and len(text) > int(limit):
         cut = int(limit)
         return text[:cut] + f"...[+{len(text) - cut} chars]"
     return text
-
 def _result_text(result):
     if not isinstance(result, dict):
         return ""
@@ -144,7 +133,6 @@ def _result_text(result):
         if isinstance(item, dict) and item.get("type") == "text":
             parts.append(str(item.get("text") or ""))
     return "\n".join(parts)
-
 def _is_plaintext_secret_read(tool, params):
     """工具＋参数规则（2026-12-13 P1-1/P2-2）：secret_get 的任何模式都不得把结果写进日志。
 
@@ -171,7 +159,6 @@ def _is_plaintext_secret_read(tool, params):
             return False
         return _is_plaintext_secret_read(getattr(j, "tool", None), getattr(j, "params", None))
     return t == "secret_get" or t.endswith("_secret_get")
-
 def _is_confirmed_auth_failure(text):
     """只有明确的鉴权失效才用于改变 OAuth usable 状态。
 
@@ -191,7 +178,6 @@ def _is_confirmed_auth_failure(text):
         r"authentication_error", r"invalid_grant\b",
     )
     return any(re.search(pattern, low) for pattern in patterns)
-
 def _classify_error(text):
     raw = str(text or "")
     low = raw.lower()
@@ -208,10 +194,8 @@ def _classify_error(text):
     if "已取消" in raw:
         return "CANCELLED"
     return "TOOL_ERROR"
-
 class Logger:
     """JSONL 事件日志：一行一条事件，保留按天切分与总量上限。"""
-
     def __init__(self, cfg):
         self.dir = expand(cfg.get("log_dir") or FALLBACK_LOG_DIR)
         self.keep_days = int(cfg.get("log_keep_days", 14))
@@ -244,14 +228,11 @@ class Logger:
         self._migrate_legacy()
         self._seed_seq()
         self.prune()
-
     @staticmethod
     def _today():
         return _dt.date.today().strftime("%Y%m%d")
-
     def _path(self):
         return os.path.join(self.dir, f"aio-mcp-{self._today()}.log")
-
     def _migrate_legacy(self):
         """首启升级：把当日旧的纯文本日志改名隔离，保证新文件是纯 JSONL。"""
         path = self._path()
@@ -272,14 +253,12 @@ class Logger:
             os.replace(path, dst)
         except Exception:
             pass
-
     def _seed_seq(self):
         try:
             with open(self._path(), encoding="utf-8", errors="replace") as f:
                 self.seq = sum(1 for _ in f)
         except Exception:
             self.seq = 0
-
     def prune(self):
         files = sorted(glob.glob(os.path.join(self.dir, "aio-mcp-*.log")))
         now = time.time()
@@ -314,7 +293,6 @@ class Logger:
                 total -= sizes.get(p, 0)
             except OSError:
                 pass
-
     def tail(self, n=120):
         try:
             with open(self._path(), encoding="utf-8", errors="replace") as f:
@@ -322,7 +300,6 @@ class Logger:
             return [ln.rstrip("\n") for ln in lines[-max(1, int(n)):]]
         except Exception:
             return []
-
     def emit(self, event, level="info", **fields):
         """写一条结构化事件；字段先脱敏，整行 JSON，物理上永远一行。"""
         now = time.time()
@@ -351,10 +328,8 @@ class Logger:
             except Exception:
                 pass
             return seq
-
     def log(self, msg):
         self.emit("log", msg=str(msg))
-
     def summarize_args(self, args):
         clean = _redact_value(args if args is not None else {})
         try:
@@ -368,7 +343,6 @@ class Logger:
             out["args_chars"] = len(blob)
             out["args_sha256"] = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
         return out
-
     def summarize_result(self, result, redact_all=False):
         try:
             raw = json.dumps(result, ensure_ascii=False, sort_keys=True, default=str)
@@ -391,10 +365,8 @@ class Logger:
         base["result_truncated"] = truncated
         base["result_summary"] = summary
         return base
-
     def summarize_error(self, text):
         return _clip(_redact_text(str(text)), self.error_chars)
-
 def _pgid_alive(pgid):
     """进程组里是否还有活着的进程（强制清理后的残留检查用）。
 
@@ -412,16 +384,12 @@ def _pgid_alive(pgid):
         return True
     except Exception:
         return False
-
 class UpstreamError(Exception):
     pass
-
 class UpstreamTimeout(UpstreamError):
     pass
-
 class UpstreamDown(UpstreamError):
     pass
-
 class Job:
     def __init__(self, ticket, kind, tool, native, params, notify):
         self.ticket = ticket
@@ -465,7 +433,6 @@ class Job:
         # 2026-12-04 交叉审查 R1：硬超时后任务转"挂起待取"而非直接判死；
         self.timed_out_rid = None
         self.timed_out_upstream = None
-
     def notify_update(self):
         if not self.notify:
             return
@@ -480,7 +447,6 @@ class Job:
             })
         except Exception:
             pass
-
     def notify_started(self):
         if not self.notify:
             return
@@ -491,13 +457,11 @@ class Job:
                          "started": True})
         except Exception:
             pass
-
 def new_ticket():
     global TICKET
     with TICKET_LOCK:
         TICKET += 1
         return TICKET
-
 def _pending_ticket_for(since, client_name=None):
     """超时且没收到进度通知时，从任务表里找这次调用对应的票据。
 
@@ -510,23 +474,19 @@ def _pending_ticket_for(since, client_name=None):
                  and getattr(job, "finished_at", None) is None
                  and (not client_name or getattr(job, "client_name", None) == client_name)]
     return cands[0] if len(cands) == 1 else None
-
 class MutexBusy(Exception):
     """互斥组冲突：同组已有工具在场，直接拒绝并回报占用方，不排队。"""
-
     def __init__(self, group, owner):
         self.group = group
         self.owner = owner
         state = "执行中" if owner.state == "running" else "排队中"
         super().__init__( f"互斥组 {group} 被 {owner.tool}（ticket={owner.ticket}，{state}）占用")
-
 class Limits:
     """三层并发上限：全局 → 上游 → 工具。
 
     默认继承上层；工具层只在需要特殊对待时单写。
     下层高于上层时自动钳到上层（只能更严，不能更松）。
     """
-
     def __init__(self, cfg, settings, logger=None):
         self.logger = logger
         lim = cfg.get("limits") or {}
@@ -556,10 +516,8 @@ class Limits:
             self.mutex_groups[gname] = {"tools": tools, "basis": str(spec.get("basis") or "")}
             for t in tools:
                 self.tool_group[t] = gname
-
     def group_for(self, tool):
         return self.tool_group.get(tool)
-
     def upstream_limit(self, pool):
         limit = pool.max_concurrency if pool.queue_mode != "off" else self.global_max
         if limit <= 0:
@@ -570,7 +528,6 @@ class Limits:
                     f"global={self.global_max} (下层不得高于全局)")
             limit = self.global_max
         return limit
-
     def tool_limit(self, tool, up_limit):
         spec = self.tools.get(tool)
         if not spec:
@@ -583,9 +540,7 @@ class Limits:
                 self.logger.log( f"limits clamp tool={tool} want={want} upstream={up_limit} " f"(工具层不得高于上游层)")
             return up_limit
         return want
-
 PRIORITY_MIN, PRIORITY_MAX = 1, 5
-
 def normalize_priority(value, default=PRIORITY_MAX):
     """队列优先级统一为 1..5 连续整数（数值越小越先执行）。
     1..5 原样保留；旧的 10/20/.../100 刻度按区间比例映射到 1..5，
@@ -599,10 +554,8 @@ def normalize_priority(value, default=PRIORITY_MAX):
     if v < PRIORITY_MIN:
         return PRIORITY_MIN
     return max(PRIORITY_MIN, min(PRIORITY_MAX, 1 + ((v - 10) * 4 + 45) // 90))
-
 class ProcessPool:
     """进程工具的伪上游：让 process 工具与上游共用同一套三层调度。"""
-
     def __init__(self, max_concurrency, timeout, priority):
         self.name = "process"
         self.queue_mode = "limit"
@@ -618,7 +571,6 @@ class ProcessPool:
         self.routes = {}
         self.tools = []
         self.durations = collections.defaultdict(lambda: collections.deque(maxlen=20))
-
     def quantile_for(self, native, q):
         d = self.durations.get(native)
         if not d:
@@ -628,7 +580,6 @@ class ProcessPool:
             return vals[0], False
         idx = min(len(vals) - 1, max(0, int(round(q * (len(vals) - 1)))))
         return vals[idx], False
-
 def tool_upstream_ready(owner, upstreams_by_name, process_pool):
     """2026-12-04 审查 A5：admin/tools 展示用——把工具归属映射到所属池的就绪态。
 
@@ -643,14 +594,12 @@ def tool_upstream_ready(owner, upstreams_by_name, process_pool):
         return bool(getattr(process_pool, "ready", True))
     u = upstreams_by_name.get(owner)
     return bool(u.ready) if u is not None else True
-
 class Scheduler:
     """集中准入调度：全局、上游、工具三层计数同时满足才开跑。
 
     - 并发超限只排队，不拒绝。
     - 互斥组在提交时原子占位，冲突立即抛 MutexBusy，不静默排队。
     """
-
     def __init__(self, server, limits, pools, logger):
         self.server = server
         self.limits = limits
@@ -667,27 +616,22 @@ class Scheduler:
         self.thread = None
         # 2026-12-13 审查 H3 兜底：排队超龄上限。上游永不就绪（如停用/崩溃后
         self.max_queue_age_sec = 1800
-
     def reserve(self, job):
         with self.cv:
             self.reserved.append(job)
-
     def unreserve(self, job):
         with self.cv:
             try:
                 self.reserved.remove(job)
             except ValueError:
                 pass
-
     def start(self):
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
-
     def stop(self):
         with self.cv:
             self.stopping = True
             self.cv.notify_all()
-
     def refresh(self):
         with self.cv:
             for job in self.waiting:
@@ -695,7 +639,6 @@ class Scheduler:
                 job.tool_limit = self.limits.tool_limit(job.tool, job.up_limit)
             self._recompute_locked()
             self.cv.notify_all()
-
     def submit(self, job, up_limit, tool_limit, group=None):
         with self.cv:
             try:
@@ -729,7 +672,6 @@ class Scheduler:
             self.cv.notify_all()
         job.notify_update()
         return job
-
     def _take_next(self):
         """cv 持锁取下一个可跑 job 并登记 running；返回 (job, 需通知的排队者)。
 
@@ -772,7 +714,6 @@ class Scheduler:
                 self.logger.log(f"scheduler bookkeeping failed: " f"{type(e).__name__}: {e}")
                 return None, []
             return job, waiters
-
     def _loop(self):
         while True:
             job = None
@@ -807,7 +748,6 @@ class Scheduler:
                     except Exception:
                         pass
                 time.sleep(0.05)
-
     def cancel_pool(self, pool_name, reason="UPSTREAM_DOWN"):
         """取消某上游池里全部仍在排队的 job（2026-12-13 审查 H3）。
 
@@ -859,7 +799,6 @@ class Scheduler:
         if n:
             self.logger.log(f"cancel_pool up={pool_name} n={n} reason={reason}")
         return n
-
     def cancel_connection(self, connection_id, reason="client disconnected"):
         """取消某下游连接名下仍在排队的 job（2026-12-13 审查 M10）。
 
@@ -899,7 +838,6 @@ class Scheduler:
         if n:
             self.logger.log(f"cancel_connection conn={connection_id} n={n} {reason}")
         return n
-
     def _expire_stale_locked(self):
         """排队超龄兜底（cv 持锁调用）：超时未开跑的任务判 error 并结清。"""
         age = getattr(self, "max_queue_age_sec", 0)
@@ -925,7 +863,6 @@ class Scheduler:
             self.cv.notify_all()
             self.logger.log(f"queue expired n={n} age>{int(age)}s")
         return n
-
     def _pick_locked(self):
         if len(self.running) >= self.limits.global_max:
             return None
@@ -940,7 +877,6 @@ class Scheduler:
                 continue
             return job
         return None
-
     def _execute(self, job):
         try:
             if job.kind == "process":
@@ -955,7 +891,6 @@ class Scheduler:
                              native=job.native, ticket=job.ticket, error=job.error[:300])
         finally:
             self.finish(job)
-
     def finish(self, job):
         with self.cv:
             self.running.pop(job.ticket, None)
@@ -972,7 +907,6 @@ class Scheduler:
         job.event.set()
         for w in waiters:
             w.notify_update()
-
     def cancel(self, ticket):
         waiters = []
         result = None
@@ -1006,7 +940,6 @@ class Scheduler:
         for w in waiters:
             w.notify_update()
         return result
-
     def cancel_by_request_id(self, rid, connection_id=None):
         # 2026-12-04 审查 A3：下游 notifications/cancelled 按 JSON-RPC request id 撤单。
         waiters = []
@@ -1041,14 +974,12 @@ class Scheduler:
         for w in waiters:
             w.notify_update()
         return hit if hit is not None else False
-
     def snapshot(self):
         with self.cv:
             return { "waiting": len(self.waiting), "running": len(self.running), "up_running": dict(self.up_running),
                 "tool_running": {f"{k[0]}/{k[1]}": v for k, v in self.tool_running.items() if v},
                 "group_owner": {g: (j.tool, j.ticket, j.state) for g, j in self.group_owner.items()},
             }
-
     def _recompute_locked(self):
         now = time.time()
         for pool in self.pools:
@@ -1081,7 +1012,6 @@ class Scheduler:
                 j.estimated = est0 or e1
                 ahead_work += p50
                 ahead_p95 += p95
-
 class Upstream:
     def __init__(self, spec, settings, logger, exposed_name=None):
         self.spec = spec
@@ -1157,7 +1087,6 @@ class Upstream:
         self.watchdog_thread = threading.Thread(target=self.watchdog_loop, daemon=True)
         self.watchdog_thread.start()
         self.retry_thread = None
-
     def _env(self):
         env = os.environ.copy()
         path = env.get("PATH", "")
@@ -1176,7 +1105,6 @@ class Upstream:
         if token_env and self.token_provider:
             env[token_env] = self.token_provider()
         return env
-
     def start_once(self):
         with self.start_lock:
             with self.life_lock:
@@ -1221,7 +1149,6 @@ class Upstream:
                         pass
                 self.logger.log(f"upstream {self.name} start fail: {type(e).__name__}: {e}")
                 return False
-
     def _start_proc(self):
         self._kill_proc()
         self.proc_gen += 1
@@ -1264,7 +1191,6 @@ class Upstream:
         if not isinstance(tools, list):
             raise UpstreamError("tools/list invalid")
         self.tools = tools
-
     def _stderr_loop(self, proc, path):
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1274,7 +1200,6 @@ class Upstream:
                     f.flush()
         except Exception:
             pass
-
     def _reader_loop(self, proc, proc_gen=None):
         try:
             for line in proc.stdout:
@@ -1313,7 +1238,6 @@ class Upstream:
                 self.ready = False
             if not self.stopping and is_current:
                 self.logger.log(f"upstream {self.name} reader exit rc={proc.poll()}")
-
     @property
     def busy(self):
         """上游当前是否有在途调用（调度器维护 active_jobs）。
@@ -1322,7 +1246,6 @@ class Upstream:
         那不等于上游死了，此时重启会打断正在执行的调用。
         """
         return bool(self.active_jobs)
-
     def _write(self, obj):
         p = self.proc
         if not p or p.poll() is not None:
@@ -1353,7 +1276,6 @@ class Upstream:
             except (BrokenPipeError, OSError) as e:
                 self._discard_partial_stdin(written)
                 raise UpstreamDown(f"write failed: {e}")
-
     def _discard_partial_stdin(self, written):
         """stdin 只写进去半条 JSON 就失败 → 这条连接已经不可救。
 
@@ -1374,10 +1296,8 @@ class Upstream:
             self.restart_async("stdin corrupted")
         except Exception:
             pass
-
     # 2026-12-13 审查 L3：迟到结果的保留窗口必须短于 _prune_loop 的
     LATE_TTL = 540
-
     def _remember_late(self, rid, msg, proc_gen):
         """LRU+TTL 暂存迟到响应；重复写入同一 rid 视为最近使用。"""
         now = time.time()
@@ -1396,7 +1316,6 @@ class Upstream:
             self.late_results.pop(oldest, None)
             self.late_gen.pop(oldest, None)
             self.late_ts.pop(oldest, None)
-
     def _take_late(self, rid):
         """取迟到响应；过期或代次不符返回 None。调用方必须持 resp_lock。"""
         if rid is None:
@@ -1420,7 +1339,6 @@ class Upstream:
         self.late_gen.pop(rid, None)
         ts_map.pop(rid, None)
         return msg
-
     def _rpc(self, method, params, timeout=None):
         timeout = self.timeout if timeout is None else timeout
         if self.remote_rpc is not None:
@@ -1469,7 +1387,6 @@ class Upstream:
             e.data = err.get("data")
             raise e
         return msg
-
     def _cancel_rpc(self, rid, reason):
         """向 stdio 上游发送 MCP 取消通知；进程已退出时静默跳过。"""
         p = self.proc
@@ -1481,7 +1398,6 @@ class Upstream:
                              "params": {"requestId": rid, "reason": reason}})
         except Exception:
             pass
-
     def _kill_proc(self):
         p = self.proc
         pgid = self.proc_pgid
@@ -1529,7 +1445,6 @@ class Upstream:
             p.wait(timeout=2)
         except Exception:
             pass
-
     def restart_async(self, reason):
         with self.restart_lock:
             if self.restarting or self.stopping:
@@ -1539,7 +1454,6 @@ class Upstream:
             gen = self.restart_gen
         self.logger.log(f"upstream {self.name} restart scheduled: {reason}")
         threading.Thread(target=self._restart_loop, args=(gen,), daemon=True).start()
-
     def _restart_loop(self, gen=None):
         try:
             while not self.stopping and not self.ready:
@@ -1553,7 +1467,6 @@ class Upstream:
             with self.restart_lock:
                 if gen is None or gen == self.restart_gen:
                     self.restarting = False
-
     def retry_async(self):
         """请求异步重试；返回 False 表示 stopping/restarting 守卫未接受任务。"""
         with self.restart_lock:
@@ -1569,7 +1482,6 @@ class Upstream:
             self.retry_thread = threading.Thread(target=self._restart_loop, args=(gen,), daemon=True)
         self.retry_thread.start()
         return True
-
     def watchdog_loop(self):
         while True:
             time.sleep(5)
@@ -1586,7 +1498,6 @@ class Upstream:
                 err = getattr(r, "last_error", None) or "stream dead"
                 self.ready = False
                 self.restart_async(f"watchdog remote {err}")
-
     def quantile_for(self, native, q):
         """滑动分位数（近 20 次）。无样本时返回默认值并标记为估算。"""
         d = self.durations.get(native)
@@ -1597,7 +1508,6 @@ class Upstream:
             return vals[0], False
         idx = min(len(vals) - 1, max(0, int(round(q * (len(vals) - 1)))))
         return vals[idx], False
-
     def submit(self, exposed, native, params, notify, client_name=None,
                client_verified=False, request_id=None, connection_id=None):
         if not self.enabled:
@@ -1646,7 +1556,6 @@ class Upstream:
                              queue_len=job.queue_len_at_submit,
                              limits={"global": self.limits.global_max, "upstream": up_limit, "tool": tool_limit})
         return job
-
     def execute(self, job):
         """由 Scheduler 准入后调用：只做 RPC 与耗时记录，收尾交给 Scheduler.finish。"""
         job.cancellable = False
@@ -1707,7 +1616,6 @@ class Upstream:
         elif timed_out and self.proc is not None and self.proc.poll() is not None:
             self.restart_async(err[:120])
         return ran
-
     def stop(self):
         with self.life_lock:
             self.stopping = True
@@ -1724,7 +1632,6 @@ class Upstream:
                 sched.cancel_pool(self.name, "UPSTREAM_DOWN")
             except Exception:
                 pass
-
     def resume(self):
         """重新启用前的唯一复位口：清 stopping/ready，并作废旧启动与重试代次。"""
         with self.restart_lock:
@@ -1736,7 +1643,6 @@ class Upstream:
                 self.lifecycle_gen += 1
             self.restarting = False
             self.restart_gen += 1
-
 class AioServer:
     def __init__(self, cfg_path, proc_path, sock_path, log_dir_override=None):
         self.cfg_path = expand(cfg_path)
@@ -1819,7 +1725,6 @@ class AioServer:
         self._load_tool_manifest()
         self.prune_thread = threading.Thread(target=self._prune_loop, daemon=True)
         self.prune_thread.start()
-
     def _load_tool_manifest(self):
         """载入上次落盘的工具清单，供未就绪上游在 tools/list 中补位。
 
@@ -1865,7 +1770,6 @@ class AioServer:
                 loaded_tools += len(tools)
         if loaded_tools:
             self.logger.log(f"tool manifest loaded upstreams={loaded_ups} " f"tools={loaded_tools} path={path}")
-
     def _save_tool_manifest(self):
         """把当前工具清单原子写盘；已就绪上游取真实清单，未就绪沿用旧快照。"""
         path = getattr(self, "manifest_path", "")
@@ -1905,7 +1809,6 @@ class AioServer:
                     os.unlink(tmp)
                 except OSError:
                     pass
-
     def _make_http_token_provider(self):
         ref = (self.cfg.get("http") or {}).get("token_ref")
         if not ref:
@@ -1915,14 +1818,12 @@ class AioServer:
         if not ref:
             return lambda: None
         return lambda: self.cred_store.resolve(ref)
-
     def _get_config_lock(self):
         lock = getattr(self, "config_lock", None)
         if lock is None:
             lock = threading.RLock()
             self.config_lock = lock
         return lock
-
     def save_config(self):
         """落盘配置；返回 (ok, error)。
 
@@ -1941,7 +1842,6 @@ class AioServer:
             msg = f"{type(e).__name__}: {e}"
             self.logger.log(f"config save fail: {msg}")
             return False, msg
-
     def _load_process_tools(self, path):
         try:
             with open(path, encoding="utf-8") as f:
@@ -1966,7 +1866,6 @@ class AioServer:
             self.proc_routes[name] = spec
             self.proc_defs.append(self._process_def(spec, name))
         self.logger.log(f"process tools loaded={len(self.proc_defs)} path={path}")
-
     @staticmethod
     def _process_def(spec, exposed_name=None):
         exposed = exposed_name or public_name(spec["id"])
@@ -1992,7 +1891,6 @@ class AioServer:
                 "destructiveHint": cap == "destructive",
             },
         }
-
     def _build_argv(self, spec, args):
         values = dict(args or {})
         pattern = spec.get("argumentPattern") or []
@@ -2020,7 +1918,6 @@ class AioServer:
             if p.get("required") and values.get(p.get("name")) in (None, ""):
                 raise ValueError(f"missing required {p.get('name')}")
         return argv
-
     @staticmethod
     def _truncate(text, limit):
         b = text.encode("utf-8", "replace")
@@ -2028,7 +1925,6 @@ class AioServer:
             cut = int(limit)
             return b[:cut].decode("utf-8", "ignore") + f"\n...[truncated {len(b) - cut} bytes]"
         return text
-
     @staticmethod
     def _reap_process_group(cp, pgid, close_pipes=True):
         """超时/异常后回收进程组，禁止无参 communicate()。
@@ -2058,7 +1954,6 @@ class AioServer:
             cp.wait(timeout=5)
         except Exception:
             pass
-
     def _run_process(self, job):
         spec = job.spec
         args = job.params
@@ -2092,7 +1987,6 @@ class AioServer:
                         pass
                 sink["data"] = bytes(kept)
                 sink["total"] = total
-
             stdin_file = None
             if stdin_data is not None:
                 stdin_file = tempfile.TemporaryFile()
@@ -2166,7 +2060,6 @@ class AioServer:
                 info.update(self.logger.summarize_result( job.result,
                     redact_all=_is_plaintext_secret_read(job.tool, job.params)))
             self.logger.emit("process_done", **info)
-
     def _env_for_process(self):
         env = os.environ.copy()
         # 2026-12-13 审查 L7：不要让中枢自己的 HTTP 令牌随 env 泄漏给每个
@@ -2182,7 +2075,6 @@ class AioServer:
         env["PATH"] = path
         env.setdefault("PYTHONUNBUFFERED", "1")
         return env
-
     def admin_tools(self):
         return [{ "name": "aio_task_status", "description": "查询排队任务状态/结果（参数 ticket）",
             "inputSchema": {"type": "object", "properties": {"ticket": {"type": "integer"}}, "required": ["ticket"]},
@@ -2202,7 +2094,6 @@ class AioServer:
                                            "limit": {"type": "integer"}},
                             "required": ["ticket"]},
         }]
-
     def _rebuild_exposed_tools(self):
         """统一分配对外工具名：连字符转下划线，撞车加可读后缀，并保留旧名别名。"""
         with self.name_lock:
@@ -2248,11 +2139,9 @@ class AioServer:
                                     f"exposed={c['exposed']}")
         self._save_tool_manifest()
         return renamed, collisions
-
     def tools_list(self, ignore_switches=False):
         def switched_off(name):
             return (not ignore_switches) and name in self.disabled_tools
-
         out = [t for t in self.admin_tools() if not switched_off(t["name"])]
         out += [t for t in self.proc_defs if not switched_off(t["name"])]
         seen = {t["name"] for t in out}
@@ -2285,7 +2174,6 @@ class AioServer:
                     "_meta": {"upstream_ready": False},
                 })
         return out
-
     def tool_owner(self, name):
         """工具归属：native / process / 上游名；未知返回 None。"""
         if name in self.NATIVE_TOOLS:
@@ -2301,7 +2189,6 @@ class AioServer:
                     return u.name
         up = self._upstream_for_tool(name)
         return up.name if up else None
-
     @staticmethod
     def _job_connection_id(conn_ctx):
         """2026-12-13 复审 R8：任务与取消通知使用同一个 connection_id 口径。
@@ -2318,7 +2205,6 @@ class AioServer:
         if conn_ctx.get("session_id"):
             return conn_ctx.get("connection_id")
         return None
-
     def _owner_upstream(self, name):
         """严格归属：只按真实路由匹配（2026-12-13 审查 L5）。
 
@@ -2337,7 +2223,6 @@ class AioServer:
                 if isinstance(t, dict) and t.get("name") == name:
                     return u
         return None
-
     def _upstream_for_tool(self, name):
         """按路由或前缀反查上游；上游未启动时也能识别（仅用于提示/诊断）。"""
         if not isinstance(name, str) or not name:
@@ -2350,7 +2235,6 @@ class AioServer:
             if pref and name.startswith(pref):
                 return u
         return None
-
     def disabled_reason(self, name):
         """返回关闭原因；未关闭返回 None。"""
         if name in self.disabled_tools:
@@ -2359,7 +2243,6 @@ class AioServer:
             if name in u.routes and not u.enabled:
                 return f"该工具已关闭（所属上游 {u.name} 已停用）"
         return None
-
     def all_tool_names(self):
         """当前已知工具名（含显式关闭项与停用上游已发现的工具）。"""
         names = [t["name"] for t in self.admin_tools()]
@@ -2368,13 +2251,11 @@ class AioServer:
             names += [exposed for exposed, _ in u.exposed_tools]
             names += [t.get("name") for t in getattr(u, "manifest_tools", []) if t.get("name")]
         return sorted(set(names))
-
     def persist_tool_switches(self):
         with self._get_config_lock():
             ts = self.cfg.setdefault("tool_switches", {})
             ts["disabled"] = sorted(self.disabled_tools)
             self.save_config()
-
     def _set_tools_enabled(self, names, enabled):
         known = set(self.all_tool_names()) | set(self.disabled_tools)
         resolved = []
@@ -2399,11 +2280,9 @@ class AioServer:
                         f"n={len(resolved)} set={','.join(resolved)[:200]}")
         return {"enabled": enabled, "tools": resolved, "disabled_total": len(self.disabled_tools),
                 "tools_total": len(self.tools_list())}
-
     def _schema_stats(self):
         def size(items):
             return len(json.dumps({"tools": items}, ensure_ascii=False).encode("utf-8"))
-
         current = self.tools_list()
         full = self.tools_list(ignore_switches=True)
         return { "current_tools": len(current), "current_schema_bytes": size(current),
@@ -2412,7 +2291,6 @@ class AioServer:
             "saved_tools": len(full) - len(current),
             "saved_schema_bytes": size(full) - size(current),
         }
-
     def resolve_tool_alias(self, name):
         """旧名 → 新名；真实工具名优先，避免别名遮蔽现行路由。"""
         if name in self.proc_routes or any(name in u.routes for u in self.upstreams):
@@ -2421,7 +2299,6 @@ class AioServer:
         if new:
             return new, name
         return name, None
-
     def find_route(self, name):
         spec = self.proc_routes.get(name)
         if spec is not None:
@@ -2433,11 +2310,9 @@ class AioServer:
             if native is not None:
                 return "upstream", (u, native)
         return None, None
-
     def make_notify(self, send, token):
         if token is None:
             return None
-
         def notify(info):
             pos = info.get("position", 0)
             mode = info.get("mode") or "fifo"
@@ -2459,7 +2334,6 @@ class AioServer:
                 },
             })
         return notify
-
     def _error(self, send, mid, text, *, code="INTERNAL_ERROR", tool=None,
                upstream=None, raw=None, cause=None, retryable=False,
                suggestion=None, extra=None, client_name=None,
@@ -2497,7 +2371,6 @@ class AioServer:
         send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}],
                          "structuredContent": {"ok": False, "error": err},
                          "isError": True}})
-
     def _reject_params(self, send, mid, message, *, client_name=None):
         """参数层拒绝：回 JSON-RPC error（-32602），**并**写一条 tool_error 日志。
 
@@ -2516,9 +2389,7 @@ class AioServer:
                              retryable=False)
         except Exception:
             pass
-
     NATIVE_TOOLS = {"aio_task_status", "aio_cancel", "aio_queue_stats", "aio_task_result"}
-
     def handle_call(self, req, send, conn_ctx=None):
         mid = req.get("id")
         client_name = (conn_ctx or {}).get("client_name") or "unknown"
@@ -2556,12 +2427,10 @@ class AioServer:
                # 2026-12-04 审查 Q2：由 _upstream_call / _process_call 回填，
                "ticket": None}
         done = {"logged": False}
-
         def alias_notice():
             if not alias_from:
                 return None
             return (f"注意：工具 {alias_from} 已更名为 {name}，本次已按新名路由；" f"后续请直接使用 {name}。")
-
         def log_call(obj=None, exc=None):
             if done["logged"]:
                 return
@@ -2634,7 +2503,6 @@ class AioServer:
             done["fields"] = fields
             seq = self.logger.emit("tool_call", **fields)
             fields["ref"] = f"{os.path.basename(self.logger._path())}#{seq}"
-
         def send_logged(obj):
             notice = alias_notice()
             if notice and isinstance(obj, dict):
@@ -2667,7 +2535,6 @@ class AioServer:
                 meta["aio"] = aio
                 result["_meta"] = meta
             send(obj)
-
         up_owner = self._owner_upstream(name)
         owner_label = (up_owner.name if up_owner else "process" if name in self.proc_routes else
                        "native" if name in self.NATIVE_TOOLS else None)
@@ -2683,7 +2550,6 @@ class AioServer:
                         suggestion="在管理入口重新开启该工具或所属上游后重试。",
                         client_name=client_name, client_version=client_version)
             return
-
         if up_owner is not None:
             auth = self._auth_snapshot(up_owner)
             if auth["required"] and not auth["usable"]:
@@ -2697,7 +2563,6 @@ class AioServer:
                             suggestion="先在管理入口完成该上游的 OAuth 授权再调用。",
                             client_name=client_name, client_version=client_version)
                 return
-
         if up_owner is not None and not up_owner.enabled:
             ctx.update(upstream=up_owner.name, kind="upstream_disabled")
             self._error(send_logged, mid, f"所属上游已停用：{up_owner.name}（工具 {name}）", code="UPSTREAM_DISABLED", tool=name,
@@ -2719,7 +2584,6 @@ class AioServer:
                         suggestion="上游正在启动或暂时不可用，稍后重试。",
                         client_name=client_name, client_version=client_version)
             return
-
         try:
             if name == "aio_task_status":
                 self._task_status(send_logged, mid, args)
@@ -2765,7 +2629,6 @@ class AioServer:
                         retryable=False,
                         suggestion="查看日志该行异常栈定位；修复后再试。",
                         client_name=client_name, client_version=client_version)
-
     def _upstream_call(self, req, mid, name, route, args, notify, send, client_name=None, client_version=None,
                        client_verified=False, job_sink=None, connection_id=None):
         up, native = route
@@ -2897,7 +2760,6 @@ class AioServer:
                           "cancellable": job.cancellable},
             },
         })
-
     def _process_call(self, req, mid, name, spec, args, notify, send,
                       client_name=None, client_version=None, job_sink=None,
                       connection_id=None):
@@ -2994,7 +2856,6 @@ class AioServer:
                           "mode": job.mode},
             },
         })
-
     def _task_status(self, send, mid, args):
         try:
             tk = int((args or {}).get("ticket", 0))
@@ -3017,7 +2878,6 @@ class AioServer:
             elif j.state == "timeout_pending":
                 text += (f"\n上游硬超时但进程未判死，结果可能迟到；" f"用 aio_task_result(ticket={tk}) 补取。")
         send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}]}})
-
     def _task_result(self, send, mid, args):
         """2026-12-04 交叉审查 R1：凭 ticket 取完整结果（不截断）。
 
@@ -3093,7 +2953,6 @@ class AioServer:
                                                "more": more,
                                                "next_offset": offset + len(chunk)
                                                if more else None}}})
-
     def _cancel(self, send, mid, args):
         try:
             tk = int((args or {}).get("ticket", 0))
@@ -3114,7 +2973,6 @@ class AioServer:
             else:
                 text = f"ticket={tk} 不在排队中（可能已完成）"
         send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}]}})
-
     def _queue_stats(self, send, mid):
         lines = []
         for u in self.upstreams:
@@ -3144,7 +3002,6 @@ class AioServer:
             owner_text = f"{owner[0]}#{owner[1]}" if owner else "-"
             lines.append(f"mutex {gname}: owner={owner_text} " f"tools={len(spec['tools'])} basis={spec['basis']}")
         send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "\n".join(lines)}]}})
-
     def _prune_loop(self):
         while True:
             time.sleep(60)
@@ -3156,10 +3013,8 @@ class AioServer:
                         if (j.state == "timeout_pending" and now - j.finished_at <= 900):
                             continue
                         TASKS.pop(tk, None)
-
     USAGE_URI = "aio://usage"
     SCHEMA_URI = "aio://schema"
-
     def usage_instructions(self):
         """initialize.result.instructions：给 Agent 的最短上手说明。"""
         return ( "AIO MCP 是本机 MCP 聚合网关：一个入口汇聚多个上游（stdio / HTTP-SSE / " "本机进程工具），统一调度、排队、日志与 OAuth。\n"
@@ -3179,7 +3034,6 @@ class AioServer:
             "完整说明与机器可读契约：resources/list → aio://usage（Markdown）、"
             "aio://schema（JSON，含在役上游与原生工具 inputSchema）。"
         )
-
     def resources_list(self):
         """resources/list：暴露给 Agent 的使用说明与契约。"""
         return [ {"uri": self.USAGE_URI, "name": "AIO MCP 使用说明",
@@ -3192,7 +3046,6 @@ class AioServer:
                             "错误码、在役上游与并发上限。",
              "mimeType": "application/json"},
         ]
-
     def resources_read(self, params):
         """resources/read：按 uri 返回说明或契约；未知 uri 抛 ValueError（→ -32602）。"""
         uri = (params or {}).get("uri")
@@ -3202,7 +3055,6 @@ class AioServer:
             return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(self.usage_schema(),
                                                      ensure_ascii=False, indent=2)}]}
         raise ValueError(f"unknown resource uri: {uri}")
-
     def usage_guide(self):
         """aio://usage：完整使用说明（Markdown，末尾带在役快照）。"""
         rows = []
@@ -3288,7 +3140,6 @@ class AioServer:
             f"进程工具：enabled={bool(self.proc_routes)} count={len(self.proc_routes)}",
         ]
         return "\n".join(parts)
-
     def usage_schema(self):
         """aio://schema：机器可读契约，按在役状态实时生成。"""
         ups = []
@@ -3364,7 +3215,6 @@ class AioServer:
             "process_tools": {"enabled": bool(self.proc_routes), "count": len(self.proc_routes)},
             "upstreams": ups,
         }
-
     def process_message(self, req, send, conn_ctx=None):
         if not isinstance(req, dict):
             send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}})
@@ -3372,12 +3222,10 @@ class AioServer:
         method = req.get("method")
         mid = req.get("id")
         has_id = "id" in req
-
         def emit(obj):
             if not has_id and isinstance(obj, dict) and "id" in obj:
                 return
             send(obj)
-
         params = req.get("params")
         if params is None:
             params = {}
@@ -3482,7 +3330,6 @@ class AioServer:
                 emit({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": f"{type(e).__name__}: {e}"}})
         else:
             emit({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unsupported {method}"}})
-
     def dispatch_sync(self, req, on_notification=None, conn_ctx=None):
         """HTTP 传输用：只等与请求 id 匹配的终答；进度通知交给调用方实时下发。"""
         if not isinstance(req, dict):
@@ -3494,7 +3341,6 @@ class AioServer:
         out = queue.Queue(maxsize=1)
         done = threading.Event()
         last_ticket = {"v": None}
-
         def send(obj):
             if not isinstance(obj, dict):
                 return
@@ -3519,7 +3365,6 @@ class AioServer:
                     except Exception as e:
                         # 2026-12-04 交叉审查 N2：进度推送失败不再静默——
                         self.logger.log(f"notification send failed: " f"{type(e).__name__}: {e}")
-
         started_at = time.time()
         self.process_message(req, send, conn_ctx)
         try:
@@ -3532,9 +3377,7 @@ class AioServer:
             if tk is not None:
                 err["data"] = { "ticket": tk, "hint": "调用仍在执行；可用 aio_task_result 按 ticket 取回完整结果", }
             return {"jsonrpc": "2.0", "id": mid, "error": err}
-
     AUTH_INTENT_TIMEOUT = 600
-
     def _note_confirmed_auth_failure(self, up, error, recovery_generation=None):
         """记录可阻断 OAuth 调用的强证据；普通工具/参数错误不改变授权状态。
 
@@ -3549,19 +3392,16 @@ class AioServer:
                 return False
             self.auth_failures[up.raw_name] = { "reason": f"真实调用鉴权失败：{str(error)[:200]}", "at": time.time()}
             return True
-
     def _clear_auth_failure_after_recovery(self, provider):
         with self.auth_state_lock:
             self.auth_failures.pop(provider, None)
             self.auth_recovery_generations[provider] = ( self.auth_recovery_generations.get(provider, 0) + 1)
-
     def _clear_auth_failure_if_current(self, provider, generation):
         with self.auth_state_lock:
             if generation != self.auth_recovery_generations.get(provider, 0):
                 return False
             self.auth_failures.pop(provider, None)
             return True
-
     def _auth_snapshot(self, up):
         cfg = up.spec.get("oauth") or {}
         snap = {"required": bool(cfg), "state": "not_required", "usable": True,
@@ -3606,13 +3446,11 @@ class AioServer:
                      "last_error": fail.get("reason") if fail else None,
                      "last_error_at": fail.get("at") if fail else None})
         return snap
-
     def _upstream_status(self, up):
         auth = self._auth_snapshot(up)
         return {"upstream": up.name, "raw_name": up.raw_name, "enabled": up.enabled, "ready": up.ready,
                 "usable": bool(up.enabled and up.ready and auth["usable"]),
                 "auth": auth}
-
     def _enable_after_auth(self, provider):
         up = next((u for u in self.upstreams if u.raw_name == provider), None)
         self.auth_intent.pop(provider, None)
@@ -3633,7 +3471,6 @@ class AioServer:
             self.logger.log(f"auth enable up={up.name} ok=False")
         self.save_config()
         return ok
-
     def _finish_oauth_reload(self, provider):
         """OAuth 完成后按授权意图决定是否启用，并重建已运行进程的环境。
 
@@ -3669,7 +3506,6 @@ class AioServer:
                 return {"enable_requested": False, "ok": ok, "retry_scheduled": retry_scheduled}
             self._clear_auth_failure_after_recovery(provider)
             return {"enable_requested": False, "ok": True, "retry_scheduled": False}
-
     def _error_policy(self):
         p = self.cfg.get("error_policy") or {}
         try:
@@ -3677,7 +3513,6 @@ class AioServer:
         except (TypeError, ValueError):
             thr = 3
         return {"consecutive_failure_threshold": max(1, thr)}
-
     def _note_failure(self, tool, code, ts):
         """单次失败记 warning；连续失败达阈值/整链故障记 error。返回 (severity, rule)。"""
         thr = self._error_policy()["consecutive_failure_threshold"]
@@ -3697,14 +3532,12 @@ class AioServer:
         if n >= thr:
             return "error", "CONSECUTIVE_FAILURES"
         return "warning", "SINGLE_CALL_FAILURE"
-
     def _note_success(self, tool):
         with self.health_lock:
             h = self.tool_health.get(tool or "unknown")
             if h:
                 h["consecutive_failures"] = 0
                 h["last_success_at"] = _dt.datetime.now().astimezone().isoformat( timespec="milliseconds")
-
     def _health(self):
         thr = self._error_policy()["consecutive_failure_threshold"]
         reasons = []
@@ -3726,7 +3559,6 @@ class AioServer:
                                     "threshold": thr})
         status = ("error" if any(r["severity"] == "error" for r in reasons) else ("warning" if reasons else "ok"))
         return {"status": status, "reasons": reasons, "policy": self._error_policy()}
-
     def _client_stats(self, client_filter=None, include_history=False):
         """按 initialize 上报的 clientInfo 聚合调用次数/失败数/最近活跃时间。"""
         agg = {}
@@ -3776,7 +3608,6 @@ class AioServer:
                         st["last_active"] = ts
         return {"since": since or None, "filter": client_filter,
                 "clients": sorted(agg.values(), key=lambda x: x["client_name"])}
-
     def _tool_limit_info(self, raw):
         name, _ = self.resolve_tool_alias(str(raw or ""))
         owner = self.tool_owner(name)
@@ -3801,7 +3632,6 @@ class AioServer:
                 "upstream_limit": up_limit, "global_max": self.limits.global_max,
                 "clamped": configured > up_limit if configured > 0 else False,
                 "measured_p95_ms": p95_ms, "basis": spec.get("basis") or ""}
-
     @staticmethod
     def _admin_actor(conn_ctx):
         """审计主体只取传输层已认证事实，不取 params.actor 或 clientInfo。
@@ -3817,7 +3647,6 @@ class AioServer:
         if ctx.get("transport") == "http":
             return "bearer-token"
         return "local-unknown"
-
     def _set_tool_limit(self, params, actor=None):
         raw = params.get("tool") or params.get("name")
         name, _ = self.resolve_tool_alias(str(raw or ""))
@@ -3857,20 +3686,17 @@ class AioServer:
             out["persisted"] = False
             out["persist_error"] = saved[1]
         return out
-
     def _register_active_client(self, conn_ctx):
         conn_ctx.setdefault("initialized_at", time.time())
         conn_ctx.setdefault("connection_id", uuid.uuid4().hex)
         with self.active_clients_lock:
             self.active_clients[conn_ctx["connection_id"]] = dict(conn_ctx)
-
     def _unregister_active_client(self, conn_ctx):
         connection_id = (conn_ctx or {}).get("connection_id")
         if not connection_id:
             return
         with self.active_clients_lock:
             self.active_clients.pop(connection_id, None)
-
     def _client_app_name(self, pid):
         """从 peer 进程及其父链提取 .app 名；不返回完整命令行。"""
         if not pid:
@@ -3905,7 +3731,6 @@ class AioServer:
             result = None
         self._client_app_cache[pid] = (now, result)
         return result
-
     def _active_client_rows(self):
         rows = []
         with self.active_clients_lock:
@@ -3922,7 +3747,6 @@ class AioServer:
                 "initialized_at": ctx.get("initialized_at"),
             })
         return rows
-
     def _admin(self, method, params, conn_ctx=None):
         actor = AioServer._admin_actor(conn_ctx)
         if method == "admin/status":
@@ -4253,23 +4077,19 @@ class AioServer:
             self.logger.log(f"admin oauth_cancel provider={up.raw_name} pending={was}")
             return self._upstream_status(up)
         raise ValueError(f"unknown admin method {method}")
-
     def _find_upstream(self, name):
         public = self.upstream_aliases.get(name, name)
         for u in self.upstreams:
             if u.name == public or u.raw_name == name or u.prefix.rstrip("_") == public:
                 return u
         raise ValueError(f"unknown upstream {name}")
-
     def http_address(self):
         if self.http_transport and self.http_transport.httpd:
             h, p = self.http_transport.httpd.server_address[:2]
             return f"http://{h}:{p}/mcp"
         return None
-
     def status_file_data(self):
         return {"macos": os.uname().release}
-
     def _ensure_oauth_callback(self, provider, cfg):
         import urllib.parse as _up
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -4296,11 +4116,9 @@ class AioServer:
             routes[route_key] = provider
             if srv_key in srvs:
                 return
-
             class H(BaseHTTPRequestHandler):
                 def log_message(self, *a):
                     pass
-
                 def do_GET(self):
                     p = _up.urlsplit(self.path).path
                     prov = hub._oauth_routes.get((host, port, p))
@@ -4342,7 +4160,6 @@ class AioServer:
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
-
             try:
                 srv = ThreadingHTTPServer((host, port), H)
             except OSError as e:
@@ -4359,7 +4176,6 @@ class AioServer:
                 raise RuntimeError( f"OAuth 回调端口 {host}:{port} 无法监听：{e}")
             srvs[srv_key] = srv
             threading.Thread(target=srv.serve_forever, daemon=True).start()
-
     def handle(self, conn):
         try:
             peer_uid, _ = conn.getpeereid()
@@ -4386,28 +4202,22 @@ class AioServer:
         f = conn.makefile("rw", buffering=1, encoding="utf-8")
         # 2026-12-13 审查 H1：进度通知由调度线程回调 send()。原实现直接
         http_transport.set_send_timeout(conn, 10)
-
         def _write_line(obj):
             f.write(json.dumps(obj, ensure_ascii=False) + "\n")
             f.flush()
-
         def _abort_conn():
             try:
                 conn.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
-
         def _log_drop(total):
             if total == 1 or total % 100 == 0:
                 self.logger.log(f"outbox unix dropped progress frames total={total}")
-
         outbox = http_transport.Outbox(_write_line, name="unix", maxsize=256, on_close=_abort_conn, on_drop=_log_drop)
-
         def send(obj, block=True):
             if http_transport.Outbox.is_progress(obj):
                 block = False
             return outbox.put(obj, block=block, timeout=5.0)
-
         try:
             peer_pid = conn.getsockopt(0, 0x002, 4)
             peer_pid = int.from_bytes(peer_pid, "little")
@@ -4416,7 +4226,6 @@ class AioServer:
         conn_ctx = {"client_name": "unknown", "client_version": "", "peer_uid": peer_uid, "peer_pid": peer_pid,
                     "connection_id": uuid.uuid4().hex, "transport": "unix"}
         self._register_active_client(conn_ctx)
-
         try:
             while True:
                 # 2026-12-13 审查 L14：限行读取。readline(limit) 在超限且无换行时
@@ -4463,7 +4272,6 @@ class AioServer:
                 conn.close()
             except Exception:
                 pass
-
     def _listen_socket(self):
         """先开放控制 socket，再初始化上游，避免客户端因等待而强杀进程。"""
         sock_dir = os.path.dirname(self.sock_path)
@@ -4484,7 +4292,6 @@ class AioServer:
         srv.settimeout(1.0)  # 启动/停机期间都能周期性检查停止信号
         self.srv = srv
         return srv
-
     def serve_forever(self, srv):
         while True:
             try:
@@ -4498,7 +4305,6 @@ class AioServer:
                 time.sleep(0.5)
                 continue
             threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
-
     def _acquire_instance_lock(self):
         """单实例锁：两个 hub 同时 bind 会互删 socket，必须只允许一个。"""
         path = self.sock_path + ".lock"
@@ -4535,7 +4341,6 @@ class AioServer:
         except Exception:
             pass
         return True
-
     def _health_loop(self):
         """stdio 上游每 30 秒 ping 一次；失败交给 restart_async，不阻塞工具调用。
 
@@ -4553,7 +4358,6 @@ class AioServer:
             for u in list(self.upstreams):
                 self._health_check_upstream(u)
                 self._maybe_reload_oauth_upstream(u)
-
     def _maybe_reload_oauth_upstream(self, up):
         """2026-12-13 审查 M11 + 复审 R3：令牌刷新后重载 stdio 上游进程。
 
@@ -4578,7 +4382,6 @@ class AioServer:
         if (snap.get("state") == "expiring" and snap.get("has_refresh_token")
                 and not getattr(up, "oauth_refreshing", False)):
             up.oauth_refreshing = True
-
             def _bg_refresh():
                 try:
                     self.oauth.refresh(up.raw_name)
@@ -4606,7 +4409,6 @@ class AioServer:
             up.oauth_reload_at = updated
         else:
             up.retry_async("oauth reload failed")
-
     def _health_check_upstream(self, u):
         """对单个 stdio 上游做一轮健康探测。
 
@@ -4649,7 +4451,6 @@ class AioServer:
                 return
             u.ready = False
             u.restart_async("ping failed")
-
     def start(self):
         if not self._acquire_instance_lock():
             reason = (getattr(self, "_lock_failure", "") or "another instance holds the lock")
@@ -4694,7 +4495,6 @@ class AioServer:
                 os.unlink(self.sock_path)
             except Exception:
                 pass
-
     def stop(self):
         self.logger.log("server stop")
         self.http_stopping = True
@@ -4712,7 +4512,6 @@ class AioServer:
             self.srv.close()
         except Exception:
             pass
-
 def _parse_when(value, end=False):
     """解析 30m / 2h / 1d / YYYY-MM-DD / ISO8601 / epoch。"""
     raw = str(value).strip()
@@ -4734,7 +4533,6 @@ def _parse_when(value, end=False):
         return dt.timestamp()
     except ValueError:
         raise SystemExit( f"无法解析时间 {raw!r}；支持 30m/2h/1d、YYYY-MM-DD、ISO8601、epoch")
-
 def _format_event(rec):
     ts = str(rec.get("ts", ""))
     event = str(rec.get("event", ""))
@@ -4770,7 +4568,6 @@ def _format_event(rec):
     if extras:
         head += "  " + " ".join(extras)
     return head[:4000]
-
 def logs_main(argv):
     ap = argparse.ArgumentParser( prog="server.py logs",
         description="查询 aio-mcp 结构化日志（JSONL）；默认输出给人看，--json 给 agent 处理")
@@ -4786,7 +4583,6 @@ def logs_main(argv):
     ap.add_argument("--limit", type=int, default=100, help="最多输出最近 N 条；0 表示不限")
     ap.add_argument("--json", action="store_true", help="输出原始 JSONL")
     a = ap.parse_args(argv)
-
     log_dir = expand(a.dir)
     if not log_dir:
         try:
@@ -4794,14 +4590,12 @@ def logs_main(argv):
                 log_dir = expand((json.load(f).get("settings") or {}).get("log_dir") or FALLBACK_LOG_DIR)
         except Exception:
             log_dir = FALLBACK_LOG_DIR
-
     since = _parse_when(a.since) if a.since else None
     until = _parse_when(a.until, end=True) if a.until else None
     ups = {x.strip() for x in a.upstream.split(",") if x.strip()}
     tools = {x.strip() for x in a.tool.split(",") if x.strip()}
     states = {x.strip() for x in a.status.split(",") if x.strip()}
     events = {x.strip() for x in a.event.split(",") if x.strip()}
-
     records = []
     for path in sorted(glob.glob(os.path.join(log_dir, "aio-mcp-*.log"))):
         try:
@@ -4832,7 +4626,6 @@ def logs_main(argv):
                     records.append(rec)
         except OSError:
             continue
-
     if a.limit and a.limit > 0:
         records = records[-a.limit:]
     if a.json:
@@ -4843,7 +4636,6 @@ def logs_main(argv):
             print(_format_event(rec))
     if not records:
         print(f"(no matching events in {log_dir})", file=sys.stderr)
-
 def _persist_result(obj, resp):
     """把 save_config 结果并入响应；兼容返回旧式 None 的桩实现。
 
@@ -4860,7 +4652,6 @@ def _persist_result(obj, resp):
         resp["persisted"] = False
         resp["persist_error"] = str(saved[1])
     return resp
-
 def main():
     argv = sys.argv[1:]
     if argv and argv[0] == "logs":
@@ -4872,7 +4663,6 @@ def main():
     ap.add_argument("--socket", default=DEFAULT_SOCK)
     ap.add_argument("--log-dir", default="")
     args = ap.parse_args(argv)
-
     try:
         server = AioServer(args.config, args.process_manifest, args.socket, args.log_dir or None)
     except Exception as e:
@@ -4890,11 +4680,9 @@ def main():
             pass
         sys.stderr.write(f"aio-mcp startup fatal: {detail} " f"(config={args.config})\n")
         raise SystemExit(1)
-
     def on_signal(signum, frame):
         server.stop()
         sys.exit(0)
-
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     try:
@@ -4903,6 +4691,5 @@ def main():
         server.logger.log("fatal\n" + traceback.format_exc())
         server.stop()
         raise
-
 if __name__ == "__main__":
     main()

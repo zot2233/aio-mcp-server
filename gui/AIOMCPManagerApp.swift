@@ -1,11 +1,9 @@
 import SwiftUI
 import AppKit
 import ServiceManagement
-
 enum MainWindowVisibility {
     static let dragWidth: CGFloat = 220
     static let dragHeight: CGFloat = 28
-
     static func adjustedFrame(_ frame: CGRect, visibleFrames: [CGRect]) -> CGRect {
         let screens = visibleFrames.filter { $0.width > 0 && $0.height > 0 }
         guard !screens.isEmpty else { return frame }
@@ -32,11 +30,9 @@ enum MainWindowVisibility {
         }
         return result
     }
-
     private static func hasUsableDragRegion(_ frame: CGRect, in screen: CGRect) -> Bool {
         hasUsableLeadingEdge(frame, in: screen) && hasUsableTopEdge(frame, in: screen)
     }
-
     private static func hasUsableLeadingEdge(_ frame: CGRect, in screen: CGRect) -> Bool {
         let requiredWidth = min(dragWidth, frame.width, screen.width)
         guard requiredWidth > 0 else { return false }
@@ -46,7 +42,6 @@ enum MainWindowVisibility {
         return !leading.intersection(screen).isNull
             && visibleWidth + 0.5 >= requiredWidth
     }
-
     private static func hasUsableTopEdge(_ frame: CGRect, in screen: CGRect) -> Bool {
         let requiredHeight = min(dragHeight, frame.height, screen.height)
         guard requiredHeight > 0 else { return false }
@@ -56,7 +51,6 @@ enum MainWindowVisibility {
         return !intersection.isNull
             && intersection.height + 0.5 >= requiredHeight
     }
-
     private static func preferredScreen(for frame: CGRect, in screens: [CGRect]) -> CGRect {
         screens.max { lhs, rhs in
             let lhsArea = overlapArea(frame, lhs)
@@ -65,24 +59,20 @@ enum MainWindowVisibility {
             return distance(from: frame, to: lhs) > distance(from: frame, to: rhs)
         } ?? screens[0]
     }
-
     private static func overlapArea(_ frame: CGRect, _ screen: CGRect) -> CGFloat {
         let intersection = frame.intersection(screen)
         guard !intersection.isNull else { return 0 }
         return max(0, intersection.width) * max(0, intersection.height)
     }
-
     private static func distance(from frame: CGRect, to screen: CGRect) -> CGFloat {
         let dx = max(screen.minX - frame.maxX, frame.minX - screen.maxX, 0)
         let dy = max(screen.minY - frame.maxY, frame.minY - screen.maxY, 0)
         return hypot(dx, dy)
     }
-
     private static func clamp(_ value: CGFloat, _ lower: CGFloat, _ upper: CGFloat) -> CGFloat {
         min(max(value, lower), max(lower, upper))
     }
 }
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var menuBarIcon: NSImage = {
@@ -93,9 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         image.size = NSSize(width: 18, height: 18)
         return image
     }()
-
     static let mainWindowIdentifier = "aio.main-window"
-
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var mainWindow: NSWindow?
@@ -103,7 +91,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var makeMainContent: () -> AnyView = { AnyView(ContentView()) }
     var windowCandidates: (() -> [NSWindow])?
     var visibleFrames: (() -> [CGRect])?
-
     @discardableResult
     private func claimMainWindow(_ w: NSWindow) -> NSWindow {
         if w.delegate !== self {
@@ -114,7 +101,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.identifier = NSUserInterfaceItemIdentifier(Self.mainWindowIdentifier)
         return w
     }
-
     override func responds(to aSelector: Selector!) -> Bool {
         if super.responds(to: aSelector) { return true }
         if NSStringFromSelector(aSelector).hasPrefix("window"),
@@ -123,7 +109,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return false
     }
-
     override func forwardingTarget(for aSelector: Selector!) -> Any? {
         if NSStringFromSelector(aSelector).hasPrefix("window"),
            let original = originalMainWindowDelegate,
@@ -132,7 +117,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return super.forwardingTarget(for: aSelector)
     }
-
     private func existingMainWindow() -> NSWindow? {
         if let mainWindow { return mainWindow }
         let candidates = windowCandidates?() ?? NSApp.windows
@@ -148,12 +132,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return nil
     }
-
     func resolveMainWindow() -> NSWindow {
         if let existing = existingMainWindow() { return existing }
         return createFallbackWindow()
     }
-
     private func configureWindow(_ w: NSWindow) {
         if w.title.isEmpty { w.title = appDisplayName }
         // 2026-12-13 审查 C13：按屏幕可用区域计算内容尺寸。原实现只在
@@ -180,7 +162,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.standardWindowButton(.zoomButton)?.isHidden = false
         w.toolbar?.isVisible = false
     }
-
     private func removeSidebarToggle(retries: Int = 8) {
         for w in NSApp.windows {
             guard let toolbar = w.toolbar else { continue }
@@ -197,7 +178,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.removeSidebarToggle(retries: retries - 1)
         }
     }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let appearance = ProcessInfo.processInfo.environment["AIO_APPEARANCE"]?.lowercased() {
             switch appearance {
@@ -222,7 +202,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { [weak self] in self?.openMainWindow() }
         }
     }
-
     private func registerLoginItem() {
         let service = SMAppService.mainApp
         let statusText: String
@@ -244,7 +223,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             probe("autostart register failed: \(error.localizedDescription)")
         }
     }
-
     private func probe(_ line: String) {
         let path = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/AIOMCPManager.log")
@@ -257,9 +235,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? stamped.write(to: path, atomically: true, encoding: .utf8)
         }
     }
-
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-
     private func installMenuBarIcon() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let height = NSStatusBar.system.thickness
@@ -273,12 +249,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusMenu = menu
         statusItem = item
     }
-
     private func showStatusMenu() {
         guard let menu = statusMenu, let view = statusItem?.view else { return }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 4), in: view)
     }
-
     private func presentMainWindow(_ w: NSWindow) {
         claimMainWindow(w)
         configureWindow(w)
@@ -292,7 +266,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if w.isMiniaturized { w.deminiaturize(nil) }
         w.makeKeyAndOrderFront(nil)
     }
-
     @objc private func openMainWindow() {
         NSApp.setActivationPolicy(.accessory)
         let window = resolveMainWindow()
@@ -300,12 +273,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         removeSidebarToggle(retries: 10)
         NSApp.activate(ignoringOtherApps: true)
     }
-
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         openMainWindow()
         return false
     }
-
     private func createFallbackWindow() -> NSWindow {
         if let existing = existingMainWindow() { return existing }
         // 2026-12-13 审查 C13：同样按屏幕可用区域取尺寸，小屏不出屏。
@@ -324,35 +295,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return claimMainWindow(win)
     }
 }
-
 extension AppDelegate: NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         sender.orderOut(nil)
         return false
     }
 }
-
 final class StatusMarkView: NSView {
     var onClick: (() -> Void)?
     var onRightClick: (() -> Void)?
-
     private let template: NSImage
     private var tinted: NSImage?
     private var tintedAppearance: NSAppearance.Name?
-
     init(image: NSImage, frame: NSRect) {
         template = image
         super.init(frame: frame)
         toolTip = "AIO MCP"
     }
-
     required init?(coder: NSCoder) {
         template = NSImage()
         super.init(coder: coder)
     }
-
     override var isOpaque: Bool { false }
-
     private static func tint(_ image: NSImage, _ color: NSColor) -> NSImage {
         let out = NSImage(size: image.size, flipped: false) { rect in
             image.draw(in: rect)
@@ -363,7 +327,6 @@ final class StatusMarkView: NSView {
         out.isTemplate = false
         return out
     }
-
     override func draw(_ dirtyRect: NSRect) {
         let name = effectiveAppearance.name
         if tinted == nil || tintedAppearance != name {
@@ -378,15 +341,12 @@ final class StatusMarkView: NSView {
         tinted?.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
                      respectFlipped: true, hints: nil)
     }
-
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
     }
-
     override func mouseDown(with event: NSEvent) {}
     override func rightMouseDown(with event: NSEvent) {}
-
     override func mouseUp(with event: NSEvent) {
         if event.modifierFlags.contains(.control) {
             onRightClick?()
@@ -394,17 +354,14 @@ final class StatusMarkView: NSView {
             onClick?()
         }
     }
-
     override func rightMouseUp(with event: NSEvent) {
         onRightClick?()
     }
 }
-
 #if !AIO_WINDOW_TESTING
 @main
 struct AIOMCPManagerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-
     var body: some Scene {
         WindowGroup(appDisplayName, id: AppDelegate.mainWindowIdentifier) {
             ContentView()

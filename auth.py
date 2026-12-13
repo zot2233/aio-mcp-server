@@ -19,19 +19,14 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-
 HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(HOME, ".config/aisandbox/aio-mcp")
 RECORDS_PATH = os.path.join(STATE_DIR, "oauth_records.json")
-
 KEYCHAIN_SERVICE = "aio-mcp"
-
 class CredentialError(Exception):
     pass
-
 _SEC = None
 _CF = None
-
 def _frameworks():
     """延迟加载 Security/CoreFoundation；失败时抛 CredentialError。"""
     global _SEC, _CF
@@ -57,7 +52,6 @@ def _frameworks():
         cf.CFRelease.restype = None
         _SEC, _CF = sec, cf
     return _SEC, _CF
-
 def _keychain_set_native(service, account, value):
     """直接调用 Security.framework 写钥匙串：明文不进入 argv，ps 不可见。"""
     sec, cf = _frameworks()
@@ -87,13 +81,10 @@ def _keychain_set_native(service, account, value):
             raise CredentialError(f"keychain write failed ({rc})")
         return
     raise CredentialError(f"keychain lookup failed ({status})")
-
 class CredentialStore:
     """refs -> 明文，只在调用点短暂存在；不做任何跨调用缓存。"""
-
     def __init__(self, service=KEYCHAIN_SERVICE):
         self.service = service
-
     @staticmethod
     def parse_ref(ref):
         if not ref:
@@ -105,7 +96,6 @@ class CredentialStore:
         if ref.startswith("env:"):
             return ("env", ref[4:], "")
         return None
-
     def resolve(self, ref):
         parsed = self.parse_ref(ref)
         if not parsed:
@@ -117,7 +107,6 @@ class CredentialStore:
                 raise CredentialError(f"env {a} not set")
             return v
         return self.keychain_get(a, b)
-
     def keychain_get(self, service, account):
         try:
             cp = subprocess.run( ["security", "find-generic-password", "-a", account, "-s", service, "-w"],
@@ -127,45 +116,35 @@ class CredentialStore:
         if cp.returncode != 0:
             raise CredentialError("keychain item not found")
         return cp.stdout.rstrip("\n")
-
     def keychain_set(self, service, account, value):
         _keychain_set_native(service, account, value)
-
     def keychain_delete(self, service, account):
         subprocess.run( ["security", "delete-generic-password", "-a", account, "-s", service],
             capture_output=True, text=True, timeout=10)
-
     def ref_for(self, account, service=None):
         return f"keychain://{service or self.service}/{account}"
-
 class OAuthRecordStore:
     """非敏感授权记录；原子写，权限 600。"""
-
     def __init__(self, path=RECORDS_PATH):
         self.path = path
         self.lock = threading.Lock()
         os.makedirs(os.path.dirname(path), exist_ok=True)
-
     def all(self):
         with self.lock:
             return self._read()
-
     def get(self, provider):
         return self.all().get(provider)
-
     def upsert(self, provider, record):
         with self.lock:
             data = self._read(for_write=True)
             data[provider] = record
             self._write(data)
             return record
-
     def remove(self, provider):
         with self.lock:
             data = self._read(for_write=True)
             data.pop(provider, None)
             self._write(data)
-
     def _read(self, for_write=False):
         try:
             with open(self.path, encoding="utf-8") as f:
@@ -178,7 +157,6 @@ class OAuthRecordStore:
             # 2026-12-13 审查 M8：损坏库不再静默当空库。把损坏文件隔离备份并
             self.corrupt_info = self._quarantine(e)
             return {}
-
     def _quarantine(self, exc):
         # 2026-12-13 复审 R2：两个线程同时撞上损坏文件时，后到的会把 backup
         existing = getattr(self, "corrupt_info", None)
@@ -197,7 +175,6 @@ class OAuthRecordStore:
         except Exception:
             pass
         return info
-
     def _write(self, data):
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -207,18 +184,15 @@ class OAuthRecordStore:
         # 2026-12-13 复审 R2：记录库已用新内容重写成功，损坏标记必须清掉。
         if getattr(self, "corrupt_info", None):
             self.corrupt_info = None
-
 def pkce_pair():
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(48)).decode().rstrip("=")
     challenge = base64.urlsafe_b64encode( hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     return verifier, challenge
-
 class OAuthManager:
     """OAuth 2.1 授权码 + PKCE，本地回环回调；refresh token 存钥匙串。
 
     状态：unauthorized / authorized / expiring / needs_reauth
     """
-
     def __init__(self, store=None, records=None):
         self.store = store or CredentialStore()
         self.records = records or OAuthRecordStore()
@@ -226,7 +200,6 @@ class OAuthManager:
         self.pending_lock = threading.Lock()
         self.refresh_locks = {}
         self.refresh_locks_guard = threading.Lock()
-
     def _refresh_lock(self, provider):
         guard = getattr(self, "refresh_locks_guard", None)
         if guard is None:
@@ -238,7 +211,6 @@ class OAuthManager:
             self.refresh_locks = locks
         with guard:
             return self.refresh_locks.setdefault(provider, threading.RLock())
-
     def status(self, provider):
         rec = self.records.get(provider)
         if not rec:
@@ -267,7 +239,6 @@ class OAuthManager:
                 # 2026-12-13 复审 R5：令牌保存失败的标记要能被上层/GUI 看到。
                 "last_save_error": rec.get("last_save_error"),
                 "last_save_error_at": rec.get("last_save_error_at")}
-
     def begin(self, provider, cfg):
         """生成授权 URL；调用方负责打开浏览器，回调由 wait_callback 接收。"""
         verifier, challenge = pkce_pair()
@@ -286,7 +257,6 @@ class OAuthManager:
         url = cfg["authorize_url"] + ("&" if "?" in cfg["authorize_url"] else "?") \
             + urllib.parse.urlencode(params)
         return {"authorize_url": url, "state": state, "redirect_uri": redirect_uri}
-
     def finish(self, provider, code, state):
         with self.pending_lock:
             entry = self.pending.pop(state, None)
@@ -309,7 +279,6 @@ class OAuthManager:
                 return self.status(owner)
             self._save_tokens(owner, cfg, tok)
         return self.status(owner)
-
     def refresh(self, provider):
         with self._refresh_lock(provider):
             rec = self.records.get(provider)
@@ -336,7 +305,6 @@ class OAuthManager:
                 raise
             self._save_tokens(provider, cfg, tok)
             return self.status(provider)
-
     def access_token(self, provider):
         """每次调用重新解析；临近过期自动刷新。不返回给日志。"""
         with self._refresh_lock(provider):
@@ -365,7 +333,6 @@ class OAuthManager:
             if not rec or not rec.get("access_ref"):
                 raise CredentialError("access token ref missing")
             return self.store.resolve(rec["access_ref"])
-
     def revoke(self, provider):
         rec = self.records.get(provider)
         if rec:
@@ -378,7 +345,6 @@ class OAuthManager:
                     self.store.keychain_delete(parsed[1], parsed[2])
         self.records.remove(provider)
         return self.status(provider)
-
     def set_static_token(self, provider, token, scopes=None):
         """手工录入长期令牌（如 GitHub PAT）：只存钥匙串，记录不带过期时间。
 
@@ -404,7 +370,6 @@ class OAuthManager:
             "updated_at": time.time(),
         })
         return self.status(provider)
-
     def _token_request(self, token_url, data, client_secret_ref=None):
         import urllib.request
         headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
@@ -429,15 +394,12 @@ class OAuthManager:
             raise CredentialError(f"token endpoint HTTP {e.code} {code}".strip())
         except Exception as e:
             raise CredentialError(f"token endpoint failed: {type(e).__name__}")
-
     def _save_tokens(self, provider, cfg, tok):
         # 2026-12-13 审查 M7：RLock 可重入，refresh/finish 已持锁时不会死锁。
         with self._refresh_lock(provider):
             self._save_tokens_locked(provider, cfg, tok)
         return self.status(provider)
-
     _UNREAD = object()
-
     def _safe_keychain_get(self, account):
         """读旧值；读失败返回哨兵，回滚时不得据此删除（R5）。
 
@@ -448,7 +410,6 @@ class OAuthManager:
             return self.store.keychain_get(self.store.service, account)
         except Exception:
             return self._UNREAD
-
     def _restore_secret(self, account, old_value):
         if old_value is self._UNREAD:
             return
@@ -459,7 +420,6 @@ class OAuthManager:
                 self.store.keychain_set(self.store.service, account, old_value)
         except Exception:
             pass
-
     def _save_tokens_locked(self, provider, cfg, tok):
         existing = self.records.get(provider) or {}
         if existing.get("mode") == "static":

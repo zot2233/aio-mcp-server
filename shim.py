@@ -14,19 +14,15 @@ import subprocess
 import sys
 import threading
 import time
-
 HOME = os.path.expanduser("~")
 DEFAULT_SOCK = os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock")
 SOCK = os.environ.get("AIO_MCP_SOCK", DEFAULT_SOCK)
 LABEL = "com.aisandbox.aio-mcp"
-
 # 2026-12-13 审查 M13：id 哨兵。None 表示「通知（无 id）」，
 NO_ID = object()
 ILLEGAL_ID = object()
-
 _last_kick = 0.0
 _kick_lock = threading.Lock()
-
 def kickstart():
     global _last_kick
     if SOCK != DEFAULT_SOCK:
@@ -43,7 +39,6 @@ def kickstart():
         )
     except Exception:
         pass
-
 class Bridge:
     def __init__(self):
         self.sock = None
@@ -58,24 +53,10 @@ class Bridge:
         self.connect(15)
         self.reader = threading.Thread(target=self.read_loop, daemon=True)
         self.reader.start()
-
-    def _mark_failed(self, rid):
-        with self.lock:
-            if not hasattr(self, "failed"):
-                self.failed = collections.OrderedDict()
-            self.failed[rid] = time.time()
-            while len(self.failed) > 512:
-                self.failed.popitem(last=False)
-
-    def _is_failed(self, rid):
-        with self.lock:
-            return rid in getattr(self, "failed", {})
-
     def write_stdout(self, data):
         with self.stdout_lock:
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()
-
     def fail_pending(self, reason, sock, exclude=None):
         """只给指定连接上的在途请求回错误信封；不触碰新连接的请求。"""
         with self.lock:
@@ -95,7 +76,6 @@ class Bridge:
                 self.write_stdout( (json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
             except Exception:
                 return
-
     def connect(self, timeout):
         end = time.time() + timeout
         first = True
@@ -117,7 +97,6 @@ class Bridge:
                     first = False
                 time.sleep(0.5)
         return False
-
     def close(self, expected=None):
         """只关闭调用方持有的那条连接；旧读线程不得关掉重连后的新 socket。"""
         with self.lock:
@@ -132,7 +111,6 @@ class Bridge:
             except Exception:
                 pass
         return True
-
     def send_line(self, line):
         # 2026-12-04 交叉审查 R6：解析 id 登记在途表（notification 无 id 不登记）。
         # 2026-12-13 审查 M13：只登记 str/int（bool 是 int 子类，显式排除）；
@@ -183,7 +161,6 @@ class Bridge:
         if s is not None:
             self.fail_pending("send failed", s)
         return False
-
     def read_loop(self):
         buf = b""
         seen_generation = -1
@@ -245,7 +222,6 @@ class Bridge:
                     self.write_stdout(line + b"\n")
                 except Exception:
                     return
-
 def main():
     b = Bridge()
     if b.sock is None:
@@ -262,6 +238,5 @@ def main():
     finally:
         b.stop = True
         b.close()
-
 if __name__ == "__main__":
     main()

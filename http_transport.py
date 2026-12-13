@@ -17,10 +17,8 @@ import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
 class AuthError(Exception):
     pass
-
 # 2026-13-13 审查 M3：请求体/会话的上限常量。HTTP 面当前 enabled=false，
 MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_SSE_SESSIONS = 64
@@ -30,12 +28,10 @@ READ_TIMEOUT = 120
 WRITE_TIMEOUT = 10
 # 2026-12-13 审查 M5：上游 SSE 读空闲阈值（秒）。建连仍 30s，读侧放宽到 10 分钟。
 SSE_IDLE_TIMEOUT = 600
-
 class BodyTooLarge(Exception):
     def __init__(self, size):
         self.size = size
         super().__init__(f"body too large: {size}")
-
 def set_recv_timeout(sock, seconds):
     """只设接收超时（SO_RCVTIMEO），不碰 socket 级 timeout。
 
@@ -47,7 +43,6 @@ def set_recv_timeout(sock, seconds):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, struct.pack("ll", int(max(0, seconds)), 0))
     except Exception:
         pass
-
 def set_send_timeout(sock, seconds):
     """只设发送超时，不影响读：慢客户端写满内核缓冲后写调用会超时抛错。
 
@@ -58,7 +53,6 @@ def set_send_timeout(sock, seconds):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", int(max(0, seconds)), 0))
     except Exception:
         pass
-
 def make_drop_logger(hub, name, every=100):
     """队列满丢进度时的落地日志：首条与每 every 条各记一次，避免刷屏。"""
     def _log(total):
@@ -69,7 +63,6 @@ def make_drop_logger(hub, name, every=100):
         except Exception:
             pass
     return _log
-
 class Outbox:
     """有界发送队列 + 独立写线程（2026-12-13 审查 H1）。
 
@@ -81,7 +74,6 @@ class Outbox:
       调用方据此关连接（对端早已不读，连接不可再用）。
     - 写线程异常或写超时 → 关闭自身并回调 on_close 打断读线程。
     """
-
     def __init__(self, writer, name="", maxsize=256, on_close=None, on_drop=None):
         self._writer = writer
         self._name = name
@@ -96,15 +88,12 @@ class Outbox:
         self._on_drop = on_drop
         self._thread = threading.Thread(target=self._run, daemon=True, name=f"outbox-{name or 'conn'}")
         self._thread.start()
-
     @property
     def dropped(self):
         return self._dropped
-
     @property
     def closed(self):
         return self._closed
-
     def put(self, obj, block=False, timeout=5.0):
         with self._cv:
             if self._closed:
@@ -124,7 +113,6 @@ class Outbox:
             self._queue.append(obj)
             self._cv.notify_all()
             return True
-
     def _report_drop(self):
         cb = self._on_drop
         if cb is None:
@@ -133,7 +121,6 @@ class Outbox:
             cb(self._dropped)
         except Exception:
             pass
-
     def _run(self):
         while True:
             with self._cv:
@@ -155,7 +142,6 @@ class Outbox:
             with self._cv:
                 self._inflight = max(0, self._inflight - 1)
                 self._cv.notify_all()
-
     def _shutdown(self):
         with self._cv:
             already = self._closed
@@ -170,14 +156,12 @@ class Outbox:
                 cb()
             except Exception:
                 pass
-
     def close(self):
         """主动关闭：清队列停写线程。连接由调用方负责关，不触发 on_close。"""
         with self._cv:
             self._closed = True
             self._queue.clear()
             self._cv.notify_all()
-
     def wait_empty(self, timeout=5.0):
         """等队列与在途写都结束（有界等待）。终答入队后调用方靠它保证发出。
 
@@ -189,18 +173,15 @@ class Outbox:
             while ((self._queue or self._inflight) and not self._closed and time.time() < deadline):
                 self._cv.wait(min(0.25, max(0.0, deadline - time.time())))
             return not self._queue and self._inflight == 0
-
     @staticmethod
     def is_progress(obj):
         return isinstance(obj, dict) and bool(obj.get("method"))
-
 def effective_write_timeout():
     """写超时：取 WRITE_TIMEOUT，但不超过 READ_TIMEOUT。
 
     复审探针会把 READ_TIMEOUT 临时缩小观察写超时；生产两者是 10/120。
     """
     return max(0.1, min(float(WRITE_TIMEOUT), float(READ_TIMEOUT)))
-
 def write_with_timeout(sock, writer, timeout=None):
     """用临时 settimeout 包住一次写，实现可靠写超时。
 
@@ -225,7 +206,6 @@ def write_with_timeout(sock, writer, timeout=None):
             sock.settimeout(old)
         except Exception:
             pass
-
 def _challenge(handler, message="unauthorized"):
     body = json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": 401, "message": message}}).encode()
     handler.send_response(401)
@@ -234,7 +214,6 @@ def _challenge(handler, message="unauthorized"):
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body)
-
 def _check_bearer(handler, token_provider):
     if token_provider is None:
         return True
@@ -246,14 +225,11 @@ def _check_bearer(handler, token_provider):
     if not got.startswith("Bearer ") or not expected:
         return False
     return hmac.compare_digest(got[7:].strip(), str(expected))
-
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "aio-mcp/0.1"
-
     def log_message(self, fmt, *args):
         pass
-
     def setup(self):
         super().setup()
         # 2026-12-13 复审 R2-1/R2-2：整条连接同时设读、写超时。
@@ -261,18 +237,15 @@ class _Handler(BaseHTTPRequestHandler):
         write_s = max(1, min(int(WRITE_TIMEOUT), read_s))
         set_recv_timeout(self.connection, read_s)
         set_send_timeout(self.connection, write_s)
-
     def handle_one_request(self):
         # 2026-12-13 复审 R2-4：写超时抛 BlockingIOError（macOS AF_UNIX/套接字
         try:
             super().handle_one_request()
         except (BlockingIOError, TimeoutError, socket.timeout):
             self.close_connection = True
-
     @property
     def hub(self):
         return self.server.hub
-
     def _read_json(self):
         # 2026-12-04 交叉审查 R2：int() 原在 try 外，畸形 Content-Length
         # 2026-12-13 审查 M3：补体积上限——原实现按 Content-Length 全量
@@ -297,20 +270,16 @@ class _Handler(BaseHTTPRequestHandler):
             return json.loads(body.decode("utf-8"))
         except Exception:
             return None
-
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-
         def _emit():
             self.wfile.write(body)
             self.wfile.flush()
-
         write_with_timeout(self.connection, _emit)
-
     def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
         if path not in ("/mcp", "/messages"):
@@ -380,17 +349,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 # 2026-12-13 审查 H1：进度帧由调度线程回调，禁止直接写 socket。
                 set_send_timeout(self.connection, 10)
-
                 def _write_event(obj):
                     data = json.dumps(obj, ensure_ascii=False)
                     chunk = f"event: message\ndata: {data}\n\n".encode()
-
                     def _emit():
                         self.wfile.write(chunk)
                         self.wfile.flush()
-
                     write_with_timeout(self.connection, _emit)
-
                 events = Outbox(_write_event, name="post-sse", maxsize=256,
                                 on_drop=make_drop_logger(self.hub, "post-sse"))
                 resp = self.hub.dispatch_sync( req, on_notification=events.put, conn_ctx=conn_ctx)
@@ -410,7 +375,6 @@ class _Handler(BaseHTTPRequestHandler):
             unregister = getattr(self.hub, "_unregister_active_client", None)
             if unregister is not None:
                 unregister(conn_ctx)
-
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
         if path not in ("/sse", "/mcp"):
@@ -444,34 +408,27 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         # 2026-12-13 审查 H1：串行化的实现改走 Outbox——进度帧由调度线程回调，
         set_send_timeout(self.connection, 10)
-
         def _write_chunk(chunk):
             def _emit():
                 self.wfile.write(chunk)
                 self.wfile.flush()
-
             write_with_timeout(self.connection, _emit)
-
         def _abort_sock():
             # 2026-12-13 复审 R1：写线程因超时/异常退出时必须打断本循环并注销会话，
             try:
                 self.connection.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
-
         sse_box = Outbox(_write_chunk, name="sse-get", maxsize=256, on_close=_abort_sock,
                          on_drop=make_drop_logger(self.hub, "sse-get"))
-
         def write_raw(chunk, block=False, timeout=0.0):
             sse_box.put(chunk, block=block, timeout=timeout)
-
         def write_message(obj):
             data = json.dumps(obj, ensure_ascii=False)
             chunk = f"event: message\ndata: {data}\n\n".encode()
             is_terminal = not Outbox.is_progress(obj) and isinstance(obj, dict) \
                 and ("result" in obj or "error" in obj)
             sse_box.put(chunk, block=is_terminal, timeout=5.0)
-
         try:
             write_raw( f"event: endpoint\ndata: /messages?sessionId={sid}\n\n".encode(), block=True, timeout=5.0)
             while not self.hub.http_stopping and not sse_box.closed:
@@ -482,7 +439,6 @@ class _Handler(BaseHTTPRequestHandler):
                     continue
                 if req is None or sse_box.closed:
                     break
-
                 resp = self.hub.dispatch_sync(req, on_notification=write_message, conn_ctx=conn_ctx)
                 if resp is not None:
                     write_message(resp)
@@ -499,7 +455,6 @@ class _Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
             except Exception:
                 pass
-
     def do_DELETE(self):
         if not _check_bearer(self, self.hub.http_token_provider):
             _challenge(self)
@@ -507,7 +462,6 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", "0")
         self.end_headers()
-
 class HttpTransport:
     def __init__(self, hub, host, port, token_provider):
         self.hub = hub
@@ -516,7 +470,6 @@ class HttpTransport:
         self.token_provider = token_provider
         self.httpd = None
         self.thread = None
-
     def start(self):
         httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
         httpd.hub = self.hub
@@ -525,7 +478,6 @@ class HttpTransport:
         self.thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         self.thread.start()
         return httpd.server_address
-
     def stop(self):
         if self.httpd:
             try:
@@ -537,13 +489,10 @@ class HttpTransport:
         if self.thread:
             self.thread.join(timeout=2)
             self.thread = None
-
 class HttpUpstreamError(Exception):
     pass
-
 class HttpUpstreamRpc:
     """上游 sse / streamable-http 的 JSON-RPC 客户端。"""
-
     def __init__(self, spec, logger):
         self.name = spec["name"]
         self.remote = spec.get("remote") or {}
@@ -567,10 +516,8 @@ class HttpUpstreamRpc:
         self.ready = False
         self.last_error = None
         self._token_fn = None
-
     def set_token_provider(self, fn):
         self._token_fn = fn
-
     def is_alive(self):
         # 2026-12-04 审查 A4：SSE 读流线程 loop() 异常收尾只置 self.ready=False，
         if self.stopping:
@@ -584,7 +531,6 @@ class HttpUpstreamRpc:
             if ts and time.time() - ts > SSE_IDLE_TIMEOUT * 3:
                 return False
         return bool(self.ready)
-
     def _auth_headers(self):
         h = dict(self.headers)
         if self._token_fn:
@@ -595,7 +541,6 @@ class HttpUpstreamRpc:
             if tok:
                 h["Authorization"] = f"Bearer {tok}"
         return h
-
     def start(self):
         # 2026-12-13 审查 M4：每次启动清旧会话标识。上一次运行留下的
         self.session_id = None
@@ -606,12 +551,10 @@ class HttpUpstreamRpc:
         self.tools = self._rpc("tools/list", {}).get("result", {}).get("tools", [])
         self.ready = True
         return self.tools
-
     def _new_id(self):
         with self.id_lock:
             self.next_id += 1
             return self.next_id
-
     def _post(self, payload, timeout):
         data = json.dumps(payload).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
@@ -623,12 +566,10 @@ class HttpUpstreamRpc:
         req = urllib.request.Request(self.url if self.mode != "sse" else self.endpoint,
                                      data=data, headers=headers, method="POST")
         return urllib.request.urlopen(req, timeout=timeout)
-
     def _handshake(self, timeout):
         self._rpc("initialize", { "protocolVersion": "2024-11-05", "capabilities": {},
             "clientInfo": {"name": "aio-mcp", "version": "0.1.0"}})
         self._notify("notifications/initialized", {})
-
     def _rpc(self, method, params, timeout=None):
         timeout = timeout or self.timeout
         rid = self._new_id()
@@ -660,7 +601,6 @@ class HttpUpstreamRpc:
         if "error" in msg:
             raise HttpUpstreamError(f"{method} error: {msg['error']}")
         return msg
-
     def _rpc_streamable(self, payload, rid, timeout):
         resp = self._post(payload, timeout)
         # 2026-12-13 审查 M4：只有响应真的带会话头才更新；旧头不沿用。
@@ -681,24 +621,20 @@ class HttpUpstreamRpc:
             return json.loads(body.decode("utf-8"))
         except Exception:
             raise HttpUpstreamError( f"bad response status={status} content-type={ctype}")
-
     def _notify(self, method, params):
         payload = {"jsonrpc": "2.0", "method": method, "params": params}
         try:
             self._post(payload, 10).read()
         except Exception:
             pass
-
     def _register(self, rid):
         q = queue.Queue(maxsize=1)
         with self.resp_lock:
             self.responses[rid] = q
         return q
-
     def _unregister(self, rid):
         with self.resp_lock:
             self.responses.pop(rid, None)
-
     def _start_sse_stream(self):
         headers = {"Accept": "text/event-stream"}
         headers.update(self._auth_headers())
@@ -722,7 +658,6 @@ class HttpUpstreamRpc:
                 old.close()
             except Exception:
                 pass
-
         def loop():
             event = None
             data_lines = []
@@ -779,7 +714,6 @@ class HttpUpstreamRpc:
                     if self.stream_gen == gen:
                         self.ready = False
                         self.stream_resp = None
-
         self.stream_thread = threading.Thread(target=loop, daemon=True)
         self.stream_thread.start()
         deadline = time.time() + 30
@@ -796,7 +730,6 @@ class HttpUpstreamRpc:
             except Exception:
                 pass
             raise HttpUpstreamError("sse endpoint not received")
-
     def _read_sse_for_id(self, resp, rid, timeout):
         end = time.time() + timeout
         event = None
@@ -825,7 +758,6 @@ class HttpUpstreamRpc:
                     return msg
                 event = None
         raise HttpUpstreamError("stream response timeout")
-
     def stop(self):
         self.stopping = True
         # 2026-12-13 审查 M4：停机即清会话标识与就绪位，下次启动从干净状态握手。

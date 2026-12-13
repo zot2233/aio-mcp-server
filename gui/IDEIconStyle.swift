@@ -1,5 +1,4 @@
 import CoreGraphics
-
 enum IDEIconStyle {
     struct Descriptor: Equatable {
         let light: String?
@@ -7,12 +6,9 @@ enum IDEIconStyle {
         let symbol: String
         var scale: CGFloat = 32.0 / 28.0
     }
-
     static let squareDisplaySize: CGFloat = 32
-
     static let unknownDescriptor = Descriptor(light: "appintent", dark: "appintent-dark",
                                               symbol: "questionmark.app.dashed")
-
     /// 国际版素材，没有对应 key，保留但禁止绑定（历史坑：intl 深色图曾渲染成近白方块）。
     private static let descriptors: [String: Descriptor] = [
         "qoder": Descriptor(light: "ide-qoder-trim", dark: "ide-qoder-dark-trim", symbol: "q"),
@@ -49,16 +45,13 @@ enum IDEIconStyle {
         "copilot": Descriptor(light: nil, dark: nil, symbol: "robot"),
         "lingma": Descriptor(light: nil, dark: nil, symbol: "wand.and.stars"),
     ]
-
     static func descriptor(for key: String) -> Descriptor {
         if key == "unknown" || key.hasPrefix("x-") { return unknownDescriptor }
         return descriptors[key] ?? unknownDescriptor
     }
-
     static func isKnown(_ key: String) -> Bool {
         descriptors[key] != nil
     }
-
     static let allResourceNames: [String] = {
         var names: [String] = [unknownDescriptor.light, unknownDescriptor.dark].compactMap { $0 }
         for descriptor in descriptors.values {
@@ -67,7 +60,6 @@ enum IDEIconStyle {
         }
         return names
     }()
-
     static func visualSize(key: String, slot: CGFloat) -> CGFloat {
         slot * descriptor(for: key).scale
     }

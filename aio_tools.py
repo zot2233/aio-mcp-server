@@ -20,10 +20,8 @@ import json
 import os
 import socket
 import sys
-
 HOME = os.path.expanduser("~")
 SOCK = os.environ.get("AIO_MCP_SOCK", os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock"))
-
 def rpc(method, params=None, timeout=180):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
@@ -44,10 +42,8 @@ def rpc(method, params=None, timeout=180):
                 return msg.get("result")
     finally:
         s.close()
-
 def show(obj):
     print(json.dumps(obj, ensure_ascii=False, indent=2))
-
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -79,7 +75,6 @@ def main():
     p.add_argument("--actor", default="cli")
     sub.add_parser("stats")
     args = ap.parse_args()
-
     if args.cmd == "status":
         params = {"upstream": args.upstream} if args.upstream else {}
         show(rpc("admin/upstream_status", params))
@@ -123,6 +118,5 @@ def main():
     elif args.cmd == "stats":
         show(rpc("admin/schema_stats"))
     return 0
-
 if __name__ == "__main__":
     sys.exit(main())
