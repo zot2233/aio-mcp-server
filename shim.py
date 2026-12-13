@@ -72,18 +72,6 @@ class Bridge:
         self.reader = threading.Thread(target=self.read_loop, daemon=True)
         self.reader.start()
 
-    def _mark_failed(self, rid):
-        with self.lock:
-            if not hasattr(self, "failed"):
-                self.failed = collections.OrderedDict()
-            self.failed[rid] = time.time()
-            while len(self.failed) > 512:
-                self.failed.popitem(last=False)
-
-    def _is_failed(self, rid):
-        with self.lock:
-            return rid in getattr(self, "failed", {})
-
     def write_stdout(self, data):
         with self.stdout_lock:
             sys.stdout.buffer.write(data)

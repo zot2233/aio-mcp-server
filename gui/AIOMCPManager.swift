@@ -3319,10 +3319,6 @@ enum HomeKey {
 }
 
 /// 本应用自身的 MCP 客户端标识：不写进下游列表，也不参与下游统计。
-func isOwnClientName(_ name: String) -> Bool {
-    ClientCatalog.isOwnClient(name)
-}
-
 // MARK: - Home dashboard
 
 struct HomeDashboard: View {
