@@ -2500,7 +2500,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 Color.clear.frame(width: SidebarGrid.textGap, height: 1)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(up.displayLabel).font(.system(size: 13, weight: .medium))
-                    HStack(spacing: 4) {
+                    HStack(spacing: 10) {
                         sideTag(T("upstream.tools", up.tools), width: 54)
                         sideTag(up.mode, width: 54)
                     }
@@ -2636,8 +2636,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .frame(width: width, height: 16)
-            // 2026-12-12 用户令：胶囊不是矩形，保持 Capsule 原形。
-            .background(Color.primary.opacity(0.07), in: Capsule())
+            // 2026-12-13 用户令：侧栏行里的信息不要做成气泡样式（看着像聊天消息），
+            // 只保留纯文字，靠列宽与行距对齐。
     }
 
     private func langButton(_ l: AppLang) -> some View {
@@ -4600,16 +4600,22 @@ struct UpstreamDetail: View {
                 }
                 // 编辑/保存轮换：同一颗液态玻璃圆钮，空闲态铅笔（进入编辑）、编辑态对勾（保存）。
                 Button {
-                    if editingName { commitName() } else { beginNameEdit() }
+                    withAnimation(Motion.easeOut(0.18)) {
+                        if editingName { commitName() } else { beginNameEdit() }
+                    }
                 } label: {
+                    // 2026-12-13 用户令：与侧栏「+」同尺 36pt；图标用符号替换动画，
+                    // 不再瞬间跳字（原来 28pt 且无过渡，看着像闪一下）。
                     Image(systemName: editingName ? "checkmark" : "pencil")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(editingName ? Color.white : Color.primary)
-                        .frame(width: 28, height: 28)
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(width: 36, height: 36)
                         .liquidGlassCapsule(
                             tint: editingName ? (controlActiveState == .key ? Brand.blue : Color.gray)
                                               : nil,
                             veil: editingName ? nil : Color.primary.opacity(0.045))
+                        .animation(Motion.easeOut(0.18), value: editingName)
                 }
                 .buttonStyle(.plain)
                 .help(T(editingName ? "detail.rename_save" : "detail.rename_edit"))
