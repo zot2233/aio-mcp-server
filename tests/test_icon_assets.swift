@@ -127,6 +127,31 @@ enum IconAssetsTestMain {
             check(false, "minimax light and dark assets are both present")
         }
 
+        // ZCode：品牌标本体就是深色瓦片（黑底白 Z），深色模式不能给它做反色。
+        // 反色后是浅底黑 Z，在暗色卡上读成一块白色占位图（2026-12-13 用户报告）。
+        if let zcode = bitmaps["ide-zcode-dark-trim.png"] {
+            var opaque = 0
+            var plate = 0
+            var bright = 0
+            for y in 0..<zcode.height {
+                for x in 0..<zcode.width {
+                    let p = zcode.rgba(x, y)
+                    guard p.3 > 200 else { continue }
+                    opaque += 1
+                    let luma = (p.0 * 299 + p.1 * 587 + p.2 * 114) / 1000
+                    if luma < 70 { plate += 1 }
+                    if luma > 200 { bright += 1 }
+                }
+            }
+            check(opaque > 0, "zcode dark icon has opaque pixels")
+            check(plate * 100 >= opaque * 30,
+                  "zcode dark icon keeps the dark brand tile (plate \(plate)/\(opaque))")
+            check(bright * 100 >= opaque * 5,
+                  "zcode dark icon keeps the white Z stroke (bright \(bright)/\(opaque))")
+        } else {
+            check(false, "zcode dark artwork is present")
+        }
+
         if failures == 0 {
             print("PASS icon assets: \(checks) checks")
         }

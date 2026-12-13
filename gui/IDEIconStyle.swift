@@ -44,6 +44,8 @@ enum IDEIconStyle {
         // MiniMax 素材内部留白更多（深色版图形约占 0.74），额外补到 1.25 倍后与 WorkBuddy 等大。
         "minimax": Descriptor(light: "ide-minimax-trim", dark: "ide-minimax-dark-trim",
                               symbol: "m.square", scale: 1.25),
+        // ZCode 品牌标本身就是深色瓦片（黑底白 Z）。2026-12-13 之前深色素材是它的
+        // 反色版（浅底黑 Z），暗色卡上读成一块白色占位图；深色模式直接用品牌标，不做反色。
         "zcode": Descriptor(light: "ide-zcode-trim", dark: "ide-zcode-dark-trim", symbol: "z.square"),
         "kimi": Descriptor(light: "ide-kimi-trim", dark: "ide-kimi-dark-trim", symbol: "message.circle"),
         "doubao": Descriptor(light: "ide-doubao-trim", dark: "ide-doubao-dark-trim",
