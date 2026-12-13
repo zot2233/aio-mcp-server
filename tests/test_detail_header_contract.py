@@ -54,10 +54,13 @@ class DetailHeaderLayoutContractTest(unittest.TestCase):
         self.assertIn('unit: "s"', src)
         for gone in ('unit: "个"', 'unit: "级"'):
             self.assertNotIn(gone, src)
-        # 2026-12-13 审查 F-C2/F-C15：外框宽度按语言取值（中文 124 / 英文 140），
-        # 不再钉死 116——EN 的「Timeout:」51.2pt 在 116pt 外框里会被压到 0.7 缩放。
-        self.assertIn("L10n.current == .en ? 140 : 124", src)
+        # 2026-12-13 审查 F-C2/F-C15 + 复审 R6：外框宽度按语言取值。
+        # 复审实测标签自然宽：中文「并发：」29.9pt、英文「Timeout: 」54.5pt；
+        # 控件内固定开销 88pt（内距16+间距8+弹性2+值槽46+箭头16）。
+        # 中文 126→可用 38 ≥ 30.9；英文 146→可用 58 ≥ 55.5，两套都不再缩放。
+        self.assertIn("L10n.current == .en ? 146 : 126", src)
         self.assertNotIn("private let policyFieldWidth: CGFloat = 116", src)
+        self.assertNotIn("L10n.current == .en ? 140 : 124", src)
         self.assertIn(".frame(width: fixedWidth, height: 46)", src)
         # 外框只由 fixedWidth 决定。
 

@@ -60,12 +60,23 @@ struct UpstreamInfo: Identifiable, Decodable {
     var displayLabel: String { display_name ?? name }
 }
 
+struct StoreCorruptInfo: Decodable {
+    let code: String?
+    let path: String?
+    let backup: String?
+    let error: String?
+}
+
 struct OAuthState: Decodable {
     let provider: String
     let state: String
     let expires_at: Double?
     let seconds_left: Int?
     let has_refresh_token: Bool
+    /// 2026-12-13 复审 R2：授权记录库损坏时的隔离信息（含备份路径）。
+    let store_corrupt: StoreCorruptInfo?
+    /// 2026-12-13 复审 R5：令牌保存失败标记。
+    let last_save_error: String?
 }
 
 struct ServerHealthReason: Decodable {
@@ -1831,7 +1842,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
 
             if visibleDownstreamIDEs.isEmpty {
                 Text(T("downstream.empty"))
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
                     .padding(.leading, SidebarGrid.rowInset + SidebarGrid.dotSlot
                              + SidebarGrid.iconSlot + SidebarGrid.textGap)
             } else {
@@ -1886,7 +1897,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                                                 .foregroundStyle(.secondary)
                                         }
                                         Text(index < tools.count ? tools[index] : "—")
-                                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                            .font(.system(size: 11, weight: .medium, design: .monospaced))
                                             .foregroundStyle(index < tools.count
                                                              ? HierarchicalShapeStyle.secondary
                                                              : HierarchicalShapeStyle.tertiary)
@@ -2040,7 +2051,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
 
             if !deleteNotice.isEmpty {
                 Text(deleteNotice)
-                    .font(.system(size: 10))
+                    // 2026-12-13 复审 R4：元数据文字下限 11pt。
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .padding(.horizontal, 8)
@@ -2303,7 +2315,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                             Text(T("detail.missing", name))
                                 .font(.system(size: 13, weight: .semibold))
                             Text(T("detail.missing_hint"))
-                                .font(.caption)
+                                .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                             Button(T("refresh")) { refresh() }
                                 .buttonStyle(.glassProminent)
@@ -2571,7 +2583,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                     // 2026-12-13 用户令：pin 旁这个数字原来是胶囊底，看着像未读消息气泡；
                     // 去掉气泡，只留等宽数字。
                     Text("\(up.qlen + up.active)")
-                        .font(.caption2)
+                        .font(.system(size: 11))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
@@ -2687,7 +2699,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
 
     private func sideTag(_ s: String, width: CGFloat) -> some View {
         Text(s)
-            .font(.system(size: 9))
+            // 2026-12-13 复审 R4：侧栏模式/工具数标签从 9pt 提到 11pt。
+            .font(.system(size: 11))
             .foregroundStyle(.secondary)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
@@ -3029,19 +3042,15 @@ private struct WindowSizeNormalizer: NSViewRepresentable {
             animateFrame(window, to: target)
         }
 
-        private static func availableContentSize(_ window: NSWindow) -> CGSize {
-            let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? .zero
-            guard visible.width > 0, visible.height > 0 else { return .zero }
-            let content = window.contentRect(forFrameRect: window.frame).size
-            let chromeWidth = window.frame.width - content.width
-            let chromeHeight = window.frame.height - content.height
-            return CGSize(width: max(1, visible.width - chromeWidth),
-                          height: max(1, visible.height - chromeHeight))
-        }
-
         private static func minimumContentSize(for window: NSWindow) -> CGSize {
-            WindowLayout.contentSize(preferred: WindowLayout.minimumContentSize,
-                                      maximum: availableContentSize(window))
+            // 2026-12-13 复审 R7：与两处开窗共用 WindowLayout.windowSizing，
+            // 保证最小约束 ≤ 开窗目标（原实现各算一套，小屏会被顶回贴边）。
+            let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+            let content = window.contentRect(forFrameRect: window.frame).size
+            let chrome = CGSize(width: max(0, window.frame.width - content.width),
+                                height: max(0, window.frame.height - content.height))
+            return WindowLayout.windowSizing(visibleFrame: visible,
+                                             chrome: chrome).minimum
         }
 
         private func installMinimumContentConstraints(_ window: NSWindow) {
@@ -3695,10 +3704,10 @@ struct HomeDashboard: View {
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 if !connected, let lastError {
-                    Text(lastError).font(.caption2).foregroundStyle(.red)
+                    Text(lastError).font(.system(size: 11)).foregroundStyle(.red)
                 }
                 if let refreshError {
-                    Text(refreshError).font(.caption2).foregroundStyle(.orange)
+                    Text(refreshError).font(.system(size: 11)).foregroundStyle(.orange)
                 }
             }
             .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
@@ -3932,7 +3941,7 @@ struct HomeDashboard: View {
                     .font(.system(size: 15, weight: .semibold))
                 if !taskNotice.isEmpty {
                     Text(taskNotice)
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.tail)
                         // 2026-12-13 审查 C17：提示原先只写不清，会一直挂在标题行。
                         // 仿 deleteNotice：4 秒后自动清空；文案变化重新计时。
@@ -4321,7 +4330,7 @@ struct HomeDashboard: View {
     private func emptyState(_ text: String) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "clock.arrow.circlepath").foregroundStyle(.tertiary)
-            Text(text).font(.caption).foregroundStyle(.secondary)
+            Text(text).font(.system(size: 11)).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .center)
         .padding(.vertical, 24)
@@ -4588,12 +4597,15 @@ struct UpstreamDetail: View {
     /// 宽度取「60 s ＋ 上下箭头」能完整容纳的安全值：值槽 30 + 间距 4×2 + 单位 8
     /// + 箭头槽 18 + 左右内距 8×2 = 88。三个字段共用这一个常量，禁各自写死。
     /// 2026-12-12 用户令：三控件收窄（并发→超时→优先 顺序不变，标签用短名）。
-    /// 2026-12-13 审查 C2：EN 的「Timeout:」51.2pt 比中文「超时：」宽，116pt 外框
-    /// 装不下标签+值+单位+箭头（实测需 133.8pt），会被 minimumScaleFactor 压到 0.7。
-    /// 按语言取宽：中文 124 / 英文 140，两套界面都不再缩放。
+    /// 2026-12-13 审查 C2 + 复审 R6：标签会缩字，按实测自然宽重新定宽。
+    /// 复审实测（12pt medium）：中文「并发：「29.9pt；英文「Timeout: 」54.5pt。
+    /// 控件内固定开销压到 88pt = 内距 16 + 4 个间距×2（原×4）+ 左弹性 2（原 4）
+    /// + 值槽 46 + 箭头槽 16。
+    /// 中文 126 → 标签可用 38 ≥ 29.9+1；英文 146 → 可用 58 ≥ 54.5+1。
+    /// 两套界面都不再缩放（minimumScaleFactor 不再生效）。
     private var policyFieldWidth: CGFloat {
         // 语言变化时整树按 .id(i18n.lang) 重建，这里读全局当前语言即可。
-        L10n.current == .en ? 140 : 124
+        L10n.current == .en ? 146 : 126
     }
 
     private var policyInline: some View {
@@ -4714,6 +4726,24 @@ struct UpstreamDetail: View {
             // 避免开关显示「开」而服务端实际「关」且用户看不到原因。
             if !enabledMessage.isEmpty {
                 Text(enabledMessage)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+            }
+            // 2026-12-13 复审 R2：授权记录库损坏时把隔离与备份路径显示给用户。
+            if let corrupt = oauth?.store_corrupt {
+                Text(T("auth.store_corrupt", corrupt.backup ?? corrupt.path ?? "—"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+            }
+            // 2026-12-13 复审 R5：令牌保存失败的标记也要可见。
+            if let saveErr = oauth?.last_save_error, !saveErr.isEmpty {
+                Text(T("auth.save_failed", saveErr))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.orange)
                     .multilineTextAlignment(.leading)
@@ -4956,7 +4986,7 @@ struct UpstreamDetail: View {
                     .accessibilityIdentifier("aio.detail.\(up.name).copy_token")
                     .accessibilityLabel(Text(T("copy.token")))
                     Spacer()
-                    Text(copied).font(.caption).foregroundStyle(.secondary)
+                    Text(copied).font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
         }
@@ -5410,7 +5440,8 @@ private struct GlassNumberField: View {
 
     var body: some View {
         // 2026-12-12：为把外框压到 88pt 而统一收紧内距（三个字段共用同一套，口径一致）。
-        HStack(spacing: 4) {
+        // 2026-12-13 复审 R6：间距 4→2，为标签腾出 8pt（英文「Timeout:」需要）。
+        HStack(spacing: 2) {
             // 2026-12-12：标签为空时不要再画那个冒号——它白占 14pt，还会在标签行里
             // 露出一个孤零零的「：」。标题行并入后正是靠这里省出宽度。
             if !label.isEmpty {
@@ -5421,7 +5452,8 @@ private struct GlassNumberField: View {
             }
             // 2026-12-12 用户令：数字与 s 作为一组居中——左右各留一段弹性，
             // 组整体落在「标签」与「箭头」之间的中点。
-            Spacer(minLength: 4)
+            // 2026-12-13 复审 R6：左弹性 4→2，固定开销 98→88。
+            Spacer(minLength: 2)
             // 2026-12-13 审查 C8：值 + 单位合并在一个固定宽槽里右对齐，
             // 数字右缘 = 槽宽 − 单位宽，跨字段恒定；箭头不再随数字位数漂移。
             HStack(spacing: 2) {
@@ -5774,7 +5806,8 @@ private struct ToolsCard: View, Equatable {
                 // 与「已关闭工具」区分开——工具仍在目录里，但调用必返 UPSTREAM_NOT_READY。
                 if !t.isUpstreamReady {
                     Text(T("tools.upstream_off"))
-                        .font(.system(size: 9, weight: .semibold))
+                        // 2026-12-13 复审 R4：裁决点名的「上游未就绪」小标 9→11pt。
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Color.primary.opacity(0.07), in: Capsule())
@@ -5888,7 +5921,7 @@ private struct ToolsCard: View, Equatable {
                     }
                 } label: {
                     Text(t.flatDescription)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                         .lineLimit(expandedToolDescriptions.contains(t.name) ? nil : 2)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -5907,13 +5940,13 @@ private struct ToolsCard: View, Equatable {
             }
             if let note = limitNote[t.name] {
                 Text(note)
-                    .font(.caption2)
+                    .font(.system(size: 11))
                     .foregroundStyle(.orange)
                     .padding(.leading, 12)
             }
             if let note = toolNote[t.name] {
                 Text(note)
-                    .font(.caption2)
+                    .font(.system(size: 11))
                     .foregroundStyle(.red)
                     .padding(.leading, 12)
             }

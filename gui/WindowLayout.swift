@@ -83,6 +83,25 @@ enum WindowLayout {
                       height: min(preferred.height, maximum.height))
     }
 
+    /// 开窗目标与窗口最小约束的唯一口径（2026-12-13 复审 R7）。
+    ///
+    /// 原实现三处各算一套：两处开窗用「可见区 − chrome − 40」，最小约束用
+    /// 「可见区 − chrome」且两处开窗的最大高度口径也不同（−28−40 对 −80）。
+    /// 小屏上窗口会被更宽的 ≥ 约束顶回、贴边出屏。现在统一走这里：
+    /// target 与 minimum 都由「可见区 − chrome − 四周留白」推导，保证 minimum ≤ target。
+    static func windowSizing(visibleFrame: CGRect,
+                             chrome: CGSize,
+                             edgeMargin: CGFloat = 8) -> (target: CGSize, minimum: CGSize) {
+        guard visibleFrame.width > 0, visibleFrame.height > 0 else {
+            return (minimumContentSize, minimumContentSize)
+        }
+        let maxContent = CGSize(
+            width: max(1, visibleFrame.width - max(0, chrome.width) - edgeMargin * 2),
+            height: max(1, visibleFrame.height - max(0, chrome.height) - edgeMargin * 2))
+        let size = contentSize(preferred: minimumContentSize, maximum: maxContent)
+        return (size, size)
+    }
+
     static func centeredFrame(in frame: CGRect, targetSize: CGSize) -> CGRect {
         CGRect(x: frame.midX - targetSize.width / 2,
                y: frame.midY - targetSize.height / 2,

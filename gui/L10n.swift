@@ -150,6 +150,8 @@ enum L10n {
             "delete.body": "将从在役 upstreams.json 移除「%@」。原文件会先备份到 ~/.Trash，中枢重载后该上游不再启动。",
             "delete.done": "已删除 %@；备份：%@", "delete.failed": "删除失败：%@",
             "error.config_invalid": "配置结构不符合预期", "error.config_missing": "未找到条目 %@",
+            "auth.store_corrupt": "授权记录库损坏，已隔离备份：%@。请重新授权以重建记录。",
+            "auth.save_failed": "令牌保存失败：%@",
             "a11y.pin": "置顶", "a11y.unpin": "取消置顶", "a11y.delete": "删除 MCP 条目",
         ],
         .en: [
@@ -286,6 +288,8 @@ enum L10n {
             "delete.body": "This removes \"%@\" from the active upstreams.json. The file is backed up to ~/.Trash first; the upstream will not start after the hub reloads.",
             "delete.done": "Deleted %@; backup: %@", "delete.failed": "Delete failed: %@",
             "error.config_invalid": "Unexpected config structure", "error.config_missing": "Entry %@ not found",
+            "auth.store_corrupt": "Auth record store was corrupt; quarantined backup: %@. Re-authorize to rebuild it.",
+            "auth.save_failed": "Token save failed: %@",
             "a11y.pin": "Pin", "a11y.unpin": "Unpin", "a11y.delete": "Delete MCP entry",
         ],
     ]

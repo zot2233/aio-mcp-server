@@ -1300,6 +1300,9 @@ class Upstream:
                         self.tools = tools
                     self.ready = True
                     self.ever_ready = True
+                    # 2026-12-13 复审 R3：记录本次进程启动时间，
+                    # 作为「令牌比进程新才重载」的基线。
+                    self.proc_started_at = time.time()
                 if callable(self.on_ready):
                     self.on_ready()
                 raw = "" if self.name == self.raw_name else f" raw_name={self.raw_name}"
@@ -2548,6 +2551,23 @@ class AioServer:
         up = self._upstream_for_tool(name)
         return up.name if up else None
 
+    @staticmethod
+    def _job_connection_id(conn_ctx):
+        """2026-12-13 复审 R8：任务与取消通知使用同一个 connection_id 口径。
+
+        - unix：连接级 id；
+        - 带 Mcp-Session-Id 的 HTTP：会话级 id（取消通知也用这个，会话内才能
+          取消自己的排队任务）；
+        - 裸 POST（无会话头）：None，保持旧的显式全局取消语义。
+        """
+        if not conn_ctx:
+            return None
+        if conn_ctx.get("transport") == "unix":
+            return conn_ctx.get("connection_id")
+        if conn_ctx.get("session_id"):
+            return conn_ctx.get("connection_id")
+        return None
+
     def _owner_upstream(self, name):
         """严格归属：只按真实路由匹配（2026-12-13 审查 L5）。
 
@@ -3031,8 +3051,7 @@ class AioServer:
                                    client_name=client_name,
                                    client_version=client_version,
                                    job_sink=ctx,
-                                   connection_id=(conn_ctx or {}).get("connection_id")
-                                   if conn_ctx and conn_ctx.get("transport") == "unix" else None)
+                                   connection_id=self._job_connection_id(conn_ctx))
                 return
             if kind == "upstream":
                 up, native = route
@@ -3043,8 +3062,7 @@ class AioServer:
                                     client_verified=bool(
                                         (conn_ctx or {}).get("peer_uid") is not None),
                                     job_sink=ctx,
-                                    connection_id=(conn_ctx or {}).get("connection_id")
-                                    if conn_ctx and conn_ctx.get("transport") == "unix" else None)
+                                    connection_id=self._job_connection_id(conn_ctx))
                 return
             self._error(send_logged, mid, f"未知工具：{name}",
                         code="UNKNOWN_TOOL", tool=name, upstream=owner_label,
@@ -4039,6 +4057,19 @@ class AioServer:
         corrupt = getattr(getattr(self.oauth, "records", None), "corrupt_info", None)
         if corrupt:
             snap["store_corrupt"] = corrupt
+            # 2026-12-13 复审 R2：裁决要求写 auth_record_corrupt 结构化日志。
+            # 按「本次隔离的备份路径」去重：清掉后再次损坏会重新记一条。
+            key = corrupt.get("backup") or corrupt.get("path")
+            if getattr(self, "_auth_corrupt_logged", None) != key:
+                self._auth_corrupt_logged = key
+                try:
+                    self.logger.emit("auth_record_corrupt",
+                                     code="AUTH_STORE_CORRUPT",
+                                     path=corrupt.get("path"),
+                                     backup=corrupt.get("backup"),
+                                     error=corrupt.get("error"))
+                except Exception:
+                    pass
         intent = self.auth_intent.get(up.raw_name)
         if intent and time.time() - intent.get("since", 0) > self.AUTH_INTENT_TIMEOUT:
             self.auth_intent.pop(up.raw_name, None)
@@ -4549,13 +4580,25 @@ class AioServer:
                 auth = self._auth_snapshot(up)
                 reloaded = False
                 if auth["required"] and auth["state"] == "expiring":
-                    try:
-                        self.oauth.refresh(up.raw_name)
-                        up.resume()
-                        reloaded = up.start_once()
-                    except Exception as e:
-                        self.logger.log(f"admin enable reload fail up={up.name}: "
-                                        f"{type(e).__name__}")
+                    if up.busy:
+                        # 2026-12-13 复审 R3：在途调用中不重载——start_once 会先杀旧进程，
+                        # 打断正在执行的调用。等空闲后由巡检按基线重载。
+                        self.logger.log(f"admin enable reload deferred (busy) up={up.name}")
+                    else:
+                        try:
+                            self.oauth.refresh(up.raw_name)
+                            up.resume()
+                            reloaded = up.start_once()
+                            if reloaded:
+                                up.oauth_reload_at = float(
+                                    (self.oauth.records.get(up.raw_name) or {})
+                                    .get("updated_at") or 0)
+                            else:
+                                up.retry_async("admin enable reload failed")
+                        except Exception as e:
+                            self.logger.log(f"admin enable reload fail up={up.name}: "
+                                            f"{type(e).__name__}")
+                            up.retry_async("admin enable reload error")
                 resp = self._upstream_status(up)
                 resp["reloaded"] = reloaded
                 return _persist_result(self, resp)
@@ -4967,8 +5010,13 @@ class AioServer:
             except Exception:
                 pass
 
+        def _log_drop(total):
+            if total == 1 or total % 100 == 0:
+                self.logger.log(f"outbox unix dropped progress frames total={total}")
+
         outbox = http_transport.Outbox(_write_line, name="unix",
-                                       maxsize=256, on_close=_abort_conn)
+                                       maxsize=256, on_close=_abort_conn,
+                                       on_drop=_log_drop)
 
         def send(obj, block=True):
             if http_transport.Outbox.is_progress(obj):
@@ -5142,28 +5190,64 @@ class AioServer:
                 self._maybe_reload_oauth_upstream(u)
 
     def _maybe_reload_oauth_upstream(self, up):
-        """2026-12-13 审查 M11：access_token() 在临近过期时会后台刷新令牌，
-        但 stdio 上游的令牌是启动时经 env 注入的——不重载进程，新令牌永远用不上，
-        直到进程下次崩溃重启。记录更新时间晚于「上次重载」且上游空闲时重载一次。
-        启动时刚写入的记录（进程本身就是用这份令牌起的）不重载。"""
-        if not up.enabled or not up.ready or up.remote_rpc is not None:
+        """2026-12-13 审查 M11 + 复审 R3：令牌刷新后重载 stdio 上游进程。
+
+        基线＝「本进程本次启动时间」：只有记录 updated_at 晚于进程启动才重载。
+        原实现「先记标记再判 120 秒宽限」写反了——健康循环 30 秒一跳，真实刷新
+        必落进宽限并被标记（永不重载）；开机首检看到旧记录反而误重载一次。
+
+        另按裁决补：巡检发现 expiring 时先主动后台 refresh（新令牌写回记录，
+        下一跳 updated_at 晚于进程启动 → 重载）。
+        """
+        if not up.enabled or up.ready is False or up.remote_rpc is not None:
             return
         if not (up.spec.get("oauth") or {}):
             return
         if up.busy:
             return
         rec = self.oauth.records.get(up.raw_name) or {}
-        updated = float(rec.get("updated_at") or 0)
-        marked = float(getattr(up, "oauth_reload_at", 0) or 0)
-        if updated <= marked:
+        # ① 主动刷新：状态 expiring 且有 refresh token，且当前没有刷新正在进行。
+        try:
+            snap = self.oauth.status(up.raw_name)
+        except Exception:
+            snap = {}
+        if (snap.get("state") == "expiring"
+                and snap.get("has_refresh_token")
+                and not getattr(up, "oauth_refreshing", False)):
+            up.oauth_refreshing = True
+
+            def _bg_refresh():
+                try:
+                    self.oauth.refresh(up.raw_name)
+                    self.logger.log(f"oauth proactive refresh ok up={up.name}")
+                except Exception as e:
+                    self.logger.log(f"oauth proactive refresh fail up={up.name}: "
+                                    f"{type(e).__name__}")
+                finally:
+                    up.oauth_refreshing = False
+            threading.Thread(target=_bg_refresh, daemon=True).start()
             return
-        up.oauth_reload_at = updated
-        if time.time() - updated < 120:
-            # 刚启动就用这份令牌，无需重载。
+        # ② 重载判定：记录晚于本次进程启动才重载。
+        # 进程启动时间未知时（旧桩/未能记录）按记录年龄近似：1 小时内视为
+        # 运行期间刷新；更早视为开机前旧记录。两种口径都不使用「120 秒宽限」。
+        updated = float(rec.get("updated_at") or 0)
+        started = float(getattr(up, "proc_started_at", 0) or 0)
+        if started:
+            fresh = updated > started
+        else:
+            fresh = (time.time() - updated) < 3600
+        if not fresh:
+            return
+        # 以「本次已重载到的记录时间」去重，防止多跳重复重载。
+        if updated <= float(getattr(up, "oauth_reload_at", 0) or 0):
             return
         self.logger.log(f"oauth token refreshed; reloading up={up.name}")
         up.resume()
-        if not up.start_once():
+        ok = up.start_once()
+        if ok:
+            up.oauth_reload_at = updated
+        else:
+            # 失败要排重试，否则上游停在「已启用、未就绪、无进程、无人重试」。
             up.retry_async("oauth reload failed")
 
     def _health_check_upstream(self, u):

@@ -200,6 +200,11 @@ class OAuthRecordStore:
             return {}
 
     def _quarantine(self, exc):
+        # 2026-12-13 复审 R2：两个线程同时撞上损坏文件时，后到的会把 backup
+        # 覆盖成 None。已置位就直接复用首次的隔离信息。
+        existing = getattr(self, "corrupt_info", None)
+        if existing:
+            return existing
         ts = time.strftime("%Y%m%d-%H%M%S")
         dst = f"{self.path}.corrupt-{ts}"
         try:
@@ -221,6 +226,10 @@ class OAuthRecordStore:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.chmod(tmp, 0o600)
         os.replace(tmp, self.path)
+        # 2026-12-13 复审 R2：记录库已用新内容重写成功，损坏标记必须清掉。
+        # 放在存储层：任何写成功（save_tokens/upsert/remove）都生效。
+        if getattr(self, "corrupt_info", None):
+            self.corrupt_info = None
 
 
 def pkce_pair():
@@ -269,7 +278,9 @@ class OAuthManager:
             return {"provider": provider, "state": "authorized",
                     "expires_at": None, "seconds_left": None,
                     "has_refresh_token": False, "mode": "static",
-                    "scopes": rec.get("scopes") or []}
+                    "scopes": rec.get("scopes") or [],
+                    "last_save_error": rec.get("last_save_error"),
+                    "last_save_error_at": rec.get("last_save_error_at")}
         exp = rec.get("expires_at")
         now = time.time()
         left = None if exp is None else int(exp - now)
@@ -284,7 +295,10 @@ class OAuthManager:
         return {"provider": provider, "state": st, "expires_at": exp,
                 "seconds_left": left,
                 "has_refresh_token": bool(rec.get("refresh_ref")),
-                "scopes": rec.get("scopes") or []}
+                "scopes": rec.get("scopes") or [],
+                # 2026-12-13 复审 R5：令牌保存失败的标记要能被上层/GUI 看到。
+                "last_save_error": rec.get("last_save_error"),
+                "last_save_error_at": rec.get("last_save_error_at")}
 
     # ---------- 授权 ----------
     def begin(self, provider, cfg):
@@ -327,10 +341,15 @@ class OAuthManager:
             "redirect_uri": cfg["redirect_uri"],
             "code_verifier": entry["verifier"],
         }).encode()
+        started = time.time()
         tok = self._token_request(cfg["token_url"], data, cfg.get("client_secret_ref"))
-        # 2026-12-13 审查 M7：换令牌与落库全程持 provider 锁，避免与刷新线程
-        # 并发时旧结果覆盖新令牌。
+        # 2026-12-13 复审 R5：换令牌是网络请求，不持锁（否则阻塞并发 refresh）；
+        # 改为落库前比对记录时间戳——期间若有并发刷新写过更新的记录，
+        # 本次「旧签发」直接丢弃，不再覆盖新令牌。
         with self._refresh_lock(owner):
+            cur = self.records.get(owner) or {}
+            if float(cur.get("updated_at") or 0) > started:
+                return self.status(owner)
             self._save_tokens(owner, cfg, tok)
         return self.status(owner)
 
@@ -481,13 +500,23 @@ class OAuthManager:
             self._save_tokens_locked(provider, cfg, tok)
         return self.status(provider)
 
+    _UNREAD = object()
+
     def _safe_keychain_get(self, account):
+        """读旧值；读失败返回哨兵，回滚时不得据此删除（R5）。
+
+        2026-12-13 复审 R5：原实现把瞬时读失败当成「没有旧值」，
+        回滚会执行 keychain_delete，把仍在用的旧令牌删掉。
+        """
         try:
             return self.store.keychain_get(self.store.service, account)
         except Exception:
-            return None
+            return self._UNREAD
 
     def _restore_secret(self, account, old_value):
+        if old_value is self._UNREAD:
+            # 旧值读不到就什么都不做：宁可留下新值，也不能误删仍在用的旧值。
+            return
         try:
             if old_value is None:
                 self.store.keychain_delete(self.store.service, account)
@@ -542,9 +571,25 @@ class OAuthManager:
                                         tok["refresh_token"])
                 wrote_refresh = True
             self.records.upsert(provider, record)
+            # 2026-12-13 复审 R2：记录已重新写成功，损坏标记必须清掉。
+            # 原实现永不清除，重新授权后 usable 仍为 false，set_enabled 反复重走 OAuth。
+            try:
+                if getattr(self.records, "corrupt_info", None):
+                    self.records.corrupt_info = None
+            except Exception:
+                pass
         except Exception as e:
             if wrote_access:
                 self._restore_secret(access_account, old_access)
             if wrote_refresh:
                 self._restore_secret(refresh_account, old_refresh)
+            # 2026-12-13 复审 R5：裁决要求「失败时保留旧记录并标记」。
+            # 标记尽力而为：记录库本身写不进去时不阻断原异常。
+            try:
+                marker = dict(existing)
+                marker["last_save_error"] = f"{type(e).__name__}: {e}"
+                marker["last_save_error_at"] = time.time()
+                self.records.upsert(provider, marker)
+            except Exception:
+                pass
             raise CredentialError(f"令牌保存失败：{type(e).__name__}: {e}")

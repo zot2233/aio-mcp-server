@@ -171,12 +171,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 2026-12-13 审查 C13：按屏幕可用区域计算内容尺寸。原实现只在
         // 「高>1000 或 宽>1600」时缩到 1100×820——小屏上 820 高仍可能超出
         // 可见区，窗口底部出屏。改为用 WindowLayout.contentSize 统一裁决。
+        // 2026-12-13 复审 R7：与最小约束共用 WindowLayout.windowSizing 同一口径。
         let visible = (w.screen ?? NSScreen.main)?.visibleFrame ?? .zero
-        let chrome = max(0, w.frame.height - w.contentLayoutRect.height)
-        let maxContent = CGSize(width: max(0, visible.width - 40),
-                                height: max(0, visible.height - chrome - 40))
-        let target = WindowLayout.contentSize(
-            preferred: WindowLayout.minimumContentSize, maximum: maxContent)
+        let chrome = CGSize(width: max(0, w.frame.width - w.contentLayoutRect.width),
+                            height: max(0, w.frame.height - w.contentLayoutRect.height))
+        let target = WindowLayout.windowSizing(visibleFrame: visible, chrome: chrome).target
         if abs(w.contentLayoutRect.width - target.width) > 1
             || abs(w.contentLayoutRect.height - target.height) > 1 {
             w.setContentSize(NSSize(width: target.width, height: target.height))
@@ -373,11 +372,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 菜单栏状态项自身也有窗口（每块屏一个），不能用 windows.isEmpty 判空。
         if let existing = existingMainWindow() { return existing }
         // 2026-12-13 审查 C13：同样按屏幕可用区域取尺寸，小屏不出屏。
+        // 2026-12-13 复审 R7：新窗口尚无真实 chrome，按标题栏 28pt 估，走同一纯函数。
         let visible = NSScreen.main?.visibleFrame ?? .zero
-        let target = WindowLayout.contentSize(
-            preferred: WindowLayout.minimumContentSize,
-            maximum: CGSize(width: max(0, visible.width - 40),
-                            height: max(0, visible.height - 80)))
+        let target = WindowLayout.windowSizing(
+            visibleFrame: visible, chrome: CGSize(width: 0, height: 28)).target
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: target.width, height: target.height),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],

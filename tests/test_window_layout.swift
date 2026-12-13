@@ -193,6 +193,22 @@ enum WindowLayoutTestMain {
         check(invalid == WindowLayout.minimumContentSize,
               "unknown visible geometry does not shrink the window")
 
+        // 2026-12-13 复审 R7：开窗目标与最小约束同源（windowSizing 单出口）。
+        let sizing = WindowLayout.windowSizing(
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875),
+            chrome: CGSize(width: 0, height: 28))
+        check(sizing.target == WindowLayout.minimumContentSize,
+              "large screen keeps the preferred window size")
+        check(sizing.minimum == sizing.target,
+              "minimum constraint equals the opening target")
+        let smallSizing = WindowLayout.windowSizing(
+            visibleFrame: CGRect(x: 0, y: 0, width: 900, height: 620),
+            chrome: CGSize(width: 0, height: 28))
+        check(smallSizing.target.width < WindowLayout.minimumContentSize.width,
+              "small screen shrinks the opening target width")
+        check(smallSizing.minimum.width <= smallSizing.target.width,
+              "minimum never exceeds the opening target on small screens")
+
         check(WindowLayout.detailTopInset(safeAreaTop: 0) == -18,
               "detail card top aligns with the sidebar navigation row after toolbar removal")
         check(WindowLayout.detailTopInset(safeAreaTop: 20) == 2,

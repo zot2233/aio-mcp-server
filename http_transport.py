@@ -40,6 +40,20 @@ class BodyTooLarge(Exception):
         super().__init__(f"body too large: {size}")
 
 
+def set_recv_timeout(sock, seconds):
+    """只设接收超时（SO_RCVTIMEO），不碰 socket 级 timeout。
+
+    2026-12-13 复审 R1：do_POST 原来调 connection.settimeout(120) 读请求体，
+    这是 Python 级超时，同时作用于读写，会盖掉 SO_SNDTIMEO 的 10 秒发送超时
+    （实测：只设 SO_SNDTIMEO 时 10.0s 准时报错，先 settimeout 则按 120s 算）。
+    """
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO,
+                        struct.pack("ll", int(max(0, seconds)), 0))
+    except Exception:
+        pass
+
+
 def set_send_timeout(sock, seconds):
     """只设发送超时，不影响读：慢客户端写满内核缓冲后写调用会超时抛错。
 
@@ -51,6 +65,18 @@ def set_send_timeout(sock, seconds):
                         struct.pack("ll", int(max(0, seconds)), 0))
     except Exception:
         pass
+
+
+def make_drop_logger(hub, name, every=100):
+    """队列满丢进度时的落地日志：首条与每 every 条各记一次，避免刷屏。"""
+    def _log(total):
+        if total != 1 and total % max(1, int(every)) != 0:
+            return
+        try:
+            hub.logger.log(f"outbox {name} dropped progress frames total={total}")
+        except Exception:
+            pass
+    return _log
 
 
 class Outbox:
@@ -65,15 +91,20 @@ class Outbox:
     - 写线程异常或写超时 → 关闭自身并回调 on_close 打断读线程。
     """
 
-    def __init__(self, writer, name="", maxsize=256, on_close=None):
+    def __init__(self, writer, name="", maxsize=256, on_close=None, on_drop=None):
         self._writer = writer
         self._name = name
         self._queue = collections.deque()
         self._cv = threading.Condition()
         self._closed = False
         self._dropped = 0
+        # 2026-12-13 复审 R1：正在写的那一帧必须计入「未送达」。
+        # 原 wait_empty 只看队列空，写线程已出队但还没写完时就被当成发完，
+        # 调用方随即关连接 → POST+SSE 的大终答被截断（实测 30 万字节起丢帧）。
+        self._inflight = 0
         self.maxsize = max(8, int(maxsize))
         self._on_close = on_close
+        self._on_drop = on_drop
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name=f"outbox-{name or 'conn'}")
         self._thread.start()
@@ -93,6 +124,7 @@ class Outbox:
             if len(self._queue) >= self.maxsize:
                 if not block:
                     self._dropped += 1
+                    self._report_drop()
                     return False
                 deadline = time.time() + max(0.0, timeout)
                 while (len(self._queue) >= self.maxsize and not self._closed
@@ -100,10 +132,20 @@ class Outbox:
                     self._cv.wait(min(0.25, max(0.0, deadline - time.time())))
                 if self._closed or len(self._queue) >= self.maxsize:
                     self._dropped += 1
+                    self._report_drop()
                     return False
             self._queue.append(obj)
             self._cv.notify_all()
             return True
+
+    def _report_drop(self):
+        cb = self._on_drop
+        if cb is None:
+            return
+        try:
+            cb(self._dropped)
+        except Exception:
+            pass
 
     def _run(self):
         while True:
@@ -113,12 +155,19 @@ class Outbox:
                 if self._closed and not self._queue:
                     return
                 item = self._queue.popleft()
+                self._inflight += 1
                 self._cv.notify_all()
             try:
                 self._writer(item)
             except Exception:
+                with self._cv:
+                    self._inflight = max(0, self._inflight - 1)
+                    self._cv.notify_all()
                 self._shutdown()
                 return
+            with self._cv:
+                self._inflight = max(0, self._inflight - 1)
+                self._cv.notify_all()
 
     def _shutdown(self):
         with self._cv:
@@ -143,12 +192,17 @@ class Outbox:
             self._cv.notify_all()
 
     def wait_empty(self, timeout=5.0):
-        """等写线程把队列排空（有界等待）。终答入队后调用方靠它保证发出。"""
+        """等队列与在途写都结束（有界等待）。终答入队后调用方靠它保证发出。
+
+        2026-12-13 复审 R1：必须同时看 _inflight——只看队列空会把「已出队、
+        正在写」当成完成，调用方随即关连接导致大帧截断。
+        """
         deadline = time.time() + max(0.0, timeout)
         with self._cv:
-            while self._queue and not self._closed and time.time() < deadline:
+            while ((self._queue or self._inflight) and not self._closed
+                   and time.time() < deadline):
                 self._cv.wait(min(0.25, max(0.0, deadline - time.time())))
-        return not self._queue
+            return not self._queue and self._inflight == 0
 
     @staticmethod
     def is_progress(obj):
@@ -228,10 +282,8 @@ class _Handler(BaseHTTPRequestHandler):
             _challenge(self)
             return
         # 2026-12-13 审查 M3：读请求体设超时，慢速/悬挂上传不得永久占线程。
-        try:
-            self.connection.settimeout(READ_TIMEOUT)
-        except Exception:
-            pass
+        # 2026-12-13 复审 R1：只设接收超时，避免盖掉发送侧的 10 秒 SO_SNDTIMEO。
+        set_recv_timeout(self.connection, READ_TIMEOUT)
         try:
             req = self._read_json()
         except BodyTooLarge as e:
@@ -305,7 +357,8 @@ class _Handler(BaseHTTPRequestHandler):
                         f"event: message\ndata: {data}\n\n".encode())
                     self.wfile.flush()
 
-                events = Outbox(_write_event, name="post-sse", maxsize=256)
+                events = Outbox(_write_event, name="post-sse", maxsize=256,
+                                on_drop=make_drop_logger(self.hub, "post-sse"))
                 resp = self.hub.dispatch_sync(
                     req, on_notification=events.put, conn_ctx=conn_ctx)
                 if resp is not None:
@@ -370,7 +423,17 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(chunk)
             self.wfile.flush()
 
-        sse_box = Outbox(_write_chunk, name="sse-get", maxsize=256)
+        def _abort_sock():
+            # 2026-12-13 复审 R1：写线程因超时/异常退出时必须打断本循环并注销会话，
+            # 原实现不传 on_close，导致「写线程已死、会话还在、POST 仍回 202」。
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+
+        sse_box = Outbox(_write_chunk, name="sse-get", maxsize=256,
+                         on_close=_abort_sock,
+                         on_drop=make_drop_logger(self.hub, "sse-get"))
 
         def write_raw(chunk, block=False, timeout=0.0):
             sse_box.put(chunk, block=block, timeout=timeout)
@@ -387,13 +450,13 @@ class _Handler(BaseHTTPRequestHandler):
             write_raw(
                 f"event: endpoint\ndata: /messages?sessionId={sid}\n\n".encode(),
                 block=True, timeout=5.0)
-            while not self.hub.http_stopping:
+            while not self.hub.http_stopping and not sse_box.closed:
                 try:
                     req = q.get(timeout=15)
                 except queue.Empty:
                     write_raw(b": ping\n\n")
                     continue
-                if req is None:
+                if req is None or sse_box.closed:
                     break
 
                 resp = self.hub.dispatch_sync(req, on_notification=write_message,
