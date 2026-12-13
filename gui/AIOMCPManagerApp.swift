@@ -343,6 +343,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let safeFrame = MainWindowVisibility.adjustedFrame(w.frame,
                                                                visibleFrames: screens)
             if safeFrame != w.frame { w.setFrame(safeFrame, display: true) }
+            // 2026-12-13 用户令：窗口必须落在主显示器，不能被系统摆到随航副屏。
+            // 已有足够覆盖率时保持用户位置；否则搬到主屏可见区居中。
+            if let primary = NSScreen.screens.first,
+               let origin = WindowLayout.primaryScreenOrigin(frame: w.frame,
+                                                             primaryVisible: primary.visibleFrame) {
+                w.setFrameOrigin(origin)
+            }
         }
         if w.isMiniaturized { w.deminiaturize(nil) }
         w.makeKeyAndOrderFront(nil)
@@ -478,7 +485,9 @@ struct AIOMCPManagerApp: App {
 
     var body: some Scene {
         WindowGroup(appDisplayName, id: AppDelegate.mainWindowIdentifier) {
+            // 2026-12-13：系统侧栏开关钮连默认位一起摘掉（视图树兜底见 AppDelegate）。
             ContentView()
+                .toolbar(removing: .sidebarToggle)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1100, height: 820)

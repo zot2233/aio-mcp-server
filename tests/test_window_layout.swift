@@ -223,6 +223,29 @@ enum WindowLayoutTestMain {
         check(WindowLayout.sectionSpacing == 12,
               "home and upstream detail share one section spacing token")
 
+        // 2026-12-13 用户令：主窗口必须落在主显示器，不能跑到随航副屏。
+        let primary = CGRect(x: 0, y: 0, width: 2560, height: 1306)
+        check(WindowLayout.primaryScreenOrigin(
+                frame: CGRect(x: 730, y: 240, width: 1100, height: 820),
+                primaryVisible: primary) == nil,
+              "window already on the primary screen keeps its position")
+        let moved = WindowLayout.primaryScreenOrigin(
+            frame: CGRect(x: 1471, y: 1428, width: 1100, height: 820),
+            primaryVisible: primary)
+        check(moved != nil, "window on the sidecar display is moved back")
+        if let moved {
+            check(abs(moved.x + 550 - primary.midX) <= 1 && abs(moved.y + 410 - primary.midY) <= 1,
+                  "moved window is centered on the primary screen")
+        }
+        check(WindowLayout.primaryScreenOrigin(
+                frame: CGRect(x: 5000, y: 5000, width: 1100, height: 820),
+                primaryVisible: primary) != nil,
+              "fully off-screen window is also brought back")
+        check(WindowLayout.primaryScreenOrigin(
+                frame: CGRect(x: 0, y: 0, width: 0, height: 0),
+                primaryVisible: primary) == nil,
+              "degenerate frame is not moved")
+
         if failures == 0 {
             print("PASS window layout: \(assertions) geometry assertions")
         } else {

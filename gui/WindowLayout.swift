@@ -102,6 +102,22 @@ enum WindowLayout {
         return (size, size)
     }
 
+    /// 2026-12-13 用户令：主窗口必须落在主显示器（Mac 主屏），不能跑到随航副屏。
+    /// 返回需要移动到的原点；窗口已有一半以上落在主屏可见区时返回 nil（保持用户位置）。
+    /// 随航副屏（Sidecar）与主屏共用同一个全局坐标空间，窗口一旦被系统摆过去，
+    /// 远程查看者就抓不到它——所以开窗时按覆盖率兜底搬回主屏。
+    static func primaryScreenOrigin(frame: CGRect,
+                                    primaryVisible: CGRect,
+                                    minimumCoverage: CGFloat = 0.5) -> CGPoint? {
+        guard primaryVisible.width > 0, primaryVisible.height > 0,
+              frame.width > 0, frame.height > 0 else { return nil }
+        let overlap = frame.intersection(primaryVisible)
+        let covered = overlap.isNull ? 0 : max(0, overlap.width) * max(0, overlap.height)
+        if covered / (frame.width * frame.height) >= minimumCoverage { return nil }
+        return CGPoint(x: (primaryVisible.midX - frame.width / 2).rounded(),
+                       y: (primaryVisible.midY - frame.height / 2).rounded())
+    }
+
     static func centeredFrame(in frame: CGRect, targetSize: CGSize) -> CGRect {
         CGRect(x: frame.midX - targetSize.width / 2,
                y: frame.midY - targetSize.height / 2,

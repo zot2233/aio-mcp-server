@@ -231,7 +231,7 @@ enum L10n {
             "policy.off": "off", "policy.fifo": "fifo", "policy.limit": "limit",
             "policy.concurrency_label": "Concurrent", "policy.max_concurrency": "Concurrent %d", "policy.timeout": "Timeout",
             "policy.priority": "Priority", "policy.apply": "Apply",
-            "policy.conc_short": "Conc.", "policy.timeout_short": "Timeout", "policy.prio_short": "Prio",
+            "policy.conc_short": "Conc", "policy.timeout_short": "Timeout", "policy.prio_short": "Prio",
             "policy.current": "Current: %@, limit %d, queued %d, running %d",
             "copy.socket": "Copy socket", "copy.http": "Copy HTTP address",
             "copy.token": "Copy token", "copy.tag": "Copied %@", "copy.token_done": "Token copied",
