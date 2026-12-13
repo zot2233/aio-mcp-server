@@ -691,6 +691,27 @@ private struct SidebarGlassBackground: NSViewRepresentable {
     }
 }
 
+/// 把自身在窗口里的矩形回报给 SwiftUI（AppKit 口径：窗口坐标、y 向上），
+/// 供「点别处取消改名」的本地鼠标监听判断这一下是不是落在按钮上。
+private struct WindowFrameReporter: NSViewRepresentable {
+    var onChange: (CGRect) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { report(view) }
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        DispatchQueue.main.async { report(view) }
+    }
+
+    private func report(_ view: NSView) {
+        guard view.window != nil else { return }
+        onChange(view.convert(view.bounds, to: nil))
+    }
+}
+
 /// 内层元素：不再叠 glass/material，改用主题感知的浅填充 + 细描边，避免阴影层层叠加。
 private struct SoftTileModifier: ViewModifier {
     var radius: CGFloat
@@ -2269,7 +2290,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         // 卡片玻璃直接采样桌面——卡片越高采到的壁纸色越多，同一张卡的上半与下半就分了家
         // （短卡几乎全白、高卡下沿泛蓝灰）。内容页改成不透明页底（与「备忘录」一致：
         // 侧栏透、内容实），卡片玻璃只采样这一层，高度不同也同色。
-        .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea(edges: .top))
+        // 2026-12-13 用户令：内容页底色要与左侧侧栏一致，且必须是实底色（保证可读性）。
+        // 侧栏是系统材质，实测浅色约 #E4E3E2；Brand.cardFill 就是照它取的动态色，
+        // 这里直接用它：左右同色、卡片玻璃只采样这一层，高度不同也同色。
+        .background(Brand.cardFill.ignoresSafeArea(edges: .top))
         // 2026-12-12：显式声明容器圆角 = 实测窗口圆角 17pt，ConcentricRectangle 才能算出 5pt。
         .containerShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
     }
@@ -2500,7 +2524,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 Color.clear.frame(width: SidebarGrid.textGap, height: 1)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(up.displayLabel).font(.system(size: 13, weight: .medium))
-                    HStack(spacing: 10) {
+                    HStack(spacing: 4) {
                         sideTag(T("upstream.tools", up.tools), width: 54)
                         sideTag(up.mode, width: 54)
                     }
@@ -2513,11 +2537,12 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                         .padding(.trailing, 4)
                 }
                 if up.qlen + up.active > 0 {
+                    // 2026-12-13 用户令：pin 旁这个数字原来是胶囊底，看着像未读消息气泡；
+                    // 去掉气泡，只留等宽数字。
                     Text("\(up.qlen + up.active)")
                         .font(.caption2)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        // 2026-12-12 用户令：胶囊不是矩形，保持 Capsule 原形。
-                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 8)
@@ -2636,8 +2661,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .frame(width: width, height: 16)
-            // 2026-12-13 用户令：侧栏行里的信息不要做成气泡样式（看着像聊天消息），
-            // 只保留纯文字，靠列宽与行距对齐。
+            // 2026-12-12 用户令：胶囊不是矩形，保持 Capsule 原形。
+            .background(Color.primary.opacity(0.07), in: Capsule())
     }
 
     private func langButton(_ l: AppLang) -> some View {
@@ -4370,6 +4395,8 @@ struct UpstreamDetail: View {
     /// 改名期间的「点别处」监听：SwiftUI 点不可聚焦区域不会让输入框失焦，
     /// 所以用本地事件监听按命中测试判断这一下是不是落在输入框里。
     @State private var outsideClickMonitor: Any?
+    /// 编辑/保存钮在窗口坐标里的矩形（AppKit 口径，y 向上），供「点别处」监听放行。
+    @State private var toggleFrameInWindow: CGRect = .zero
     @State private var draftName = ""
     @State private var displayNameOverride: String?
     @State private var nameMessage = ""
@@ -4611,6 +4638,7 @@ struct UpstreamDetail: View {
                         .foregroundStyle(editingName ? Color.white : Color.primary)
                         .contentTransition(.symbolEffect(.replace))
                         .frame(width: 36, height: 36)
+                        .background(WindowFrameReporter { toggleFrameInWindow = $0 })
                         .liquidGlassCapsule(
                             tint: editingName ? (controlActiveState == .key ? Brand.blue : Color.gray)
                                               : nil,
@@ -4717,6 +4745,9 @@ struct UpstreamDetail: View {
     private func installOutsideClickMonitor() {
         guard outsideClickMonitor == nil else { return }
         outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { event in
+            // 落在「编辑/保存」钮上的这一下不算「点别处」：否则会先被取消、
+            // 按钮动作再重新进编辑态，表现成「点确认一直确认」。
+            if toggleFrameInWindow.contains(event.locationInWindow) { return event }
             guard let window = event.window,
                   let hit = window.contentView?.hitTest(event.locationInWindow),
                   !Self.isTextControl(hit) else { return event }
