@@ -29,6 +29,17 @@ class ColumnTrackContract(unittest.TestCase):
         self.assertIn("let cols = callColumns(geo.size.width)", SWIFT)
 
 
+class RowGeometryContract(unittest.TestCase):
+    """2026-12-13 审查 F-C11/F-C15：行高必须是事实，AX 翻页的 /26 才成立。"""
+
+    def test_row_height_is_pinned_26(self):
+        self.assertIn(".frame(height: 26)", SWIFT)
+
+    def test_ax_paging_uses_pinned_row_height(self):
+        self.assertIn("Int(geo.size.height / 26)", SWIFT)
+        self.assertIn("Int((callsOffset / 26).rounded())", SWIFT)
+
+
 class FreezeContract(unittest.TestCase):
     def test_three_zone_threshold(self):
         self.assertRegex(SWIFT, r"geo\.visibleRect\.minY <= 8 \? 0")

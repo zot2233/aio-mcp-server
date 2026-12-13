@@ -6,6 +6,7 @@
 - 2026-12-04 交叉审查 R6：断连时给在途请求（已发送、未收到终答）回
   JSON-RPC 错误信封（-32000 connection lost），不再静默丢失等客户端超时。
 """
+import collections
 import json
 import os
 import socket
@@ -18,6 +19,11 @@ HOME = os.path.expanduser("~")
 DEFAULT_SOCK = os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock")
 SOCK = os.environ.get("AIO_MCP_SOCK", DEFAULT_SOCK)
 LABEL = "com.aisandbox.aio-mcp"
+
+# 2026-12-13 审查 M13：id 哨兵。None 表示「通知（无 id）」，
+# ILLEGAL_ID 表示「有 id 但类型非法」——两者都不登记在途表，照常转发。
+NO_ID = object()
+ILLEGAL_ID = object()
 
 
 _last_kick = 0.0
@@ -56,11 +62,27 @@ class Bridge:
         # 2026-12-04 交叉审查 R6：在途请求表（id → 发送时的 socket）。
         # 按连接隔离：旧连接断连只能清理旧请求，不能误杀重连后的新请求。
         self.pending = {}
+        # 2026-12-13 审查 M1：已替这些 id 回过「connection lost」错误信封。
+        # 同一 id 的真实终答若随后从旧连接迟到，禁止再写 stdout——
+        # 否则客户端对同一请求收到两个终态（错误帧 + 终答）。
+        self.failed = collections.OrderedDict()
         # 错误信封与正常响应可能来自不同线程，stdout 必须串行写。
         self.stdout_lock = threading.Lock()
         self.connect(15)
         self.reader = threading.Thread(target=self.read_loop, daemon=True)
         self.reader.start()
+
+    def _mark_failed(self, rid):
+        with self.lock:
+            if not hasattr(self, "failed"):
+                self.failed = collections.OrderedDict()
+            self.failed[rid] = time.time()
+            while len(self.failed) > 512:
+                self.failed.popitem(last=False)
+
+    def _is_failed(self, rid):
+        with self.lock:
+            return rid in getattr(self, "failed", {})
 
     def write_stdout(self, data):
         with self.stdout_lock:
@@ -70,10 +92,17 @@ class Bridge:
     def fail_pending(self, reason, sock, exclude=None):
         """只给指定连接上的在途请求回错误信封；不触碰新连接的请求。"""
         with self.lock:
+            if not hasattr(self, "failed"):
+                self.failed = collections.OrderedDict()
             ids = [rid for rid, conn in self.pending.items()
                    if conn is sock and rid != exclude]
             for rid in ids:
                 self.pending.pop(rid, None)
+                # 2026-12-13 审查 M1：登记为「已回错误帧」，该 id 的真实终答
+                # 若从旧连接迟到，read_loop 会丢弃，避免双终态。
+                self.failed[rid] = time.time()
+            while len(self.failed) > 512:
+                self.failed.popitem(last=False)
         for rid in ids:
             try:
                 err = {"jsonrpc": "2.0", "id": rid,
@@ -125,35 +154,56 @@ class Bridge:
 
     def send_line(self, line):
         # 2026-12-04 交叉审查 R6：解析 id 登记在途表（notification 无 id 不登记）。
-        rid = None
+        # 2026-12-13 审查 M13：只登记 str/int（bool 是 int 子类，显式排除）；
+        # 非法类型不登记、照常转发，由 hub 回 -32600。
+        rid = NO_ID
         try:
             obj = json.loads(line)
             if isinstance(obj, dict) and "id" in obj:
-                rid = obj["id"]
+                v = obj["id"]
+                if isinstance(v, (str, int)) and not isinstance(v, bool):
+                    rid = v
+                else:
+                    rid = ILLEGAL_ID
         except Exception:
             pass
+        track = rid is not NO_ID and rid is not ILLEGAL_ID
         with self.lock:
             s = None
-            for _ in range(2):
+            for attempt in range(2):
                 if self.sock is None:
                     if not self.connect(10):
                         break
                 s = self.sock
                 try:
-                    if rid is not None:
+                    if track:
                         # 必须在 sendall 前登记：极快响应可能让读线程先收到。
                         self.pending[rid] = s
                     s.sendall(line)
                     return True
                 except OSError:
-                    # 当前 id 还要在新连接上重试：先撤销旧连接登记，
-                    # 防止旧读线程在重试前补发 connection lost。
-                    if rid is not None and self.pending.get(rid) is s:
+                    if track:
+                        # 2026-12-13 审查 M15：带 id 的请求投递状态不确定
+                        # （hub 可能已处理），禁止自动重发——重发会产生重复副作用
+                        # （例如同一工具被执行两次）。撤销登记并按断连语义
+                        # 给该 id 回错误信封；通知（无 id）仍可安全重发。
+                        if self.pending.get(rid) is s:
+                            self.pending.pop(rid, None)
+                        self.fail_pending("delivery uncertain", s)
+                        self.close(s)
+                        return False
+                    # 通知可重发：撤销旧连接登记后换新连接重试一次。
+                    self.fail_pending("send failed", s)
+                    self.close(s)
+                except Exception:
+                    # 2026-12-13 审查 L13：TypeError 等异常不得冲穿主循环。
+                    if track and self.pending.get(rid) is s:
                         self.pending.pop(rid, None)
                     self.fail_pending("send failed", s)
                     self.close(s)
+                    return False
         # 所有重试失败：把当前 id 重新挂到最后一条连接，统一回错误信封。
-        if rid is not None and s is not None:
+        if track and s is not None:
             with self.lock:
                 self.pending[rid] = s
         if s is not None:
@@ -198,17 +248,37 @@ class Bridge:
                 line, buf = buf.split(b"\n", 1)
                 # 2026-12-04 交叉审查 R6：终答（含 result/error 的带 id 帧）
                 # 注销在途表；notification 与半行不影响。
+                # 2026-12-13 审查 M1：只有「该 id 属于当前这条连接且尚未回过错
+                # 误框」才允许写 stdout。fail_pending 已替该 id 回过错误信封时，
+                # 迟到的真实终答必须丢弃——客户端对同一请求只能有一个终态。
+                drop = False
                 try:
                     obj = json.loads(line)
                     if isinstance(obj, dict) and "id" in obj and (
                             "result" in obj or "error" in obj):
+                        rid = obj["id"]
                         with self.lock:
-                            # 同一 id 可能在新连接上重试；旧连接的迟到响应
-                            # 不得注销新连接的在途请求。
-                            if self.pending.get(obj["id"]) is s:
-                                self.pending.pop(obj["id"], None)
+                            failed = getattr(self, "failed", {})
+                            if rid in failed:
+                                drop = True
+                                failed.pop(rid, None)
+                            elif self.pending.get(rid) is s:
+                                self.pending.pop(rid, None)
+                            elif self.pending.get(rid) is not None:
+                                # 旧连接的迟到响应：新连接的同 id 请求还在等
+                                # 自己的终答，不得用这条注销或提前完成。
+                                drop = True
                 except Exception:
                     pass
+                if drop:
+                    try:
+                        sys.stderr.write(
+                            f"aio-mcp shim: dropped stale terminal frame "
+                            f"for already-failed id\n")
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+                    continue
                 try:
                     self.write_stdout(line + b"\n")
                 except Exception:

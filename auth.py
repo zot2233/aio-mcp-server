@@ -14,8 +14,10 @@ import json
 import os
 import secrets
 import subprocess
+import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 
 HOME = os.path.expanduser("~")
@@ -187,11 +189,31 @@ class OAuthRecordStore:
                 return json.load(f) or {}
         except FileNotFoundError:
             return {}
-        except Exception:
+        except Exception as e:
             # 状态读取保留旧的空快照行为；写入绝不能把损坏/不可读的旧库覆盖掉。
             if for_write:
                 raise
+            # 2026-12-13 审查 M8：损坏库不再静默当空库。把损坏文件隔离备份并
+            # 记下信息，上层（auth_status）据此向 GUI 报 AUTH_STORE_CORRUPT，
+            # 而不是让所有授权状态突然消失且无人知晓。
+            self.corrupt_info = self._quarantine(e)
             return {}
+
+    def _quarantine(self, exc):
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        dst = f"{self.path}.corrupt-{ts}"
+        try:
+            os.replace(self.path, dst)
+        except Exception:
+            dst = None
+        info = {"code": "AUTH_STORE_CORRUPT", "path": self.path,
+                "backup": dst, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            sys.stderr.write(f"aio-mcp auth: auth store corrupt, backed up to "
+                             f"{dst} ({type(exc).__name__})\n")
+        except Exception:
+            pass
+        return info
 
     def _write(self, data):
         tmp = self.path + ".tmp"
@@ -270,7 +292,10 @@ class OAuthManager:
         verifier, challenge = pkce_pair()
         state = secrets.token_urlsafe(24)
         with self.pending_lock:
-            self.pending[state] = {"verifier": verifier, "cfg": cfg}
+            # 2026-12-13 审查 M6：把 provider 一并记进 pending。finish 以它为准
+            # 保存令牌，防止回调端口/路径复用错位时把令牌写到别的 provider 名下。
+            self.pending[state] = {"verifier": verifier, "cfg": cfg,
+                                   "provider": provider}
         redirect_uri = cfg["redirect_uri"]
         params = {
             "response_type": "code",
@@ -291,6 +316,9 @@ class OAuthManager:
             entry = self.pending.pop(state, None)
         if not entry:
             raise CredentialError("unknown or expired state")
+        # 2026-12-13 审查 M6：以 pending 里登记的 provider 为准。不同 provider
+        # 共用同一个回调端口/路径时，回调闭包里的 provider 可能对不上。
+        owner = entry.get("provider") or provider
         cfg = entry["cfg"]
         data = urllib.parse.urlencode({
             "grant_type": "authorization_code",
@@ -300,8 +328,11 @@ class OAuthManager:
             "code_verifier": entry["verifier"],
         }).encode()
         tok = self._token_request(cfg["token_url"], data, cfg.get("client_secret_ref"))
-        self._save_tokens(provider, cfg, tok)
-        return self.status(provider)
+        # 2026-12-13 审查 M7：换令牌与落库全程持 provider 锁，避免与刷新线程
+        # 并发时旧结果覆盖新令牌。
+        with self._refresh_lock(owner):
+            self._save_tokens(owner, cfg, tok)
+        return self.status(owner)
 
     def refresh(self, provider):
         # 与 access_token 共用同一把 provider 锁（RLock，可嵌套）。
@@ -445,6 +476,27 @@ class OAuthManager:
             raise CredentialError(f"token endpoint failed: {type(e).__name__}")
 
     def _save_tokens(self, provider, cfg, tok):
+        # 2026-12-13 审查 M7：RLock 可重入，refresh/finish 已持锁时不会死锁。
+        with self._refresh_lock(provider):
+            self._save_tokens_locked(provider, cfg, tok)
+        return self.status(provider)
+
+    def _safe_keychain_get(self, account):
+        try:
+            return self.store.keychain_get(self.store.service, account)
+        except Exception:
+            return None
+
+    def _restore_secret(self, account, old_value):
+        try:
+            if old_value is None:
+                self.store.keychain_delete(self.store.service, account)
+            else:
+                self.store.keychain_set(self.store.service, account, old_value)
+        except Exception:
+            pass
+
+    def _save_tokens_locked(self, provider, cfg, tok):
         existing = self.records.get(provider) or {}
         if existing.get("mode") == "static":
             # 2026-12-07：已有手工录入的长期令牌（PAT）时，OAuth 完成不得覆盖它。
@@ -456,17 +508,14 @@ class OAuthManager:
         expires_at = now + float(expires_in) if expires_in else None
         access_account = f"{provider}-access"
         access_ref = self.store.ref_for(access_account)
-        self.store.keychain_set(self.store.service, access_account, tok["access_token"])
+        refresh_account = f"{provider}-refresh"
         refresh_ref = None
-        if tok.get("refresh_token"):
-            refresh_account = f"{provider}-refresh"
+        has_new_refresh = bool(tok.get("refresh_token"))
+        if has_new_refresh:
             refresh_ref = self.store.ref_for(refresh_account)
-            self.store.keychain_set(self.store.service, refresh_account,
-                                    tok["refresh_token"])
         else:
-            rec = self.records.get(provider) or {}
-            refresh_ref = rec.get("refresh_ref")
-        self.records.upsert(provider, {
+            refresh_ref = existing.get("refresh_ref")
+        record = {
             "provider": provider,
             "access_ref": access_ref,
             "refresh_ref": refresh_ref,
@@ -476,4 +525,26 @@ class OAuthManager:
                     ("client_id", "client_secret_ref", "token_url",
                      "authorize_url", "redirect_uri")},
             "updated_at": now,
-        })
+        }
+        # 2026-12-13 审查 M7：钥匙串与记录要么全写成，要么回滚到旧值。
+        # 原实现先写两个钥匙串再 upsert，任一步失败都会留下「记录指向旧值、
+        # 钥匙串已是新值」或反过来的半套状态。
+        old_access = self._safe_keychain_get(access_account)
+        old_refresh = self._safe_keychain_get(refresh_account) if has_new_refresh else None
+        wrote_access = False
+        wrote_refresh = False
+        try:
+            self.store.keychain_set(self.store.service, access_account,
+                                    tok["access_token"])
+            wrote_access = True
+            if has_new_refresh:
+                self.store.keychain_set(self.store.service, refresh_account,
+                                        tok["refresh_token"])
+                wrote_refresh = True
+            self.records.upsert(provider, record)
+        except Exception as e:
+            if wrote_access:
+                self._restore_secret(access_account, old_access)
+            if wrote_refresh:
+                self._restore_secret(refresh_account, old_refresh)
+            raise CredentialError(f"令牌保存失败：{type(e).__name__}: {e}")

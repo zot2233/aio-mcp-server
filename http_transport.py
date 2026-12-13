@@ -4,12 +4,15 @@
 鉴权：Bearer token；缺失或错误返回 401 并带 WWW-Authenticate 挑战。
 令牌通过回调按请求解析，不缓存。
 """
+import collections
 import hmac
 import json
 import queue
 import socket
+import struct
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -18,6 +21,138 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class AuthError(Exception):
     pass
+
+
+# 2026-13-13 审查 M3：请求体/会话的上限常量。HTTP 面当前 enabled=false，
+# 但上限必须随启用一起生效。
+MAX_BODY_BYTES = 16 * 1024 * 1024
+MAX_SSE_SESSIONS = 64
+SSE_SESSION_TTL = 3600
+SSE_QUEUE_MAX = 256
+READ_TIMEOUT = 120
+# 2026-12-13 审查 M5：上游 SSE 读空闲阈值（秒）。建连仍 30s，读侧放宽到 10 分钟。
+SSE_IDLE_TIMEOUT = 600
+
+
+class BodyTooLarge(Exception):
+    def __init__(self, size):
+        self.size = size
+        super().__init__(f"body too large: {size}")
+
+
+def set_send_timeout(sock, seconds):
+    """只设发送超时，不影响读：慢客户端写满内核缓冲后写调用会超时抛错。
+
+    H1 修复配套：若不设超时，写线程可能永久阻塞在内核 send 上，
+    连接再也关不掉。SO_SNDTIMEO 在 macOS/Linux 的 timeval 都是两个 long。
+    """
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO,
+                        struct.pack("ll", int(max(0, seconds)), 0))
+    except Exception:
+        pass
+
+
+class Outbox:
+    """有界发送队列 + 独立写线程（2026-12-13 审查 H1）。
+
+    背景：进度通知由调度线程回调直接 f.write+flush 到下游连接。客户端不读流时
+    写调用会阻塞在内核，把整个调度器卡死。现在任何线程只做入队：
+
+    - 进度帧（带 method）队列满即丢弃并计数——丢进度不影响终答与业务。
+    - 终答帧（带 id 的 result/error）带超时阻塞入队；仍满则返回 False，
+      调用方据此关连接（对端早已不读，连接不可再用）。
+    - 写线程异常或写超时 → 关闭自身并回调 on_close 打断读线程。
+    """
+
+    def __init__(self, writer, name="", maxsize=256, on_close=None):
+        self._writer = writer
+        self._name = name
+        self._queue = collections.deque()
+        self._cv = threading.Condition()
+        self._closed = False
+        self._dropped = 0
+        self.maxsize = max(8, int(maxsize))
+        self._on_close = on_close
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name=f"outbox-{name or 'conn'}")
+        self._thread.start()
+
+    @property
+    def dropped(self):
+        return self._dropped
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def put(self, obj, block=False, timeout=5.0):
+        with self._cv:
+            if self._closed:
+                return False
+            if len(self._queue) >= self.maxsize:
+                if not block:
+                    self._dropped += 1
+                    return False
+                deadline = time.time() + max(0.0, timeout)
+                while (len(self._queue) >= self.maxsize and not self._closed
+                       and time.time() < deadline):
+                    self._cv.wait(min(0.25, max(0.0, deadline - time.time())))
+                if self._closed or len(self._queue) >= self.maxsize:
+                    self._dropped += 1
+                    return False
+            self._queue.append(obj)
+            self._cv.notify_all()
+            return True
+
+    def _run(self):
+        while True:
+            with self._cv:
+                while not self._queue and not self._closed:
+                    self._cv.wait()
+                if self._closed and not self._queue:
+                    return
+                item = self._queue.popleft()
+                self._cv.notify_all()
+            try:
+                self._writer(item)
+            except Exception:
+                self._shutdown()
+                return
+
+    def _shutdown(self):
+        with self._cv:
+            already = self._closed
+            self._closed = True
+            self._queue.clear()
+            self._cv.notify_all()
+        if already:
+            return
+        cb = self._on_close
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def close(self):
+        """主动关闭：清队列停写线程。连接由调用方负责关，不触发 on_close。"""
+        with self._cv:
+            self._closed = True
+            self._queue.clear()
+            self._cv.notify_all()
+
+    def wait_empty(self, timeout=5.0):
+        """等写线程把队列排空（有界等待）。终答入队后调用方靠它保证发出。"""
+        deadline = time.time() + max(0.0, timeout)
+        with self._cv:
+            while self._queue and not self._closed and time.time() < deadline:
+                self._cv.wait(min(0.25, max(0.0, deadline - time.time())))
+        return not self._queue
+
+    @staticmethod
+    def is_progress(obj):
+        return isinstance(obj, dict) and bool(obj.get("method"))
 
 
 def _challenge(handler, message="unauthorized"):
@@ -60,12 +195,16 @@ class _Handler(BaseHTTPRequestHandler):
         # 2026-12-04 交叉审查 R2：int() 原在 try 外，畸形 Content-Length
         # （如 "abc"）抛未捕获 ValueError 断掉该连接。现纳入容错，
         # 非法一律按解析失败回 -32700，连接保持可用。
+        # 2026-12-13 审查 M3：补体积上限——原实现按 Content-Length 全量
+        # read(into memory)，超大/畸形值可直接打爆内存。
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
             return None
         if n <= 0:
             return None
+        if n > MAX_BODY_BYTES:
+            raise BodyTooLarge(n)
         try:
             return json.loads(self.rfile.read(n).decode("utf-8"))
         except Exception:
@@ -88,7 +227,20 @@ class _Handler(BaseHTTPRequestHandler):
         if not _check_bearer(self, self.hub.http_token_provider):
             _challenge(self)
             return
-        req = self._read_json()
+        # 2026-12-13 审查 M3：读请求体设超时，慢速/悬挂上传不得永久占线程。
+        try:
+            self.connection.settimeout(READ_TIMEOUT)
+        except Exception:
+            pass
+        try:
+            req = self._read_json()
+        except BodyTooLarge as e:
+            self._json({"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32600,
+                                  "message": f"request body too large (> {MAX_BODY_BYTES} bytes)"}},
+                      413)
+            self.close_connection = True
+            return
         if req is None:
             self._json({"jsonrpc": "2.0", "id": None,
                         "error": {"code": -32700, "message": "parse error"}}, 400)
@@ -100,15 +252,33 @@ class _Handler(BaseHTTPRequestHandler):
             if not sess:
                 self._json({"error": "unknown session"}, 404)
                 return
-            sess["queue"].put(req)
+            # 2026-12-13 审查 M3：会话队列加体积上限。原为无界 Queue，
+            # 一个不发/慢读的 SSE 客户端能把中枢内存拖爆。
+            try:
+                sess["queue"].put_nowait(req)
+            except queue.Full:
+                self.hub.sse_sessions.pop(sid, None)
+                try:
+                    sess["queue"].put_nowait(None)
+                except Exception:
+                    pass
+                self._json({"jsonrpc": "2.0", "id": None,
+                            "error": {"code": -32603,
+                                      "message": "session queue overloaded"}}, 429)
+                return
             self.send_response(202)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
         # 每个 HTTP 请求独立上下文：initialize 上报的 clientInfo 不跨请求串号。
         # 共享 Bearer 只证明持有令牌，不能把自报名称升级为认证身份。
+        # 2026-12-13 审查 L10：connection_id 按 Mcp-Session-Id 固定——同一 MCP
+        # 会话的并发请求要共享它，下游 notifications/cancelled 才能按会话限定；
+        # 裸 POST（无会话头）保持每请求唯一，取消仍走显式全局语义。
+        sess_hdr = self.headers.get("Mcp-Session-Id") or ""
         conn_ctx = {"client_name": "unknown", "client_version": "",
-                    "connection_id": "http-" + uuid.uuid4().hex,
+                    "connection_id": "http-" + (sess_hdr or uuid.uuid4().hex),
+                    "session_id": sess_hdr or None,
                     "transport": "http"}
         try:
             resp = None
@@ -126,18 +296,21 @@ class _Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                write_lock = threading.Lock()
+                # 2026-12-13 审查 H1：进度帧由调度线程回调，禁止直接写 socket。
+                set_send_timeout(self.connection, 10)
 
-                def write_event(obj):
+                def _write_event(obj):
                     data = json.dumps(obj, ensure_ascii=False)
-                    with write_lock:
-                        self.wfile.write(f"event: message\ndata: {data}\n\n".encode())
-                        self.wfile.flush()
+                    self.wfile.write(
+                        f"event: message\ndata: {data}\n\n".encode())
+                    self.wfile.flush()
 
-                resp = self.hub.dispatch_sync(req, on_notification=write_event,
-                                              conn_ctx=conn_ctx)
+                events = Outbox(_write_event, name="post-sse", maxsize=256)
+                resp = self.hub.dispatch_sync(
+                    req, on_notification=events.put, conn_ctx=conn_ctx)
                 if resp is not None:
-                    write_event(resp)
+                    events.put(resp, block=True, timeout=5.0)
+                events.wait_empty(timeout=5.0)
                 self.close_connection = True
                 return
             resp = self.hub.dispatch_sync(req, conn_ctx=conn_ctx)
@@ -162,9 +335,25 @@ class _Handler(BaseHTTPRequestHandler):
             _challenge(self)
             return
         sid = uuid.uuid4().hex
-        q = queue.Queue()
+        # 2026-12-13 审查 M3：会话数上限 + 过期清理。原实现 sse_sessions
+        # 无上限、队列无界，废弃会话永久累积。
+        now = time.time()
+        for k, v in list(self.hub.sse_sessions.items()):
+            if now - v.get("created", now) > SSE_SESSION_TTL:
+                self.hub.sse_sessions.pop(k, None)
+                try:
+                    v["queue"].put_nowait(None)
+                except Exception:
+                    pass
+        if len(self.hub.sse_sessions) >= MAX_SSE_SESSIONS:
+            self._json({"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32603,
+                                  "message": "too many SSE sessions"}}, 503)
+            return
+        q = queue.Queue(maxsize=SSE_QUEUE_MAX)
         conn_ctx = {"client_name": "unknown", "client_version": "",
-                    "connection_id": "sse-" + sid, "transport": "http"}
+                    "connection_id": "sse-" + sid, "session_id": sid,
+                    "transport": "http"}
         self.hub.sse_sessions[sid] = {"queue": q, "created": time.time(),
                                       "conn_ctx": conn_ctx}
         self.send_response(200)
@@ -173,23 +362,31 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "keep-alive")
         self.end_headers()
         # 2026-12-04：SSE 流的写必须串行化。
-        # 进度通知由调度线程回调（Job.notify_update → on_notification），与本 SSE 线程
-        # 并发写同一个 wfile；不加锁会交错出坏帧（data 被截断/粘包）。
-        # 新版 close-delimited SSE 分支已有 write_lock，旧 SSE 分支此前漏了。
-        sse_lock = threading.Lock()
+        # 2026-12-13 审查 H1：串行化的实现改走 Outbox——进度帧由调度线程回调，
+        # 只入队不写 socket；写线程独立负责阻塞 I/O，慢客户端不再卡调度器。
+        set_send_timeout(self.connection, 10)
 
-        def write_raw(chunk):
-            with sse_lock:
-                self.wfile.write(chunk)
-                self.wfile.flush()
+        def _write_chunk(chunk):
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+        sse_box = Outbox(_write_chunk, name="sse-get", maxsize=256)
+
+        def write_raw(chunk, block=False, timeout=0.0):
+            sse_box.put(chunk, block=block, timeout=timeout)
 
         def write_message(obj):
             data = json.dumps(obj, ensure_ascii=False)
-            write_raw(f"event: message\ndata: {data}\n\n".encode())
+            chunk = f"event: message\ndata: {data}\n\n".encode()
+            # 终答（带 id 的 result/error）必须送达；进度/通知帧可丢。
+            is_terminal = not Outbox.is_progress(obj) and isinstance(obj, dict) \
+                and ("result" in obj or "error" in obj)
+            sse_box.put(chunk, block=is_terminal, timeout=5.0)
 
         try:
             write_raw(
-                f"event: endpoint\ndata: /messages?sessionId={sid}\n\n".encode())
+                f"event: endpoint\ndata: /messages?sessionId={sid}\n\n".encode(),
+                block=True, timeout=5.0)
             while not self.hub.http_stopping:
                 try:
                     req = q.get(timeout=15)
@@ -206,6 +403,8 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         finally:
+            sse_box.wait_empty(timeout=3.0)
+            sse_box.close()
             self.hub.sse_sessions.pop(sid, None)
             unregister = getattr(self.hub, "_unregister_active_client", None)
             if unregister is not None:
@@ -284,6 +483,7 @@ class HttpUpstreamRpc:
         self.stream_lock = threading.Lock()
         self.stream_gen = 0
         self.stream_resp = None
+        self.last_event_ts = 0.0
         self.stopping = False
         self.ready = False
         self.last_error = None
@@ -304,6 +504,11 @@ class HttpUpstreamRpc:
             t = self.stream_thread
             if t is None or not t.is_alive():
                 return False
+            # 2026-12-13 审查 M5：读流线程活着但很久没有收到任何帧，
+            # 也按不可用处理（连接可能半死：TCP 未断但服务端不再发事件）。
+            ts = getattr(self, "last_event_ts", 0) or 0
+            if ts and time.time() - ts > SSE_IDLE_TIMEOUT * 3:
+                return False
         return bool(self.ready)
 
     def _auth_headers(self):
@@ -318,12 +523,14 @@ class HttpUpstreamRpc:
         return h
 
     def start(self):
+        # 2026-12-13 审查 M4：每次启动清旧会话标识。上一次运行留下的
+        # session_id/endpoint 都已失效，带上去会让所有请求被判 404 或
+        # 打到旧端点。
+        self.session_id = None
+        self.endpoint = None
         if self.mode == "sse":
             self._start_sse_stream()
-        self._rpc("initialize", {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "aio-mcp", "version": "0.1.0"}})
-        self._notify("notifications/initialized", {})
+        self._handshake(self.timeout)
         self.tools = self._rpc("tools/list", {}).get("result", {}).get("tools", [])
         self.ready = True
         return self.tools
@@ -338,11 +545,21 @@ class HttpUpstreamRpc:
         headers = {"Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream"}
         headers.update(self._auth_headers())
-        if self.session_id:
+        # 2026-12-13 审查 M4：initialize 必须强制不带会话头——旧 session_id
+        # 若已失效（服务端重启/会话过期），带上去连 initialize 都会被判 404。
+        is_initialize = (isinstance(payload, dict)
+                         and payload.get("method") == "initialize")
+        if self.session_id and not is_initialize:
             headers["Mcp-Session-Id"] = self.session_id
         req = urllib.request.Request(self.url if self.mode != "sse" else self.endpoint,
                                      data=data, headers=headers, method="POST")
         return urllib.request.urlopen(req, timeout=timeout)
+
+    def _handshake(self, timeout):
+        self._rpc("initialize", {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "aio-mcp", "version": "0.1.0"}})
+        self._notify("notifications/initialized", {})
 
     def _rpc(self, method, params, timeout=None):
         timeout = timeout or self.timeout
@@ -359,16 +576,48 @@ class HttpUpstreamRpc:
             finally:
                 self._unregister(rid)
         else:
-            resp = self._post(payload, timeout)
-            self.session_id = resp.headers.get("Mcp-Session-Id") or self.session_id
-            ctype = resp.headers.get("Content-Type", "")
-            if "text/event-stream" in ctype:
-                msg = self._read_sse_for_id(resp, rid, timeout)
-            else:
-                msg = json.loads(resp.read().decode())
+            try:
+                msg = self._rpc_streamable(payload, rid, timeout)
+            except urllib.error.HTTPError as e:
+                # 2026-12-13 审查 M4：会话过期（404/409 unknown session）时
+                # 清掉旧 session_id，重放一次 initialize，再重试本请求一次。
+                if e.code in (404, 409) and method != "initialize":
+                    self.session_id = None
+                    self.endpoint = None
+                    self._handshake(timeout)
+                    rid = self._new_id()
+                    payload["id"] = rid
+                    msg = self._rpc_streamable(payload, rid, timeout)
+                else:
+                    raise HttpUpstreamError(f"{method} HTTP {e.code}")
         if "error" in msg:
             raise HttpUpstreamError(f"{method} error: {msg['error']}")
         return msg
+
+    def _rpc_streamable(self, payload, rid, timeout):
+        resp = self._post(payload, timeout)
+        # 2026-12-13 审查 M4：只有响应真的带会话头才更新；旧头不沿用。
+        sid = resp.headers.get("Mcp-Session-Id")
+        if sid:
+            self.session_id = sid
+        ctype = resp.headers.get("Content-Type", "")
+        if "text/event-stream" in ctype:
+            return self._read_sse_for_id(resp, rid, timeout)
+        # 2026-12-13 审查 L11：非 SSE 响应先看状态码与 Content-Type。
+        # 原实现直接 json.loads(resp.read())：202/204 空体与 HTML 错误页
+        # 都会抛 JSONDecodeError，把服务端语义错误伪装成解析错。
+        status = getattr(resp, "status", 200)
+        body = resp.read()
+        if status in (202, 204) or not body.strip():
+            return {"jsonrpc": "2.0", "id": rid, "result": {}}
+        if "json" not in ctype.lower():
+            raise HttpUpstreamError(
+                f"bad response status={status} content-type={ctype}")
+        try:
+            return json.loads(body.decode("utf-8"))
+        except Exception:
+            raise HttpUpstreamError(
+                f"bad response status={status} content-type={ctype}")
 
     def _notify(self, method, params):
         payload = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -392,12 +641,21 @@ class HttpUpstreamRpc:
         headers.update(self._auth_headers())
         req = urllib.request.Request(self.url, headers=headers, method="GET")
         resp = urllib.request.urlopen(req, timeout=30)
+        # 2026-12-13 审查 M5：建连超时 30s 与读空闲超时分开。urllib 的 timeout
+        # 会落到 socket 上，30s 内没有新帧（健康 SSE 常常几十秒无事件）就被判死，
+        # watchdog 会把完全健康的上游反复重启。读侧改用长空闲阈值。
+        try:
+            sock = resp.fp.raw._sock
+            sock.settimeout(SSE_IDLE_TIMEOUT)
+        except Exception:
+            pass
         with self.stream_lock:
             self.stream_gen += 1
             gen = self.stream_gen
             old = self.stream_resp
             self.stream_resp = resp
             self.endpoint = None
+            self.last_event_ts = time.time()
         # 旧读流可能还阻塞在 read 上；关掉它的 response 让其退出。
         if old is not None:
             try:
@@ -408,10 +666,23 @@ class HttpUpstreamRpc:
         def loop():
             event = None
             data_lines = []
+            idle_misses = 0
             try:
-                for raw in resp:
+                while True:
+                    try:
+                        raw = resp.readline()
+                    except socket.timeout:
+                        # 空闲超时不等于断流：连续 3 次（约 30 分钟）无数据才放弃。
+                        idle_misses += 1
+                        if idle_misses >= 3:
+                            raise
+                        continue
+                    if not raw:
+                        break
+                    idle_misses = 0
                     if self.stopping:
                         return
+                    self.last_event_ts = time.time()
                     line = raw.decode("utf-8", "replace").rstrip("\r\n")
                     if line.startswith("event:"):
                         event = line[6:].strip()
@@ -457,6 +728,16 @@ class HttpUpstreamRpc:
         while time.time() < deadline and not self.endpoint:
             time.sleep(0.05)
         if not self.endpoint:
+            # 2026-12-13 审查 L12：建连失败必须把已建立的 SSR 流回收干净，
+            # 原实现抛错时 resp 未关闭、读线程还活着、stream_resp 悬空。
+            with self.stream_lock:
+                if self.stream_gen == gen:
+                    self.stream_gen += 1
+                    self.stream_resp = None
+            try:
+                resp.close()
+            except Exception:
+                pass
             raise HttpUpstreamError("sse endpoint not received")
 
     def _read_sse_for_id(self, resp, rid, timeout):
@@ -490,6 +771,10 @@ class HttpUpstreamRpc:
 
     def stop(self):
         self.stopping = True
+        # 2026-12-13 审查 M4：停机即清会话标识与就绪位，下次启动从干净状态握手。
+        self.session_id = None
+        self.endpoint = None
+        self.ready = False
         # 作废旧读流代次并关闭 response：只置 stopping 不够，
         # resume() 会在旧线程退出前把它清回 False。
         with self.stream_lock:

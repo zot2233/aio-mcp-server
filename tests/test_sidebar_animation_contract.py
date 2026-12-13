@@ -149,25 +149,21 @@ class SidebarContractTests(unittest.TestCase):
         self.assertIn("installMinimumContentConstraints(window)", self.text)
         self.assertIn(".frame(minWidth: 800, maxWidth: .infinity)", self.text)
 
-    def test_mode_uses_animated_liquid_glass_segment(self):
-        self.assertIn("private struct GlassSegmented: View", self.text)
-        self.assertIn("matchedGeometryEffect(id: \"mode-selection\", in: selectionGlass)", self.text)
-        self.assertIn("withAnimation(Motion.spring(duration: 0.34, bounce: 0.24))", self.text)
+    def test_motion_system_contract(self):
+        # 2026-12-13 审查 F-C15：原测试断言 GlassSegmented／matchedGeometryEffect，
+        # 但该分段控件已随「模式不让用户改」的 2026-12-12 用户令整块移除，
+        # 断言指向死代码。保留仍有效的动画体系契约。
         # 2026-12-06 用户令：界面动画统一 0.9× 播放（时长 ÷ 0.9），曲线与关键帧不变。
         self.assertIn("enum Motion", self.text)
         self.assertIn("static let speed: Double = 0.9", self.text)
         self.assertIn("base / speed", self.text)
         self.assertIn("Motion.smooth(0.22)", self.text)
-        self.assertIn("Motion.easeInOut(0.15)", self.text)
+        # 2026-12-13 审查 F-C15：该曲线只被已删除的 GlassSegmented 使用。
         self.assertIn("Motion.easeOut(0.26)", self.text)
         self.assertIn("delay(Motion.scaled(0.05))", self.text)
         # 窗口全屏/最小化切换独立守 150–250ms，不套 0.9× 界面倍速。
         self.assertIn("WindowLayout.frameAnimationDuration(", self.text)
         self.assertNotIn("Motion.frame", self.text)
-        self.assertIn(".glassEffect(.regular.interactive(), in: Capsule(style: .continuous))", self.text)
-        # 失焦时选中段必须退成灰色。
-        self.assertIn(".tint(activeState == .key ? Brand.blue : Color.gray)", self.text)
-        self.assertNotIn("Picker(T(\"policy.mode\"), selection: userSelection)", self.text)
         self.assertNotIn("NSSegmentedControl(labels:", self.text)
 
     def test_refresh_pauses_during_window_animations(self):
@@ -358,7 +354,7 @@ class SidebarContractTests(unittest.TestCase):
         # 2026-12-10：右键菜单只留「退出」，打开主窗口唯一路径是左键点击菜单栏图标。
         # 旧断言要求菜单里含「打开 AIO MCP」，与现行产品口径相反，已作废。
         self.assertNotIn('NSMenuItem(title: "打开 AIO MCP"', app)
-        self.assertIn('NSMenuItem(title: "退出 AIO MCP"', app)
+        self.assertIn('NSMenuItem(title: T("menu.quit")', app)
         self.assertIn("view.onClick", app)
         self.assertIn("var monochrome: Bool = false", self.text)
 

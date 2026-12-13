@@ -168,8 +168,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func configureWindow(_ w: NSWindow) {
         // AX 自动化按窗口标题定位：标题栏视觉隐藏，但 AX 标题必须非空。
         if w.title.isEmpty { w.title = appDisplayName }
-        if w.frame.height > 1000 || w.frame.width > 1600 {
-            w.setContentSize(NSSize(width: 1100, height: 820))
+        // 2026-12-13 审查 C13：按屏幕可用区域计算内容尺寸。原实现只在
+        // 「高>1000 或 宽>1600」时缩到 1100×820——小屏上 820 高仍可能超出
+        // 可见区，窗口底部出屏。改为用 WindowLayout.contentSize 统一裁决。
+        let visible = (w.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+        let chrome = max(0, w.frame.height - w.contentLayoutRect.height)
+        let maxContent = CGSize(width: max(0, visible.width - 40),
+                                height: max(0, visible.height - chrome - 40))
+        let target = WindowLayout.contentSize(
+            preferred: WindowLayout.minimumContentSize, maximum: maxContent)
+        if abs(w.contentLayoutRect.width - target.width) > 1
+            || abs(w.contentLayoutRect.height - target.height) > 1 {
+            w.setContentSize(NSSize(width: target.width, height: target.height))
             w.center()
         }
         // 2026-12-12 用户令：窗口改回非不透明 + 清空底色，侧栏才能取到系统侧栏材质
@@ -312,7 +322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.onRightClick = { [weak self] in self?.showStatusMenu() }
         item.view = view
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "退出 AIO MCP", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: T("menu.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
         statusMenu = menu
         statusItem = item
     }
@@ -362,8 +372,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 正常 SwiftUI WindowGroup 已建窗时不重复创建；关窗后仍复用同一实例。
         // 菜单栏状态项自身也有窗口（每块屏一个），不能用 windows.isEmpty 判空。
         if let existing = existingMainWindow() { return existing }
+        // 2026-12-13 审查 C13：同样按屏幕可用区域取尺寸，小屏不出屏。
+        let visible = NSScreen.main?.visibleFrame ?? .zero
+        let target = WindowLayout.contentSize(
+            preferred: WindowLayout.minimumContentSize,
+            maximum: CGSize(width: max(0, visible.width - 40),
+                            height: max(0, visible.height - 80)))
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 820),
+            contentRect: NSRect(x: 0, y: 0, width: target.width, height: target.height),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         win.title = appDisplayName

@@ -462,17 +462,28 @@ class OAuthKillSwitchDefectTest(unittest.TestCase):
 
 
 class _BlockingSSE:
-    """读到给定行后阻塞，模拟旧 SSE 读流尚未收到 EOF。"""
+    """读到给定行后阻塞，模拟旧 SSE 读流尚未收到 EOF。
+
+    2026-12-13 审查 M5 后读流改用 readline()（要能捕获 socket.timeout 区分
+    空闲与断流），本桩同步提供 readline 语义：先吐三行，随后阻塞在 hold 上，
+    hold 置位后回 EOF。
+    """
 
     def __init__(self):
         self.hold = threading.Event()
         self.closed = False
+        self._lines = [b"event: endpoint\n", b"data: /messages\n", b"\n"]
 
     def __iter__(self):
-        yield b"event: endpoint\n"
-        yield b"data: /messages\n"
-        yield b"\n"
+        for line in self._lines:
+            yield line
         self.hold.wait(10)
+
+    def readline(self):
+        if self._lines:
+            return self._lines.pop(0)
+        self.hold.wait(10)
+        return b""
 
     def close(self):
         self.closed = True

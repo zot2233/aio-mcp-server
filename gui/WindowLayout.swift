@@ -11,10 +11,6 @@ enum WindowLayout {
     /// 首页与上游详情页共用的区块纵向节奏（标题卡 → 统计板 → 内容卡）。
     /// 两页曾各写 10 / 16，同一窗口下节奏不一致；统一取 12，与页面水平 12pt 边距同值。
     static let sectionSpacing: CGFloat = 12
-    /// 导航按钮已移入侧栏。负偏移用于抵消 NavigationStack 隐藏 toolbar 后
-    /// 仍保留的顶部布局间距，让详情卡片顶边与侧栏首行对齐。
-    static let minimumDetailTopInset: CGFloat = -18
-
     /// 2026-12-12 用户令：内容不再压进窗口圆角区。实测「备忘录」窗口 1280×846pt，
     /// 其内容从窗口顶 92pt 才开始（上面是工具栏区），窗口 17pt 圆角完全落在工具栏区里。
     /// 这里取 safeAreaTop - 18（safeAreaTop 实测 64 → 顶距 46pt），与侧栏首行同高。

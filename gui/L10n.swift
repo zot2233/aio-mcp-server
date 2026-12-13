@@ -145,6 +145,12 @@ enum L10n {
             "copy.summary": "复制摘要", "copy.summary_help": "复制上游摘要",
             "detail.missing": "无法打开上游：%@",
             "detail.missing_hint": "该上游不在当前状态列表里，请刷新后重试。",
+            "menu.quit": "退出 AIO MCP",
+            "delete.title": "删除 MCP 条目？", "delete.confirm": "删除",
+            "delete.body": "将从在役 upstreams.json 移除「%@」。原文件会先备份到 ~/.Trash，中枢重载后该上游不再启动。",
+            "delete.done": "已删除 %@；备份：%@", "delete.failed": "删除失败：%@",
+            "error.config_invalid": "配置结构不符合预期", "error.config_missing": "未找到条目 %@",
+            "a11y.pin": "置顶", "a11y.unpin": "取消置顶", "a11y.delete": "删除 MCP 条目",
         ],
         .en: [
             "lang.zh": "中文", "lang.en": "English", "language": "Language",
@@ -275,6 +281,12 @@ enum L10n {
             "copy.fulltext": "Copy full text", "label_colon": ": ",
             "detail.missing": "Cannot open upstream: %@",
             "detail.missing_hint": "This upstream is not in the current status list. Refresh and try again.",
+            "menu.quit": "Quit AIO MCP",
+            "delete.title": "Delete MCP entry?", "delete.confirm": "Delete",
+            "delete.body": "This removes \"%@\" from the active upstreams.json. The file is backed up to ~/.Trash first; the upstream will not start after the hub reloads.",
+            "delete.done": "Deleted %@; backup: %@", "delete.failed": "Delete failed: %@",
+            "error.config_invalid": "Unexpected config structure", "error.config_missing": "Entry %@ not found",
+            "a11y.pin": "Pin", "a11y.unpin": "Unpin", "a11y.delete": "Delete MCP entry",
         ],
     ]
 }

@@ -32,7 +32,8 @@ class DetailHeaderLayoutContractTest(unittest.TestCase):
         # 顺序：标题 → 控件 → 开关
         # 2026-12-12 用户令：授权标签整块移除，右侧重复状态灯也去掉（只留侧栏那颗）。
         self.assertNotIn("if let oauth", block)
-        self.assertIn("EmptyView()", block)
+        # 2026-12-13 审查：右侧重复状态灯已整块删除（不再靠 EmptyView 占位）。
+        self.assertNotIn("EmptyView()", block)
         self.assertLess(policy, toggle)
         self.assertNotIn("VStack(alignment: .leading, spacing: 8)", block)
         # 四个控件确实存在且带原判定（读写路径不变）。
@@ -53,25 +54,13 @@ class DetailHeaderLayoutContractTest(unittest.TestCase):
         self.assertIn('unit: "s"', src)
         for gone in ('unit: "个"', 'unit: "级"'):
             self.assertNotIn(gone, src)
-        # 宽度收窄到 116，高度保持原胶囊形状 46。
-        self.assertIn("private let policyFieldWidth: CGFloat = 116", src)
+        # 2026-12-13 审查 F-C2/F-C15：外框宽度按语言取值（中文 124 / 英文 140），
+        # 不再钉死 116——EN 的「Timeout:」51.2pt 在 116pt 外框里会被压到 0.7 缩放。
+        self.assertIn("L10n.current == .en ? 140 : 124", src)
+        self.assertNotIn("private let policyFieldWidth: CGFloat = 116", src)
         self.assertIn(".frame(width: fixedWidth, height: 46)", src)
         # 外框只由 fixedWidth 决定。
 
-
-    def test_segmented_hit_test_uses_real_geometry_and_no_double_animation(self):
-        """分段拖动命中必须扣掉内距与段间距；拖动期间不得叠第二层动画。"""
-        src = (ROOT / "gui" / "AIOMCPManager.swift").read_text(encoding="utf-8")
-        start = src.index("private struct GlassSegmented")
-        end = src.index("private struct GlassNumberField", start)
-        body = src[start:end]
-        # 段宽 = (轨道宽 - 2×内距 - (段数-1)×间距) / 段数
-        self.assertIn("let inner = max(1, trackWidth - inset * 2 - gap * (count - 1))", body)
-        self.assertIn("Int((x + gap / 2) / (segW + gap))", body)
-        self.assertNotIn("Int(value.location.x / segW)", body)
-        # 拖动期间关动画（body 上已有一条 .animation(value: selection)）
-        self.assertIn("t.disablesAnimations = true", body)
-        self.assertNotIn("withAnimation(Motion.smooth(0.14)) { selection = tags[idx] }", body)
 
     def test_title_has_max_width(self):
         self.assertIn("private let detailTitleMaxWidth: CGFloat = 320", SRC)
