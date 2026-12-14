@@ -190,6 +190,36 @@ Close the GUI at any time; the launchd service keeps running. `AIO_MCP_SOCK` ove
 - `kill -9` on the launchd service: process respawned and the tool list returned to the full count.
 - GUI: the built macOS 27 window rendered the glass panels, all 8 upstreams with live status, the selected upstream's 25 tools and its queue controls; toggling a tool, editing its concurrency limit and stepping a priority were each verified to write back to the running server (`admin/set_tool_enabled`, `admin/set_tool_limit`, `admin/set_queue`).
 
+## Configuration paths and environment variables
+
+Every path value in the shipped configuration is a placeholder you are expected to adjust for your
+machine. They are expanded at read time, so `~` and `$VAR` both work:
+
+- `upstreams.json` → `settings.log_dir`, and every upstream `command` / `args` entry
+- `process_tools.json` → every tool's `executablePath`
+- `clients.json` → each client's `path` (`~`-relative)
+
+The defaults assume Homebrew under `/opt/homebrew` and self-installed CLIs under `~/.local/bin`,
+`~/.local/node/bin` and `~/.zcode/preinstalled-tools`. If a binary lives elsewhere, point
+`executablePath` at it — no code change is required. `upstreams.json` ships the upstreams that
+were in use when this repo was published; delete the ones you do not run, or set `enabled: false`.
+
+Optional environment variables:
+
+```
+AIO_MCP_SOCK             downstream Unix socket path (shim and GUI)
+AIO_MCP_TOKEN            ephemeral HTTP bearer token, used with token_ref: env:AIO_MCP_TOKEN
+AIO_MCP_HTTP_TOKEN_REF   override the credential ref for the HTTP transport token
+AIO_MCP_LOG_DIR          log directory for the acceptance harness (accept.py) and the GUI
+AIO_SHIM_PATH            shim.py used by the acceptance harness
+AIO_SERVER_PATH          server.py used by the acceptance harness
+KIMI_CU_APP_RUNTIME      KimiCU app runtime directory (vendor/kimi_cu_mcp_wrapper.py)
+KIMI_CU_MCP_BINARY       KimiCU MCP binary (vendor/kimi_cu_mcp_wrapper.py)
+```
+
+No credential is ever stored in these files: `upstreams.json` only carries refs such as
+`keychain://aio-mcp/http-token` or `env:AIO_MCP_TOKEN`, and the value is resolved on every call.
+
 ## Layout
 
 - `server.py` — hub daemon, queue scheduler, tool aggregation, admin RPC.

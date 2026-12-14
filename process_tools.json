@@ -1,5 +1,5 @@
 {
-  "source": "/Users/pcrzot/Library/Application Support/MacRemote/tools.json",
+  "source": "$HOME/Library/Application Support/MacRemote/tools.json",
   "extracted_at": "2026-12-02T00:17:08",
   "count": 39,
   "tools": [
@@ -119,7 +119,7 @@
       "id": "uv_run",
       "name": "UV CLI",
       "summary": "Run uv by passing argv directly for Python package and project workflows.",
-      "executablePath": "/Users/pcrzot/.local/bin/uv",
+      "executablePath": "$HOME/.local/bin/uv",
       "argumentPattern": [
         "{args}"
       ],
@@ -147,7 +147,7 @@
       "id": "uvx_run",
       "name": "UVX CLI",
       "summary": "Run uvx by passing argv directly for Python tool execution.",
-      "executablePath": "/Users/pcrzot/.local/bin/uvx",
+      "executablePath": "$HOME/.local/bin/uvx",
       "argumentPattern": [
         "{args}"
       ],
@@ -287,7 +287,7 @@
       "id": "node_run",
       "name": "Node CLI",
       "summary": "Run Node.js by passing argv directly for JavaScript workflows.",
-      "executablePath": "/Users/pcrzot/.local/node/bin/node",
+      "executablePath": "$HOME/.local/node/bin/node",
       "argumentPattern": [
         "{args}"
       ],
@@ -315,7 +315,7 @@
       "id": "npm_run",
       "name": "npm CLI",
       "summary": "Run npm by passing argv directly for package and script workflows.",
-      "executablePath": "/Users/pcrzot/.local/node/bin/npm",
+      "executablePath": "$HOME/.local/node/bin/npm",
       "argumentPattern": [
         "{args}"
       ],
@@ -343,7 +343,7 @@
       "id": "python3_run",
       "name": "Python 3 CLI",
       "summary": "Run Python 3 by passing argv directly for scripts and module workflows.",
-      "executablePath": "/Users/pcrzot/.local/bin/python3",
+      "executablePath": "$HOME/.local/bin/python3",
       "argumentPattern": [
         "{args}"
       ],
@@ -735,7 +735,7 @@
       "id": "pdftotext_extract",
       "name": "PDF Extract Text",
       "summary": "Extract plain text from a PDF to stdout.",
-      "executablePath": "/Users/pcrzot/.zcode/preinstalled-tools/production/bin/pdftotext",
+      "executablePath": "$HOME/.zcode/preinstalled-tools/production/bin/pdftotext",
       "argumentPattern": [
         "{path}",
         "-"
@@ -758,7 +758,7 @@
       "id": "pdfinfo_info",
       "name": "PDF Info",
       "summary": "Return page count, dimensions, and metadata for a PDF.",
-      "executablePath": "/Users/pcrzot/.zcode/preinstalled-tools/production/bin/pdfinfo",
+      "executablePath": "$HOME/.zcode/preinstalled-tools/production/bin/pdfinfo",
       "argumentPattern": [
         "{path}"
       ],

@@ -24,7 +24,7 @@
 
 ## Background & Context
 - 审查基线：HEAD `fcc74237d5f3fc4d4145ffc8294e6bdd49d9d936`；范围为 2026-12-10 01:38 固定的未提交工作树。
-- 原生审查：`review-18dfcc23-69d3-4b9a-9886-499733c043b0`，发布 6 个文件、9 项发现；两席独立验证。
+- 原生审查：`review-<uuid>`，发布 6 个文件、9 项发现；两席独立验证。
 - 主要审查证据：`gui/AIOMCPManager.swift` 的 `animateFrame`、`ContentView.onAppear`、首页固定 frame、`ToolsCard.task`、`helpFrames`；`gui/AIOMCPManagerApp.swift` 的 `openMainWindow`/`createFallbackWindow`。
 - 2026-12-10 实测 `tests.test_sidebar_animation_contract`：16 项中 14 通过、2 失败。失败断言仍要求 `AIOMCPManager.swift` 内联旧 PNG 映射；现行映射已在 `gui/IDEIconStyle.swift`，且 `ClientCatalog` 全量 key 描述表已建立。
 - 交接中的“工具行控件点不动”尚未在当前工作树复验。当前代码已移除行级手势并关闭装饰描边命中，但代码存在不等于 P0 已消失。
@@ -52,7 +52,7 @@
 - **NFR-4**: 修改后重新构建并核对 `.app` 内实际资源；所有验证证据必须晚于最后一次业务代码改动。
 
 ## Constraints
-- **Technical**: macOS SwiftUI/AppKit；仓库 `/Users/pcrzot/Projects/aio-mcp-server`；Python unittest 与 `scripts/run_swift_tests.sh`；构建 `./build_gui.sh`。
+- **Technical**: macOS SwiftUI/AppKit；仓库 `<repo>`；Python unittest 与 `scripts/run_swift_tests.sh`；构建 `./build_gui.sh`。
 - **Business**: 保留现有未提交改动和并行会话工作；只处理本规格相关符号；不提交、不推送。
 - **Dependencies**: 真实 App 验收依赖 KimiCU 定向 AX/截图；不可用时降级并明确记录。hub 日志与管理方法只用于只读核对，不重启服务。
 

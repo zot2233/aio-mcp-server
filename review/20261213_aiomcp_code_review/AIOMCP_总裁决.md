@@ -2,7 +2,7 @@
 
 - 主审席：code-review-lead（只读抽查，不实施、不构建、不重启、不碰密钥）
 - 日期：2026-12-13
-- 仓库：`/Users/pcrzot/Projects/aio-mcp-server`
+- 仓库：`<repo>`
 - 锚点：HEAD=`94fd13d`（`.git/refs/heads/main` 与 `.git/logs/HEAD` 末行一致；审查期间未再前进）。后端席锚 `e41d1bd` 的 Python 行号经抽查在当前 HEAD 逐行对得上（`94fd13d` 未动 Python）；前端席锚 `94fd13d`，行号逐条对得上。
 - 输入：后端席报告（32 条：0 阻断／3 高／15 中／14 低）；前端席报告（18 条可证实：中 6／低 12；另 7 条存疑）。子项 B（secretcli）按派单不在本轮范围。
 

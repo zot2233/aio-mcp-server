@@ -245,7 +245,7 @@
       "name": "session-hub",
       "display_name": "会话中枢",
       "prefix": "session_hub_",
-      "command": "/Users/pcrzot/.local/bin/python3",
+      "command": "$HOME/.local/bin/python3",
       "args": [
         "/Applications/aisandboxlocal/session_hub/mcp_server.py"
       ],

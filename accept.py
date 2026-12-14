@@ -18,7 +18,7 @@ HUB = os.path.join(BASE, "server.py")
 HOME = os.path.expanduser("~")
 DEFAULT_SOCK = os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock")
 DEFAULT_LOG_DIR = os.path.expanduser(
-    "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/logs/aio-mcp")
+    os.environ.get("AIO_MCP_LOG_DIR") or "~/Library/Logs/aio-mcp")
 MACREMOTE_TOOLS = os.path.expanduser("~/Library/Application Support/MacRemote/tools.json")
 
 

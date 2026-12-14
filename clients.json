@@ -1,10 +1,5 @@
 [
   {
-    "id": "AI_sync",
-    "path": "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/AI_sync/mcp/mcp.json",
-    "servers_path": ["mcpServers"]
-  },
-  {
     "id": "WorkBuddy",
     "path": "~/.workbuddy/mcp.json",
     "servers_path": ["mcpServers"]
@@ -33,11 +28,5 @@
     "id": "TraeCN",
     "path": "~/Library/Application Support/Trae CN/User/mcp.json",
     "servers_path": ["mcpServers"]
-  },
-  {
-    "id": "TraeWorkspace",
-    "path": "~/Library/Mobile Documents/com~apple~CloudDocs/AISandbox/.trae/mcp.json",
-    "servers_path": ["mcpServers"],
-    "optional": true
   }
 ]

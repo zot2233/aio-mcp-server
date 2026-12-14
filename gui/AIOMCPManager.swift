@@ -1105,7 +1105,7 @@ private func isToday(_ e: LogEvent) -> Bool {
 
 /// 读取 bundle / 开发目录中的 PNG 资源；IDE 与上游两处图标库共用。
 /// 顺序：bundle 根目录 → bundle 的 Resources 子目录 → 源文件同级的 Resources（开发态产物）。
-/// 2026-12-04 审查 P3-1：旧第三项写死 `/Users/pcrzot/...` 开发者绝对路径——分发的 .app
+/// 2026-12-04 审查 P3-1：旧第三项写死 `~/...` 开发者绝对路径——分发的 .app
 /// 永远命中不到（全靠 build_gui.sh 显式拷贝进 bundle），还把本机目录泄露进产物。
 /// 现由 #filePath 推导源码目录，任何机器上开发态都能兜底；解码失败仍返回 nil 由调用方回退。
 private func loadBundledPNG(_ resource: String) -> NSImage? {

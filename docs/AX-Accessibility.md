@@ -1,7 +1,7 @@
 # AIOMCP 管理器 · AX（辅助功能）支持清单与实测记录
 
 - 分支：`feat/gui-ax-support`
-- 独立 worktree：`/Users/pcrzot/Projects/aio-mcp-server-ax`（与图标/客户端过滤会话的 `fix/review-20261204` 工作树隔离）
+- 独立 worktree：`<repo>-ax`（与图标/客户端过滤会话的 `fix/review-20261204` 工作树隔离）
 - 改动文件：`gui/AIOMCPManager.swift`、`gui/AIOMCPManagerApp.swift`、`gui/L10n.swift`
 - 构建：`./build_gui.sh`（macOS 27 SDK，arm64）
 
