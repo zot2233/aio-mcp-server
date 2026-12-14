@@ -624,6 +624,13 @@ enum Brand {
         }
         return Color(nsColor: dynamic)
     }()
+
+    /// 选中底色统一中性灰（2026-12-14 用户令「不要蓝色的选择框，保留原来的灰色」）：
+    /// 侧栏行、调用表选中行、工具列表选中行三处共用一把尺子，深浅外观都读作灰，
+    /// 不跟系统强调色（蓝）走。数值沿用 2026-12-12 之前侧栏的 0.09。
+    static let selectionFill = Color.primary.opacity(0.09)
+    /// 选中描边：只有工具列表用（侧栏与调用表是纯填充、无边框），同样中性灰。
+    static let selectionStroke = Color.primary.opacity(0.12)
 }
 
 /// 界面动画统一速度（2026-12-06 用户令）：全部内容动画按 0.9× 播放，
@@ -706,7 +713,7 @@ private enum SidebarGrid {
 
 /// 侧栏底色：macOS 27 SDK 的系统侧栏材质（NSVisualEffectView .sidebar + behindWindow）。
 /// 与「备忘录」侧栏同源——同一材质、同一混合方式，颜色随桌面自动一致，不写死任何色值。
-/// 选中强调色不在这里，见 sidebarUpstreamRow 的 unemphasized 选中底色。
+/// 选中底色不在这里，见 Brand.selectionFill（中性灰，不跟系统强调色走）。
 private struct SidebarGlassBackground: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
@@ -2592,10 +2599,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .background {
                 // 2026-12-07 用户令：去掉每一行的圆角底板（没有实际作用），恢复为只有选中行高亮。
                 // 选中行用纯色高亮，不再叠玻璃模糊：侧栏每秒随状态重算，模糊太贵。
-                // 2026-12-12 用户令：选中强调色照「备忘录」侧栏的失焦色（系统 unemphasized
-                // 选中底色），并且不随窗口是否 key 变化——聚焦、失焦都是同一块颜色。
+                // 2026-12-14 用户令：不要蓝色选择框，回到原来的中性灰；聚焦、失焦仍是同一块颜色。
                 if isSelected {
-                    shape.fill(Color(nsColor: .unemphasizedSelectedContentBackgroundColor))
+                    shape.fill(Brand.selectionFill)
                         .matchedGeometryEffect(id: "sidebar-selection", in: sidebarSelection)
                 }
             }
@@ -4277,7 +4283,7 @@ struct HomeDashboard: View {
         .frame(height: 26)
         // 2026-12-13 用户令（选中底色不越界）：底色只盖列宽 track，左右各留 4pt 内距，
         // 左缘与「工具」列头、右缘与「耗时」数字同一条线；不再连内距一起染、外扩到卡片边。
-        .background(isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
+        .background(isSelected ? Brand.selectionFill : Color.clear,
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .padding(.horizontal, columns.horizontalPadding)
         // 行间发丝线：密集列表靠横向分隔才追得住行，透明度过低等于没有。
@@ -5789,11 +5795,11 @@ private struct ToolsCard: View, Equatable {
             limit = t.effectiveLimit ?? toolLimits[t.name] ?? upstreamMaxConcurrency
         }
         let isSelected = selectedToolName == t.name
-        // 窗口或列表不在焦点时，选中行退回中性灰，不留常驻蓝底。
+        // 窗口或列表不在焦点时不显示选中底色。
         let selectedActive = isSelected && windowActive
-        // 2026-12-12 用户令：行底色单独取变量，避免在 body 里写复杂三元把类型检查拖爆。
-        let rowFill: Color = selectedActive ? Color.accentColor.opacity(0.12) : Color.clear
-        let rowStroke: Color = selectedActive ? Color.accentColor.opacity(0.28) : Color.clear
+        // 2026-12-14 用户令：选中底色一律中性灰（不跟强调色走），不留常驻蓝底。
+        let rowFill: Color = selectedActive ? Brand.selectionFill : Color.clear
+        let rowStroke: Color = selectedActive ? Brand.selectionStroke : Color.clear
         return VStack(alignment: .leading, spacing: 8) {
             // 第一行：工具名 + Limit + 开关。工具名通常很短，右侧留白正好放控件；
             // 描述移到第二行并占满整行宽度，不再被控件挤到截断。
