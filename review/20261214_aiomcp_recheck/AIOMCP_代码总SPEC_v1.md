@@ -104,7 +104,7 @@ L7 观测层
 - 请求 id 由中枢生成（`rid`），读线程按 rid 投递；硬超时后任务转 `timeout_pending` 并暂存迟到结果（`LATE_TTL=540`）。
 - 上游崩溃：读线程置 `ready=False`，`restart_async/retry_async` 带代号（`lifecycle_gen`）防重入；watchdog 5s 轮询补充拉起。
 - 工具清单：`tools/list` 聚合 + `tool_switches` 过滤 + 别名解析；禁用上游不出现其工具。
-- 进程池：`process_tools.json` 声明的本机命令，受 `limits.tools.<tool>` 与全局并发约束；stdout/stderr 有上限截断（64KB 口径）。
+- 进程池：`process_tools.json` 声明的本机命令，受 `limits.tools.<tool>` 与全局并发约束；stdout 留存 = `outputByteLimit`（默认 2MB）+256KB，stderr 1MB，超出部分读掉不驻留（详见 §6）。
 
 ### 4.3 HTTP 传输（可选）
 
