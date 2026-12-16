@@ -1,0 +1,575 @@
+diff --git a/README.md b/README.md
+index 98d6f15..fd8980c 100644
+--- a/README.md
++++ b/README.md
+@@ -218,7 +218,9 @@ KIMI_CU_MCP_BINARY       KimiCU MCP binary (vendor/kimi_cu_mcp_wrapper.py)
+ ```
+ 
+ No credential is ever stored in these files: `upstreams.json` only carries refs such as
+-`keychain://aio-mcp/http-token` or `env:AIO_MCP_TOKEN`, and the value is resolved on every call.
++`keychain://aio-mcp/http-token` or `env:AIO_MCP_TOKEN`, and the value is resolved on demand
++(the HTTP bearer token is cached for at most 60s by default, configurable via
++`settings.http_token_cache_sec`).
+ 
+ ## Layout
+ 
+diff --git a/http_transport.py b/http_transport.py
+index 19144ee..829eeaa 100644
+--- a/http_transport.py
++++ b/http_transport.py
+@@ -2,7 +2,7 @@
+ """HTTP 传输：下游 streamable-http / SSE，上游 sse / streamable-http 客户端。
+ 
+ 鉴权：Bearer token；缺失或错误返回 401 并带 WWW-Authenticate 挑战。
+-令牌通过回调按请求解析，不缓存。
++令牌由 hub 的 token provider 提供（2026-12-17 起默认按 TTL 缓存，见 server.py）。
+ """
+ import collections
+ import hmac
+@@ -275,8 +275,44 @@ class _Handler(BaseHTTPRequestHandler):
+         write_s = max(1, min(int(WRITE_TIMEOUT), read_s))
+         set_recv_timeout(self.connection, read_s)
+         set_send_timeout(self.connection, write_s)
++        # 2026-12-17 修复 F1（HTTP 面）：连接级准入。Unix 面已有连接上限，
++        # HTTP 面原先只限 SSE 会话数；ThreadingHTTPServer 仍可为任意多条
++        # 普通连接各起一个线程。槽位按连接持有到 finish()，也覆盖空闲 keep-alive。
++        self._slots = getattr(self.server, "slots", None)
++        self._slot_held = False
++        if self._slots is not None:
++            self._slot_held = self._slots.acquire(blocking=False)
++
++    def finish(self):
++        try:
++            super().finish()
++        finally:
++            if getattr(self, "_slot_held", False) and self._slots is not None:
++                try:
++                    self._slots.release()
++                except ValueError:
++                    pass
++                self._slot_held = False
+ 
+     def handle_one_request(self):
++        if getattr(self, "_slots", None) is not None and not self._slot_held:
++            # 超连接上限：连接尚未建立协议会话。此时 request_version 还没解析，
++            # 不能走 send_response（会按 HTTP/0.9 跳过状态行），直接写原始响应。
++            try:
++                body = json.dumps({"jsonrpc": "2.0", "id": None,
++                                   "error": {"code": -32000,
++                                             "message": "too many concurrent HTTP connections"}},
++                                  ensure_ascii=False).encode()
++                head = (b"HTTP/1.1 503 Service Unavailable\r\n"
++                        b"Content-Type: application/json\r\n"
++                        b"Content-Length: " + str(len(body)).encode() + b"\r\n"
++                        b"Connection: close\r\n\r\n")
++                self.wfile.write(head + body)
++                self.wfile.flush()
++            except Exception:
++                pass
++            self.close_connection = True
++            return
+         # 2026-12-13 复审 R2-4：写超时抛 BlockingIOError（macOS AF_UNIX/套接字
+         # SO_SNDTIMEO 到点是 EAGAIN），标准库只接 TimeoutError，会往 stderr
+         # 刷整页栈。这里一并按超时处理：安静关连接。
+@@ -397,6 +433,13 @@ class _Handler(BaseHTTPRequestHandler):
+                     "connection_id": "http-" + (sess_hdr or uuid.uuid4().hex),
+                     "session_id": sess_hdr or None,
+                     "transport": "http"}
++        # 2026-12-17 修复 F1（HTTP 面）：带 Mcp-Session-Id 的请求共享一份
++        # 在途 tools/call 槽位，语义与 Unix 单连接上限一致；裸 POST 没有会话，
++        # 由连接级上限兜底（客户端可用任意 id 伪造会话，按会话限流不可依赖）。
++        if sess_hdr:
++            getter = getattr(self.server, "get_call_slots", None)
++            if getter is not None:
++                conn_ctx["call_slots"] = getter(sess_hdr)
+         try:
+             resp = None
+             use_sse = False
+@@ -476,6 +519,9 @@ class _Handler(BaseHTTPRequestHandler):
+         conn_ctx = {"client_name": "unknown", "client_version": "",
+                     "connection_id": "sse-" + sid, "session_id": sid,
+                     "transport": "http"}
++        getter = getattr(self.server, "get_call_slots", None)
++        if getter is not None:
++            conn_ctx["call_slots"] = getter("sse-" + sid)
+         self.hub.sse_sessions[sid] = {"queue": q, "created": time.time(),
+                                       "conn_ctx": conn_ctx}
+         self.send_response(200)
+@@ -518,10 +564,20 @@ class _Handler(BaseHTTPRequestHandler):
+                 and ("result" in obj or "error" in obj)
+             sse_box.put(chunk, block=is_terminal, timeout=5.0)
+ 
++        # 2026-12-17 修复 F3（HTTP/SSE 面）：把 SSE 流登记为服务端推送通道。
++        # Unix 面早已登记 client_sender；HTTP/SSE 原先把事件只挂在单个请求的
++        # on_notification 上，请求结束后服务端主动通知（如 tools/list_changed）
++        # 无处可送。登记放在 endpoint 事件之后，保证客户端先拿到会话地址。
+         try:
+             write_raw(
+                 f"event: endpoint\ndata: /messages?sessionId={sid}\n\n".encode(),
+                 block=True, timeout=5.0)
++            register_sender = getattr(self.hub, "register_client_sender", None)
++            if register_sender is not None:
++                try:
++                    register_sender(conn_ctx["connection_id"], write_message)
++                except Exception:
++                    pass
+             while not self.hub.http_stopping and not sse_box.closed:
+                 try:
+                     req = q.get(timeout=15)
+@@ -540,6 +596,12 @@ class _Handler(BaseHTTPRequestHandler):
+         finally:
+             sse_box.wait_empty(timeout=3.0)
+             sse_box.close()
++            unregister_sender = getattr(self.hub, "unregister_client_sender", None)
++            if unregister_sender is not None:
++                try:
++                    unregister_sender(conn_ctx["connection_id"])
++                except Exception:
++                    pass
+             self.hub.sse_sessions.pop(sid, None)
+             unregister = getattr(self.hub, "_unregister_active_client", None)
+             if unregister is not None:
+@@ -566,11 +628,46 @@ class HttpTransport:
+         self.token_provider = token_provider
+         self.httpd = None
+         self.thread = None
++        # 2026-12-17 修复 F1（HTTP 面）：连接级并发上限。settings 可调，
++        # 默认 128（与 Unix max_connections 默认值对齐）；SSE 长连接同样占槽。
++        try:
++            self.max_concurrency = max(
++                1, int((getattr(hub, "settings", {}) or {}).get(
++                    "max_http_concurrency", 128)))
++        except (TypeError, ValueError):
++            self.max_concurrency = 128
++        self.slots = threading.BoundedSemaphore(self.max_concurrency)
++        # 每个 MCP 会话共享一份在途调用槽位；Key 由客户端 Mcp-Session-Id 决定，
++        # 做有界 LRU，避免任意 session 头造成内存增长。
++        try:
++            self.max_inflight_calls = max(
++                1, int(getattr(hub, "max_inflight_calls", 32)))
++        except (TypeError, ValueError):
++            self.max_inflight_calls = 32
++        self._call_slots = collections.OrderedDict()
++        self._call_slots_lock = threading.Lock()
++        self._call_slots_cap = 512
++
++    def get_call_slots(self, key):
++        """按会话返回同一个 BoundedSemaphore；超过 cap 时淘汰最旧一项。"""
++        key = str(key or "")
++        with self._call_slots_lock:
++            slots = self._call_slots.get(key)
++            if slots is not None:
++                self._call_slots.move_to_end(key)
++                return slots
++            slots = threading.BoundedSemaphore(self.max_inflight_calls)
++            self._call_slots[key] = slots
++            while len(self._call_slots) > self._call_slots_cap:
++                self._call_slots.popitem(last=False)
++            return slots
+ 
+     def start(self):
+         httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
+         httpd.hub = self.hub
+         httpd.daemon_threads = True
++        httpd.slots = self.slots
++        httpd.get_call_slots = self.get_call_slots
+         self.httpd = httpd
+         self.thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+         self.thread.start()
+diff --git a/server.py b/server.py
+index 0f8fce7..4b82310 100755
+--- a/server.py
++++ b/server.py
+@@ -1052,21 +1052,46 @@ class Scheduler:
+             self.finish(job)
+ 
+     def finish(self, job):
+-        with self.cv:
+-            self.running.pop(job.ticket, None)
+-            pool = job.pool
+-            self.up_running[pool.name] = max(0, self.up_running[pool.name] - 1)
+-            key = (pool.name, job.tool)
+-            self.tool_running[key] = max(0, self.tool_running[key] - 1)
+-            if job.group and self.group_owner.get(job.group) is job:
+-                self.group_owner.pop(job.group, None)
+-            job.finished_at = job.finished_at or time.time()
+-            self._recompute_locked()
+-            waiters = list(self.waiting)
+-            self.cv.notify_all()
+-        job.event.set()
++        """结清 job 的调度记账（2026-12-17 修复 F2）。
++
++        原实现没有 try/finally：job.pool 为 None（R1 已用探针直接构造）或
++        _recompute_locked 抛异常时，event 永不 set、finished_at 不写，
++        调用方会永久等待。现在无论记账是否成功都必须 set event；
++        pool 缺失时跳过计数器，避免在异常路径上再抛一次。
++        """
++        waiters = []
++        try:
++            with self.cv:
++                self.running.pop(getattr(job, "ticket", None), None)
++                pool = getattr(job, "pool", None)
++                if pool is not None:
++                    self.up_running[pool.name] = max(
++                        0, self.up_running[pool.name] - 1)
++                    key = (pool.name, job.tool)
++                    self.tool_running[key] = max(0, self.tool_running[key] - 1)
++                if job.group and self.group_owner.get(job.group) is job:
++                    self.group_owner.pop(job.group, None)
++                job.finished_at = job.finished_at or time.time()
++                self._recompute_locked()
++                waiters = list(self.waiting)
++                self.cv.notify_all()
++        except Exception as e:
++            self.logger.log(f"scheduler finish error: {type(e).__name__}: {e}")
++        finally:
++            # 终态投递是硬要求：记账失败也不能让调用方永久等待。
++            try:
++                job.finished_at = job.finished_at or time.time()
++            except Exception:
++                pass
++            try:
++                job.event.set()
++            except Exception:
++                pass
+         for w in waiters:
+-            w.notify_update()
++            try:
++                w.notify_update()
++            except Exception:
++                pass
+ 
+     def cancel(self, ticket):
+         # 2026-12-04 终审：进度通知会写 SSE socket（可能是阻塞写），
+@@ -2191,6 +2216,15 @@ class AioServer:
+ 
+     # ---------- 配置与鉴权 ----------
+     def _make_http_token_provider(self):
++        """HTTP Bearer token provider（2026-12-17 修复 F7）。
++
++        原实现每个 HTTP 请求都 resolve(ref)：keychain ref 会为每个请求 fork
++        `security find-generic-password`，高频请求把 CPU 打满、延迟抬到几十毫秒。
++        现在按 ref 缓存解析结果（默认 60s，可用 settings.http_token_cache_sec
++        调整；<=0 关闭缓存），同一把锁做 single-flight，避免并发首请求同时起
++        多个子进程。token 轮换最多延迟一个 TTL 生效；缓存只在内存，不写日志、
++        不落盘。
++        """
+         ref = (self.cfg.get("http") or {}).get("token_ref")
+         if not ref:
+             ref = os.environ.get("AIO_MCP_HTTP_TOKEN_REF")
+@@ -2198,7 +2232,27 @@ class AioServer:
+             ref = "env:AIO_MCP_TOKEN"
+         if not ref:
+             return lambda: None
+-        return lambda: self.cred_store.resolve(ref)
++        try:
++            ttl = float(self.settings.get("http_token_cache_sec", 60))
++        except (TypeError, ValueError):
++            ttl = 60.0
++        cache = {"value": None, "expires": 0.0}
++        lock = threading.Lock()
++
++        def provider():
++            now = time.time()
++            with lock:
++                if cache["value"] is not None and now < cache["expires"]:
++                    return cache["value"]
++                value = self.cred_store.resolve(ref)
++                if ttl > 0:
++                    cache["value"] = value
++                    cache["expires"] = now + ttl
++                else:
++                    cache["value"] = None
++                    cache["expires"] = 0.0
++                return value
++        return provider
+ 
+     def _get_config_lock(self):
+         lock = getattr(self, "config_lock", None)
+diff --git a/tests/test_backend_closure_20261217.py b/tests/test_backend_closure_20261217.py
+new file mode 100644
+index 0000000..83082bd
+--- /dev/null
++++ b/tests/test_backend_closure_20261217.py
+@@ -0,0 +1,281 @@
++# -*- coding: utf-8 -*-
++"""2026-12-17 后端收口回归：F2/F7 + HTTP/SSE 面 F1/F3。
++
++本文件只覆盖本轮新增语义：
++- F2  Scheduler.finish 记账异常/ pool 缺失时仍必须结清 event；
++- F7  HTTP Bearer token provider 按 TTL 缓存，不再每请求 fork keychain CLI；
++- F1  HTTP 面连接级准入（Unix 面已有连接上限）；
++- F1  HTTP 面带 Mcp-Session-Id 的在途调用共享槽位；
++- F3  HTTP/SSE 会话登记为服务端推送通道，能收到 tools/list_changed。
++"""
++import json
++import pathlib
++import sys
++import threading
++import time
++import unittest
++import urllib.error
++import urllib.request
++from unittest import mock
++
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++import http_transport  # noqa: E402
++import server  # noqa: E402
++
++
++class _Logger:
++    def log(self, _msg):
++        pass
++
++    def emit(self, _event, **_kw):
++        return 0
++
++
++class _Limits:
++    global_max = 4
++
++    def upstream_limit(self, _up):
++        return 1
++
++    def tool_limit(self, _tool, _up_limit):
++        return 1
++
++
++class _Pool:
++    name = "pool-a"
++
++
++# ---------------- F2：finish 防御性收口 ----------------
++
++class SchedulerFinishTest(unittest.TestCase):
++    def _sched(self):
++        return server.Scheduler(None, _Limits(), [], _Logger())
++
++    def test_finish_with_pool_none_sets_event(self):
++        sched = self._sched()
++        job = server.Job(1, "upstream", "t", "t", {}, None)
++        job.pool = None
++        job.event.clear()
++
++        sched.finish(job)  # 修复前这里抛 AttributeError，event 永不 set
++
++        self.assertTrue(job.event.is_set())
++        self.assertIsNotNone(job.finished_at)
++
++    def test_finish_swallows_bookkeeping_error(self):
++        sched = self._sched()
++        sched._recompute_locked = mock.Mock(side_effect=RuntimeError("boom"))
++        job = server.Job(2, "upstream", "t", "t", {}, None)
++        job.pool = _Pool()
++        job.event.clear()
++
++        sched.finish(job)
++
++        self.assertTrue(job.event.is_set())
++        self.assertIsNotNone(job.finished_at)
++
++
++# ---------------- F7：HTTP token provider 缓存 ----------------
++
++class HttpTokenCacheTest(unittest.TestCase):
++    def _srv(self, ttl):
++        srv = object.__new__(server.AioServer)
++        srv.cfg = {"http": {"token_ref": "env:FAKE_HTTP_TOKEN"}}
++        srv.settings = {"http_token_cache_sec": ttl}
++        srv.cred_store = mock.Mock()
++        srv.cred_store.resolve.return_value = "redacted-test-token"
++        return srv
++
++    def test_repeated_calls_hit_keychain_once(self):
++        srv = self._srv(60)
++        provider = srv._make_http_token_provider()
++
++        self.assertEqual(provider(), "redacted-test-token")
++        self.assertEqual(provider(), "redacted-test-token")
++        self.assertEqual(provider(), "redacted-test-token")
++        self.assertEqual(srv.cred_store.resolve.call_count, 1)
++
++    def test_zero_ttl_disables_cache(self):
++        srv = self._srv(0)
++        provider = srv._make_http_token_provider()
++
++        provider()
++        provider()
++        self.assertEqual(srv.cred_store.resolve.call_count, 2)
++
++
++# ---------------- HTTP 面共享假 hub ----------------
++
++class _Hub:
++    def __init__(self, max_http_concurrency=128, max_inflight_calls=2):
++        self.settings = {"max_http_concurrency": max_http_concurrency}
++        self.max_inflight_calls = max_inflight_calls
++        self.http_token_provider = None
++        self.http_stopping = False
++        self.sse_sessions = {}
++        self.logger = _Logger()
++        self.wait_limit = 1
++        self.active_clients = {}
++        self.active_clients_lock = threading.RLock()
++        self.senders = {}
++        self.senders_lock = threading.Lock()
++        self.contexts = []
++        self.block_dispatch = False
++        self.dispatch_started = threading.Event()
++        self.dispatch_release = threading.Event()
++
++    def register_client_sender(self, cid, send):
++        with self.senders_lock:
++            self.senders[cid] = send
++
++    def unregister_client_sender(self, cid):
++        with self.senders_lock:
++            self.senders.pop(cid, None)
++
++    def _unregister_active_client(self, _ctx):
++        pass
++
++    def _client_app_name(self, _pid):
++        return None
++
++    def dispatch_sync(self, req, on_notification=None, conn_ctx=None):
++        self.contexts.append(dict(conn_ctx or {}))
++        if self.block_dispatch:
++            self.dispatch_started.set()
++            self.dispatch_release.wait(5)
++        return {"jsonrpc": "2.0", "id": req.get("id"), "result": {}}
++
++
++def _post(host, port, payload, session=None, timeout=8):
++    headers = {"Content-Type": "application/json"}
++    if session:
++        headers["Mcp-Session-Id"] = session
++    req = urllib.request.Request(
++        f"http://{host}:{port}/mcp",
++        data=json.dumps(payload).encode(),
++        headers=headers, method="POST")
++    try:
++        with urllib.request.urlopen(req, timeout=timeout) as resp:
++            raw = resp.read().decode() or "{}"
++            return resp.status, json.loads(raw)
++    except urllib.error.HTTPError as e:
++        raw = e.read().decode()
++        try:
++            body = json.loads(raw)
++        except Exception:
++            body = raw
++        return e.code, body
++
++
++class HttpAdmissionTest(unittest.TestCase):
++    def test_connection_limit_rejects_extra(self):
++        hub = _Hub(max_http_concurrency=1)
++        hub.block_dispatch = True
++        transport = http_transport.HttpTransport(hub, "127.0.0.1", 0, lambda: None)
++        host, port = transport.start()
++        first_result = {}
++
++        def first():
++            first_result["v"] = _post(
++                host, port, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
++
++        try:
++            th = threading.Thread(target=first)
++            th.start()
++            self.assertTrue(hub.dispatch_started.wait(5), "第一条请求未进入处理")
++
++            code, body = _post(host, port,
++                               {"jsonrpc": "2.0", "id": 2, "method": "ping"})
++            self.assertEqual(code, 503)
++            self.assertIn("too many concurrent HTTP connections",
++                          json.dumps(body, ensure_ascii=False))
++
++            hub.dispatch_release.set()
++            th.join(8)
++            self.assertEqual(first_result["v"][0], 200)
++        finally:
++            hub.dispatch_release.set()
++            transport.stop()
++
++    def test_session_requests_share_call_slots(self):
++        hub = _Hub(max_http_concurrency=8, max_inflight_calls=2)
++        transport = http_transport.HttpTransport(hub, "127.0.0.1", 0, lambda: None)
++        host, port = transport.start()
++        try:
++            for rid, session in ((1, "s-1"), (2, "s-1"), (3, "s-2")):
++                code, _ = _post(host, port,
++                                {"jsonrpc": "2.0", "id": rid, "method": "ping"},
++                                session=session)
++                self.assertEqual(code, 200)
++
++            by_session = {}
++            for ctx in hub.contexts:
++                by_session.setdefault(ctx.get("session_id"), []).append(
++                    ctx.get("call_slots"))
++            self.assertIs(by_session["s-1"][0], by_session["s-1"][1],
++                          "同一 Mcp-Session-Id 必须共享在途槽位")
++            self.assertIsNot(by_session["s-1"][0], by_session["s-2"][0],
++                             "不同会话不得共享在途槽位")
++
++            slots = by_session["s-1"][0]
++            self.assertTrue(slots.acquire(blocking=False))
++            self.assertTrue(slots.acquire(blocking=False))
++            self.assertFalse(slots.acquire(blocking=False),
++                             "会话在途上限未生效")
++        finally:
++            transport.stop()
++
++
++class HttpSsePushTest(unittest.TestCase):
++    def test_sse_session_receives_list_changed(self):
++        hub = _Hub(max_http_concurrency=8)
++        transport = http_transport.HttpTransport(hub, "127.0.0.1", 0, lambda: None)
++        host, port = transport.start()
++        resp = None
++        try:
++            resp = urllib.request.urlopen(f"http://{host}:{port}/sse", timeout=5)
++            deadline = time.time() + 5
++            endpoint = ""
++            while time.time() < deadline:
++                line = resp.readline().decode("utf-8", "replace")
++                if not line:
++                    break
++                endpoint += line
++                if "/messages?sessionId=" in endpoint:
++                    break
++            self.assertIn("/messages?sessionId=", endpoint,
++                          "SSE 未返回 endpoint 事件")
++
++            with hub.senders_lock:
++                self.assertEqual(len(hub.senders), 1, "SSE 会话未登记为推送通道")
++                send = next(iter(hub.senders.values()))
++            send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
++
++            buf = ""
++            deadline = time.time() + 5
++            while time.time() < deadline:
++                line = resp.readline().decode("utf-8", "replace")
++                if not line:
++                    break
++                buf += line
++                if "notifications/tools/list_changed" in buf:
++                    break
++            self.assertIn("notifications/tools/list_changed", buf)
++        finally:
++            for sess in list(hub.sse_sessions.values()):
++                try:
++                    sess["queue"].put_nowait(None)
++                except Exception:
++                    pass
++            if resp is not None:
++                try:
++                    resp.close()
++                except Exception:
++                    pass
++            transport.stop()
++
++
++if __name__ == "__main__":
++    unittest.main()

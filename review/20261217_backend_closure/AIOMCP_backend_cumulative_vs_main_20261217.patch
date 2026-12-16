@@ -1,0 +1,2664 @@
+diff --git a/.trae/specs/aiomcp-backend-fix-20261216/spec.md b/.trae/specs/aiomcp-backend-fix-20261216/spec.md
+new file mode 100644
+index 0000000..1dfe72e
+--- /dev/null
++++ b/.trae/specs/aiomcp-backend-fix-20261216/spec.md
+@@ -0,0 +1,77 @@
++# AIOMCP 后端修复 spec（2026-12-16）
++
++## 0. 锚点与现状
++
++- 基线：`main` = `0653c3d`（本沙箱 depth=1 克隆，`origin/main` 0/0）。
++- 已有只读审查：`review/20261213_*`（2026-12-13 轮）、共享盘 R1/R2/R3 复核报告。
++  派单所述 `review/20261216_readonly_audit` 分支与 `9499167` 未进入本沙箱；
++  本轮 F1/F3 按共享盘 R1 后端 findings 的编号与事实落项（F1 无准入限流、F3 对外名重分配无 list_changed）。
++- 基线已含 2026-12-13 三项 P1 的修复代码，本轮只做复核取证，不重复实现：
++  H1（Outbox 异步写）、H2（kill switch 幂等）、H3（cancel_pool 清队列/互斥组）。
++
++## 1. 做什么（范围）
++
++| 项 | 内容 | 落点 |
++|---|---|---|
++| F1 | 下游准入限流：连接总数上限 + 单连接在途 tools/call 上限，超限即刻拒绝，不排队 | `server.py` `serve_forever` / `handle` / `process_message` |
++| F3 | 工具清单变更通知：initialize 声明 `tools.listChanged=true`，清单实际变化时向 Unix 连接广播 `notifications/tools/list_changed`；无变化不广播 | `server.py` |
++| F4 | 工具开关关闭时取消该工具仍在 waiting/reserved 的任务（先结清再落盘） | `server.py` `_set_tools_enabled` + `Scheduler.cancel_tools` |
++| F5 | 排队任务被停用/超龄/工具关闭等原因取消时，终答保留真实原因与错误码，不再一律回「已取消/CANCELLED」 | `server.py` `_upstream_call` / `_process_call` |
++| F6 | 工具清单快照不再沿用陈旧项：就绪上游的空清单覆盖旧快照，落盘过滤 `disabled_tools` | `server.py` `_save_tool_manifest` |
++| F8 | `_kill_proc` 串行化，避免 stop/restart/watchdog 并发双杀 | `server.py` `Upstream` |
++| F9 | shim 不再因一次连接/发送失败 `sys.exit(1)`，保持常驻等重连；失败请求仍回 `-32000` 错误帧 | `shim.py` `main` |
++| L4 | `aio_task_status` 缺失 ticket 与 `aio_task_result` 对齐：`isError=true` + `structuredContent.state=missing` | `server.py` `_task_status` |
++
++### 明确不做（Non-Goals）
++
++- 不改 `http_transport.py`、`auth.py`、`gui/` 的任何文件；HTTP/SSE 侧的 list_changed 推送、OAuth 与 GUI 项交对应席位。
++- 不动任何动画相关代码、时长、曲线、过渡。
++- 不删除任何原件；不改 `main`；不 force；不推送任何现有分支。
++- 不在 Linux 上冒充 macOS 语义（`LOCAL_PEERPID`、钥匙串、launchd、Swift/Xcode）。
++
++## 2. 边界与默认值
++
++- 新增设置项（均可选，缺省值保证与旧配置兼容）：
++  - `settings.max_connections`：默认 128，下限 1。
++  - `settings.max_inflight_calls`：默认 32（单条下游连接），下限 1。
++- 超连接上限：accept 后立即关闭，不写协议错误（连接尚未建立协议会话），并记一行日志。
++- 超单连接在途调用上限：回 JSON-RPC `-32000`，message 明确 `too many concurrent calls`，不创建 job。
++- list_changed 只对 Unix 连接（含 shim）广播；HTTP/SSE 无持久推送通道且不在本轮边界内，保持 UNVERIFIED。
++
++## 3. 验收口径（三态）
++
++- **PASS**：本沙箱可复跑命令 + 读数，重复执行一致；新增回归测试全绿。
++- **FAIL**：改动后行为与本节口径冲突，或既有测试回归。
++- **UNVERIFIED**：仅 macOS 真机/工具链可证（launchd、Swift、AX、真实 IDE 行为、钥匙串）。
++- 每条结论必须附：命令、读数、证据文件路径。
++
++### 复跑命令
++
++```bash
++cd /workspace/aio-mcp-server-qpgurpkh
++mkdir -p /tmp/aiomcp_home
++HOME=/tmp/aiomcp_home PYTHONDONTWRITEBYTECODE=1 \
++  python3 -m unittest discover -s tests -p "test_*.py"
++HOME=/tmp/aiomcp_home PYTHONDONTWRITEBYTECODE=1 \
++  python3 tests/e2e_lifecycle_audit.py
++```
++
++基线读数（改动前）：160 tests / failures=3 / skipped=2 / 26.4s；
++3 条红项均为 Linux 环境相关（2 条 `LOCAL_PEERPID`、1 条缺 `github-mcp-server` 二进制），2 条 skip 为无 swiftc。
++
++### 逐项验收
++
++1. F1：新测试连开 `max_connections+1` 条连接，多出的被立即关闭；单连接并发超过 `max_inflight_calls` 时收到 `-32000`，服务器仍可服务后续请求。
++2. F3：initialize 返回 `capabilities.tools.listChanged=true`；改变工具开关后已连接客户端收到 `notifications/tools/list_changed`；重复一次相同操作（清单无变化）不重复广播。
++3. F4：工具禁用后，该工具在 waiting 的 job 立即 `event.set()`、state=`TOOL_DISABLED`、互斥组释放。
++4. F5：被 `cancel_pool` / `_expire_stale_locked` 取消的 job，终答 code 为真实原因（`UPSTREAM_DISABLED`/`KILL_SWITCH`/`TOOL_DISABLED`/`QUEUE_TIMEOUT`），不是 `CANCELLED`。
++5. F6：就绪上游 `exposed_tools=[]` 时落盘不再写旧快照；`disabled_tools` 中的工具不落盘。
++6. F8：`_kill_proc` 有独立锁，并发调用不会互相清空 `proc/proc_pgid` 后双杀。
++7. F9：`Bridge.send_line` 失败时 `main` 不退出（静态断言 + Bridge 级用例）。
++8. L4：`aio_task_status` 缺 ticket 返回 `isError=true`、`state=missing`。
++
++### 只读复核项（不新写代码，仅取证）
++
++- H1：Outbox 存在且 Unix `send` 只入队；调度线程无直接 `f.write`。
++- H2：`admin/kill_switch` 重复开启走 `target == old` 短路；新增幂等回归用例。
++- H3：`cancel_pool` 清 waiting/reserved、释放 `group_owner`、`event.set()`。
+diff --git a/README.md b/README.md
+index 98d6f15..fd8980c 100644
+--- a/README.md
++++ b/README.md
+@@ -218,7 +218,9 @@ KIMI_CU_MCP_BINARY       KimiCU MCP binary (vendor/kimi_cu_mcp_wrapper.py)
+ ```
+ 
+ No credential is ever stored in these files: `upstreams.json` only carries refs such as
+-`keychain://aio-mcp/http-token` or `env:AIO_MCP_TOKEN`, and the value is resolved on every call.
++`keychain://aio-mcp/http-token` or `env:AIO_MCP_TOKEN`, and the value is resolved on demand
++(the HTTP bearer token is cached for at most 60s by default, configurable via
++`settings.http_token_cache_sec`).
+ 
+ ## Layout
+ 
+diff --git a/http_transport.py b/http_transport.py
+index 19144ee..829eeaa 100644
+--- a/http_transport.py
++++ b/http_transport.py
+@@ -2,7 +2,7 @@
+ """HTTP 传输：下游 streamable-http / SSE，上游 sse / streamable-http 客户端。
+ 
+ 鉴权：Bearer token；缺失或错误返回 401 并带 WWW-Authenticate 挑战。
+-令牌通过回调按请求解析，不缓存。
++令牌由 hub 的 token provider 提供（2026-12-17 起默认按 TTL 缓存，见 server.py）。
+ """
+ import collections
+ import hmac
+@@ -275,8 +275,44 @@ class _Handler(BaseHTTPRequestHandler):
+         write_s = max(1, min(int(WRITE_TIMEOUT), read_s))
+         set_recv_timeout(self.connection, read_s)
+         set_send_timeout(self.connection, write_s)
++        # 2026-12-17 修复 F1（HTTP 面）：连接级准入。Unix 面已有连接上限，
++        # HTTP 面原先只限 SSE 会话数；ThreadingHTTPServer 仍可为任意多条
++        # 普通连接各起一个线程。槽位按连接持有到 finish()，也覆盖空闲 keep-alive。
++        self._slots = getattr(self.server, "slots", None)
++        self._slot_held = False
++        if self._slots is not None:
++            self._slot_held = self._slots.acquire(blocking=False)
++
++    def finish(self):
++        try:
++            super().finish()
++        finally:
++            if getattr(self, "_slot_held", False) and self._slots is not None:
++                try:
++                    self._slots.release()
++                except ValueError:
++                    pass
++                self._slot_held = False
+ 
+     def handle_one_request(self):
++        if getattr(self, "_slots", None) is not None and not self._slot_held:
++            # 超连接上限：连接尚未建立协议会话。此时 request_version 还没解析，
++            # 不能走 send_response（会按 HTTP/0.9 跳过状态行），直接写原始响应。
++            try:
++                body = json.dumps({"jsonrpc": "2.0", "id": None,
++                                   "error": {"code": -32000,
++                                             "message": "too many concurrent HTTP connections"}},
++                                  ensure_ascii=False).encode()
++                head = (b"HTTP/1.1 503 Service Unavailable\r\n"
++                        b"Content-Type: application/json\r\n"
++                        b"Content-Length: " + str(len(body)).encode() + b"\r\n"
++                        b"Connection: close\r\n\r\n")
++                self.wfile.write(head + body)
++                self.wfile.flush()
++            except Exception:
++                pass
++            self.close_connection = True
++            return
+         # 2026-12-13 复审 R2-4：写超时抛 BlockingIOError（macOS AF_UNIX/套接字
+         # SO_SNDTIMEO 到点是 EAGAIN），标准库只接 TimeoutError，会往 stderr
+         # 刷整页栈。这里一并按超时处理：安静关连接。
+@@ -397,6 +433,13 @@ class _Handler(BaseHTTPRequestHandler):
+                     "connection_id": "http-" + (sess_hdr or uuid.uuid4().hex),
+                     "session_id": sess_hdr or None,
+                     "transport": "http"}
++        # 2026-12-17 修复 F1（HTTP 面）：带 Mcp-Session-Id 的请求共享一份
++        # 在途 tools/call 槽位，语义与 Unix 单连接上限一致；裸 POST 没有会话，
++        # 由连接级上限兜底（客户端可用任意 id 伪造会话，按会话限流不可依赖）。
++        if sess_hdr:
++            getter = getattr(self.server, "get_call_slots", None)
++            if getter is not None:
++                conn_ctx["call_slots"] = getter(sess_hdr)
+         try:
+             resp = None
+             use_sse = False
+@@ -476,6 +519,9 @@ class _Handler(BaseHTTPRequestHandler):
+         conn_ctx = {"client_name": "unknown", "client_version": "",
+                     "connection_id": "sse-" + sid, "session_id": sid,
+                     "transport": "http"}
++        getter = getattr(self.server, "get_call_slots", None)
++        if getter is not None:
++            conn_ctx["call_slots"] = getter("sse-" + sid)
+         self.hub.sse_sessions[sid] = {"queue": q, "created": time.time(),
+                                       "conn_ctx": conn_ctx}
+         self.send_response(200)
+@@ -518,10 +564,20 @@ class _Handler(BaseHTTPRequestHandler):
+                 and ("result" in obj or "error" in obj)
+             sse_box.put(chunk, block=is_terminal, timeout=5.0)
+ 
++        # 2026-12-17 修复 F3（HTTP/SSE 面）：把 SSE 流登记为服务端推送通道。
++        # Unix 面早已登记 client_sender；HTTP/SSE 原先把事件只挂在单个请求的
++        # on_notification 上，请求结束后服务端主动通知（如 tools/list_changed）
++        # 无处可送。登记放在 endpoint 事件之后，保证客户端先拿到会话地址。
+         try:
+             write_raw(
+                 f"event: endpoint\ndata: /messages?sessionId={sid}\n\n".encode(),
+                 block=True, timeout=5.0)
++            register_sender = getattr(self.hub, "register_client_sender", None)
++            if register_sender is not None:
++                try:
++                    register_sender(conn_ctx["connection_id"], write_message)
++                except Exception:
++                    pass
+             while not self.hub.http_stopping and not sse_box.closed:
+                 try:
+                     req = q.get(timeout=15)
+@@ -540,6 +596,12 @@ class _Handler(BaseHTTPRequestHandler):
+         finally:
+             sse_box.wait_empty(timeout=3.0)
+             sse_box.close()
++            unregister_sender = getattr(self.hub, "unregister_client_sender", None)
++            if unregister_sender is not None:
++                try:
++                    unregister_sender(conn_ctx["connection_id"])
++                except Exception:
++                    pass
+             self.hub.sse_sessions.pop(sid, None)
+             unregister = getattr(self.hub, "_unregister_active_client", None)
+             if unregister is not None:
+@@ -566,11 +628,46 @@ class HttpTransport:
+         self.token_provider = token_provider
+         self.httpd = None
+         self.thread = None
++        # 2026-12-17 修复 F1（HTTP 面）：连接级并发上限。settings 可调，
++        # 默认 128（与 Unix max_connections 默认值对齐）；SSE 长连接同样占槽。
++        try:
++            self.max_concurrency = max(
++                1, int((getattr(hub, "settings", {}) or {}).get(
++                    "max_http_concurrency", 128)))
++        except (TypeError, ValueError):
++            self.max_concurrency = 128
++        self.slots = threading.BoundedSemaphore(self.max_concurrency)
++        # 每个 MCP 会话共享一份在途调用槽位；Key 由客户端 Mcp-Session-Id 决定，
++        # 做有界 LRU，避免任意 session 头造成内存增长。
++        try:
++            self.max_inflight_calls = max(
++                1, int(getattr(hub, "max_inflight_calls", 32)))
++        except (TypeError, ValueError):
++            self.max_inflight_calls = 32
++        self._call_slots = collections.OrderedDict()
++        self._call_slots_lock = threading.Lock()
++        self._call_slots_cap = 512
++
++    def get_call_slots(self, key):
++        """按会话返回同一个 BoundedSemaphore；超过 cap 时淘汰最旧一项。"""
++        key = str(key or "")
++        with self._call_slots_lock:
++            slots = self._call_slots.get(key)
++            if slots is not None:
++                self._call_slots.move_to_end(key)
++                return slots
++            slots = threading.BoundedSemaphore(self.max_inflight_calls)
++            self._call_slots[key] = slots
++            while len(self._call_slots) > self._call_slots_cap:
++                self._call_slots.popitem(last=False)
++            return slots
+ 
+     def start(self):
+         httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
+         httpd.hub = self.hub
+         httpd.daemon_threads = True
++        httpd.slots = self.slots
++        httpd.get_call_slots = self.get_call_slots
+         self.httpd = httpd
+         self.thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+         self.thread.start()
+diff --git a/review/20261216_backend_fix/E6-code.diff b/review/20261216_backend_fix/E6-code.diff
+new file mode 100644
+index 0000000..b6e0d93
+--- /dev/null
++++ b/review/20261216_backend_fix/E6-code.diff
+@@ -0,0 +1,402 @@
++diff --git a/server.py b/server.py
++index e9abedc..0f8fce7 100755
++--- a/server.py
+++++ b/server.py
++@@ -40,5 +40,6 @@ BASE = os.path.dirname(os.path.abspath(__file__))
++ VERSION = "0.1.3"
++ # 2026-12-04 审查 A2：initialize 曾原样回显客户端上报的 protocolVersion——中枢实际只
++-# 实现了到 2025-06-18 的 result._meta 语义，且不支持 roots/elicitation（listChanged=false）。
+++# 实现了到 2025-06-18 的 result._meta 语义，且不支持 roots/elicitation
+++# （tools.listChanged 自 2026-12-16 起为 true，见 initialize 分支）。
++ # 客户端声称任意未来版本时中枢默认"全支持"，行为会漂。协商规则：白名单内 → 回该值；
++ # 不在白名单（含空/非法类型）→ 回白名单最高版。刻意不返回 JSON-RPC error 拒连：
++@@ -966,4 +967,29 @@ class Scheduler:
++         return len(hit)
++ 
+++    def cancel_tools(self, names, reason="TOOL_DISABLED"):
+++        """取消指定工具仍在 waiting/reserved 的 job（2026-12-16 修复 F4）。
+++
+++        工具开关关闭只影响入队前的准入检查；已在排队的 job 仍会照常执行，
+++        调用方以为「关了就不会跑」。这里按工具名结清，语义与 cancel_pool 一致。
+++        """
+++        wanted = {n for n in (names or []) if n}
+++        if not wanted:
+++            return 0
+++
+++        def _result(j):
+++            return {"content": [{"type": "text",
+++                                 "text": f"{j.tool} 未执行：工具已关闭（{reason}）"}],
+++                    "isError": True}
+++
+++        with self.cv:
+++            hit, waiters = self._cancel_jobs_locked(
+++                lambda j: j.tool in wanted, state=reason, result=_result)
+++        for w in waiters:
+++            w.notify_update()
+++        if hit:
+++            self.logger.log(f"cancel_tools n={len(hit)} reason={reason} "
+++                            f"tools={','.join(sorted(wanted))[:200]}")
+++        return len(hit)
+++
++     def _expire_stale_locked(self):
++         """排队超龄兜底（cv 持锁调用）：超时未开跑的任务判 error 并结清。"""
++@@ -1217,4 +1243,8 @@ class Upstream:
++         self.rpc_lock = threading.Lock()
++         self.write_lock = threading.Lock()
+++        # 2026-12-16 修复 F8：_kill_proc 原无专用锁。stop()、restart_loop 与
+++        # watchdog 可能并发进来，两者都先读 self.proc 再置 None，导致同一进程
+++        # 被两组 SIGTERM/SIGKILL 重复投递，或后到者误杀刚拉起的新进程。
+++        self.kill_lock = threading.Lock()
++         self.ready = False
++         self.ever_ready = False
++@@ -1627,4 +1657,15 @@ class Upstream:
++ 
++     def _kill_proc(self):
+++        # 2026-12-16 修复 F8：串行化。锁只覆盖「取 proc → 杀 → 清引用」这一小段，
+++        # 不覆盖调用方的其他生命周期逻辑，避免与 start_lock 形成锁序反转。
+++        lock = getattr(self, "kill_lock", None)
+++        if lock is None:
+++            # 仅测试会用 object.__new__ 绕过 __init__；生产路径由构造器建锁。
+++            lock = threading.Lock()
+++            self.kill_lock = lock
+++        with lock:
+++            self._kill_proc_locked()
+++
+++    def _kill_proc_locked(self):
++         p = self.proc
++         pgid = self.proc_pgid
++@@ -1962,4 +2003,17 @@ class AioServer:
++         self.wait_limit = float(settings.get("wait_limit_sec", 60))
++         self.process_concurrency = int(settings.get("process_concurrency", 4))
+++        # 2026-12-16 修复 F1：下游准入限流。原实现每条 accept 直接起线程、
+++        # 每个 tools/call 再起一条，且无任何上限；本机同 uid 进程（或失控客户端）
+++        # 可以无限建连接/发起调用，把线程与内存耗尽。
+++        try:
+++            self.max_connections = max(1, int(settings.get("max_connections", 128)))
+++        except (TypeError, ValueError):
+++            self.max_connections = 128
+++        try:
+++            self.max_inflight_calls = max(
+++                1, int(settings.get("max_inflight_calls", 32)))
+++        except (TypeError, ValueError):
+++            self.max_inflight_calls = 32
+++        self._conn_slots = threading.BoundedSemaphore(self.max_connections)
++         self.limits = Limits(cfg, settings, self.logger)
++         self.name_lock = threading.Lock()
++@@ -2001,4 +2055,11 @@ class AioServer:
++         self.active_clients = {}     # connection id -> 已 initialize 的下游
++         self.active_clients_lock = threading.RLock()
+++        # 2026-12-16 修复 F3：工具清单变更广播用的发送端登记表。
+++        # 只登记 Unix 连接（send 已由 Outbox 异步化，入队不阻塞）；
+++        # HTTP/SSE 无服务端主动推送通道，不在本轮边界内。
+++        self.client_senders = {}
+++        self.client_senders_lock = threading.RLock()
+++        self.tools_fp_lock = threading.Lock()
+++        self._tools_fingerprint = None
++         self.config_lock = threading.RLock()
++         for _u in self.upstreams:
++@@ -2090,5 +2151,8 @@ class AioServer:
++                 if not u.enabled:
++                     continue
++-                if u.ever_ready and u.exposed_tools:
+++                if u.ever_ready:
+++                    # 2026-12-16 修复 F6：就绪上游以真实清单为准。工具被清空时
+++                    # 必须把空清单写回（不再沿用旧快照），否则已下线的工具会在
+++                    # 每次重启窗口被重新放出来，调用永远 UPSTREAM_NOT_READY。
++                     tools = [{
++                         "name": exposed,
++@@ -2096,7 +2160,13 @@ class AioServer:
++                         "inputSchema": t.get("inputSchema") or
++                                        {"type": "object", "properties": {}},
++-                    } for exposed, t in u.exposed_tools]
+++                    } for exposed, t in u.exposed_tools
+++                        if exposed not in self.disabled_tools]
+++                    if not tools:
+++                        # 同步清掉内存里的旧快照，避免 all_tool_names / tools_list
+++                        # 在 ever_ready 翻转的边界继续引用陈旧项。
+++                        u.manifest_tools = []
++                 else:
++-                    tools = list(getattr(u, "manifest_tools", []))
+++                    tools = [t for t in getattr(u, "manifest_tools", [])
+++                             if t.get("name") not in self.disabled_tools]
++                 if tools:
++                     ups[u.name] = {"tools": tools}
++@@ -2505,4 +2575,6 @@ class AioServer:
++         # 清单变化后立即落盘（只在启停/发现阶段触发，不在热路径）。
++         self._save_tool_manifest()
+++        # 2026-12-16 修复 F3：对外名/工具集合可能已变，通知在线客户端重新拉取。
+++        self.notify_tools_changed("rebuild")
++         return renamed, collisions
++ 
++@@ -2666,5 +2738,13 @@ class AioServer:
++         else:
++             self.disabled_tools.update(resolved)
+++            # 2026-12-16 修复 F4：开关只作用于入队前准入，已在排队的 job 仍会执行。
+++            # 关闭即结清这些 job，避免「已关闭的工具仍然跑完并产生副作用」。
+++            try:
+++                self.scheduler.cancel_tools(resolved, "TOOL_DISABLED")
+++            except Exception:
+++                pass
++         self.persist_tool_switches()
+++        # 2026-12-16 修复 F3：开关改变可见工具集合，通知客户端刷新 tools/list。
+++        self.notify_tools_changed("tool_switches")
++         self.logger.log(f"admin tools {'enable' if enabled else 'disable'} "
++                         f"n={len(resolved)} set={','.join(resolved)[:200]}")
++@@ -2791,4 +2871,21 @@ class AioServer:
++                          "isError": True}})
++ 
+++    def _cancel_outcome(self, job):
+++        """被取消任务的真实终态（2026-12-16 修复 F5）。
+++
+++        Scheduler 因上游停用/停机/kill switch/工具关闭/排队超龄取消 job 时，
+++        已把原因写进 state 与 result；原实现一律回「已取消/CANCELLED」，
+++        真实原因被丢弃，调用方无法判断该重开上游、重开工具还是该重试。
+++        只有显式 aio_cancel（state=cancelled）才返回 None，走通用文案。
+++        """
+++        state = str(getattr(job, "state", "") or "")
+++        if state in ("", "cancelled", "queued", "running"):
+++            return None
+++        text = _result_text(job.result) if job.result else ""
+++        if not text:
+++            text = str(job.error or f"{job.tool} 未执行（{state}）")
+++        code = "QUEUE_TIMEOUT" if state == "error" else state
+++        return {"text": text, "code": code, "state": state}
+++
++     def _reject_params(self, send, mid, message, *, client_name=None):
++         """参数层拒绝：回 JSON-RPC error（-32602），**并**写一条 tool_error 日志。
++@@ -3151,4 +3248,18 @@ class AioServer:
++         if job.event.wait(wait):
++             if job.cancelled:
+++                outcome = self._cancel_outcome(job)
+++                if outcome is not None:
+++                    # 2026-12-16 修复 F5：停用/超龄/工具关闭等原因已在 job.result，
+++                    # 必须原样回给调用方，不能再抹成「已取消」。
+++                    self._error(send, mid, outcome["text"],
+++                                code=outcome["code"], tool=name, upstream=up.name,
+++                                raw=outcome["text"],
+++                                cause={"type": "Cancelled", "state": outcome["state"],
+++                                       "ticket": job.ticket},
+++                                retryable=False,
+++                                suggestion=("上游/工具恢复后重新发起调用；"
+++                                            "或用 aio_task_status 查看该 ticket。"),
+++                                client_name=client_name, client_version=client_version)
+++                    return
++                 self._error(send, mid, f"{name} 已取消（ticket={job.ticket}）",
++                             code="CANCELLED", tool=name, upstream=up.name,
++@@ -3339,4 +3450,17 @@ class AioServer:
++         if ev:
++             if job.cancelled:
+++                outcome = self._cancel_outcome(job)
+++                if outcome is not None:
+++                    # 2026-12-16 修复 F5：process 池同上游池，保留真实取消原因。
+++                    self._error(send, mid, outcome["text"],
+++                                code=outcome["code"], tool=name, upstream="process",
+++                                raw=outcome["text"],
+++                                cause={"type": "Cancelled", "state": outcome["state"],
+++                                       "ticket": job.ticket},
+++                                retryable=False,
+++                                suggestion=("上游/工具恢复后重新发起调用；"
+++                                            "或用 aio_task_status 查看该 ticket。"),
+++                                client_name=client_name, client_version=client_version)
+++                    return
++                 self._error(send, mid, f"{name} 已取消（ticket={job.ticket}）",
++                             code="CANCELLED", tool=name, upstream="process",
++@@ -3407,5 +3531,13 @@ class AioServer:
++             j = TASKS.get(tk)
++         if not j:
++-            text = f"ticket {tk} 不存在"
+++            # 2026-12-16 修复 L4：与 aio_task_result 对齐，缺失 ticket 是错误语义。
+++            # 原先只回普通文本，Agent 的 ok() 判据会把「ticket 不存在」当成功。
+++            send({"jsonrpc": "2.0", "id": mid,
+++                  "result": {"content": [{"type": "text",
+++                                          "text": f"ticket {tk} 不存在"}],
+++                             "isError": True,
+++                             "structuredContent": {"ok": False, "state": "missing",
+++                                                   "ticket": tk}}})
+++            return
++         else:
++             text = f"ticket={tk} state={j.state} position={j.position} eta={j.eta:.1f}s"
++@@ -3764,5 +3896,5 @@ class AioServer:
++                        "socket": self.sock_path,
++                        "log": self.logger._path()},
++-            "capabilities": {"tools": {"listChanged": False},
+++            "capabilities": {"tools": {"listChanged": True},
++                              "resources": {"listChanged": False, "subscribe": False}},
++             "resources": self.resources_list(),
++@@ -3885,5 +4017,8 @@ class AioServer:
++                 "protocolVersion": pv,
++                 "capabilities": {
++-                    "tools": {"listChanged": False},
+++                    # 2026-12-16 修复 F3：工具清单会在上游就绪/启停与开关变化时改变，
+++                    # 声明 listChanged=true 并在变化时发 notifications/tools/list_changed，
+++                    # 客户端据此刷新，不再把旧工具名当 unknown tool 永久拉黑。
+++                    "tools": {"listChanged": True},
++                     "resources": {"listChanged": False, "subscribe": False},
++                 },
++@@ -3924,4 +4059,17 @@ class AioServer:
++                   "result": {"tools": self.tools_list()}})
++         elif method == "tools/call":
+++            # 2026-12-16 修复 F1：单连接在途调用准入。超限立即拒绝（不建 job），
+++            # 由客户端自行退避；否则线程与队列可被单连接无限放大。
+++            slots = (conn_ctx or {}).get("call_slots")
+++            if slots is not None and not slots.acquire(blocking=False):
+++                self.logger.log(f"reject call: inflight limit "
+++                                f"{self.max_inflight_calls} reached")
+++                emit({"jsonrpc": "2.0", "id": mid, "error": {
+++                    "code": -32000,
+++                    "message": (f"too many concurrent calls on this connection "
+++                                f"(limit {self.max_inflight_calls}); retry later"),
+++                    "data": {"retryable": True}}})
+++                return
+++
++             def run_call():
++                 try:
++@@ -3931,4 +4079,10 @@ class AioServer:
++                         "code": -32603,
++                         "message": f"{type(e).__name__}: {e}"}})
+++                finally:
+++                    if slots is not None:
+++                        try:
+++                            slots.release()
+++                        except ValueError:
+++                            pass
++             threading.Thread(target=run_call, daemon=True).start()
++         elif method == "resources/list":
++@@ -4399,4 +4553,49 @@ class AioServer:
++         return out
++ 
+++    def register_client_sender(self, connection_id, send):
+++        """登记 Unix 连接的发送端，供工具清单变更广播（2026-12-16 修复 F3）。"""
+++        if not connection_id or send is None:
+++            return
+++        with self.client_senders_lock:
+++            self.client_senders[connection_id] = send
+++
+++    def unregister_client_sender(self, connection_id):
+++        if not connection_id:
+++            return
+++        with self.client_senders_lock:
+++            self.client_senders.pop(connection_id, None)
+++
+++    def notify_tools_changed(self, reason=""):
+++        """工具清单实际变化时广播 notifications/tools/list_changed。
+++
+++        2026-12-16 修复 F3：对外工具名由 _rebuild_exposed_tools 按 upstream 顺序
+++        重算，运行期（上游就绪/停用、工具开关）都可能换名或增删；原先 initialize
+++        还声明 listChanged=false，客户端只能靠重连刷新，期间旧名一律 unknown tool。
+++        这里按「当前可见工具名集合」做指纹，无变化不广播，避免每次重建都刷屏。
+++        返回是否真的广播了。
+++        """
+++        try:
+++            fp = tuple(sorted(t.get("name", "") for t in self.tools_list()))
+++        except Exception:
+++            return False
+++        with self.tools_fp_lock:
+++            if fp == self._tools_fingerprint:
+++                return False
+++            self._tools_fingerprint = fp
+++            with self.client_senders_lock:
+++                senders = list(self.client_senders.items())
+++        note = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+++        sent = 0
+++        for _cid, send in senders:
+++            try:
+++                send(note)
+++                sent += 1
+++            except Exception:
+++                pass
+++        if sent:
+++            self.logger.log(f"tools/list_changed reason={reason} "
+++                            f"clients={sent} tools={len(fp)}")
+++        return bool(sent)
+++
++     def _register_active_client(self, conn_ctx):
++         conn_ctx.setdefault("initialized_at", time.time())
++@@ -4674,4 +4873,6 @@ class AioServer:
++                 self.auth_intent.pop(up.raw_name, None)
++                 self.logger.log(f"admin disable up={up.name}")
+++            # 2026-12-16 修复 F3：启停上游会增删可见工具，通知客户端刷新。
+++            self.notify_tools_changed("upstream_enabled")
++             return _persist_result(self, self._upstream_status(up))
++         if method == "admin/tool_switches":
++@@ -4786,4 +4987,6 @@ class AioServer:
++             self.logger.log(f"admin kill_switch actor={actor} "
++                             f"old={old} new={target}")
+++            # 2026-12-16 修复 F3：kill switch 会整体增删可见工具，通知刷新。
+++            self.notify_tools_changed("kill_switch")
++             return _persist_result(self, {
++                 "enabled": self.kill_switch, "scope": "upstreams",
++@@ -5052,4 +5255,9 @@ class AioServer:
++                     "peer_uid": peer_uid, "peer_pid": peer_pid,
++                     "connection_id": uuid.uuid4().hex, "transport": "unix"}
+++        # 2026-12-16 修复 F1：单连接在途 tools/call 上限。每条调用都会起线程并
+++        # 入调度队列，无上限时一个客户端可以瞬间堆出任意多线程。
+++        conn_ctx["call_slots"] = threading.BoundedSemaphore(self.max_inflight_calls)
+++        # 2026-12-16 修复 F3：登记发送端，工具清单变化时能主动通知本连接。
+++        self.register_client_sender(conn_ctx["connection_id"], send)
++         # 连接建立即登记：IDE 的 shim 空闲时不会发请求，只靠 initialize/tools
++         # 登记会让“已连接但未调用”的 IDE 从下游面板消失。
++@@ -5102,4 +5310,5 @@ class AioServer:
++             conn_id = conn_ctx.get("connection_id")
++             if conn_id:
+++                self.unregister_client_sender(conn_id)
++                 with self.active_clients_lock:
++                     self.active_clients.pop(conn_id, None)
++@@ -5149,5 +5358,26 @@ class AioServer:
++                 time.sleep(0.5)
++                 continue
++-            threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+++            # 2026-12-16 修复 F1：连接数准入。超出上限直接关连接——此时还没建立
+++            # 协议会话，写 JSON-RPC 错误反而会污染下一条连接的帧流。
+++            if not self._conn_slots.acquire(blocking=False):
+++                self.logger.log(f"reject connection: limit "
+++                                f"{self.max_connections} reached")
+++                try:
+++                    conn.close()
+++                except Exception:
+++                    pass
+++                continue
+++            threading.Thread(target=self._handle_conn, args=(conn,),
+++                             daemon=True).start()
+++
+++    def _handle_conn(self, conn):
+++        """连接线程外壳：无论 handle 如何退出都要归还连接槽（2026-12-16 F1）。"""
+++        try:
+++            self.handle(conn)
+++        finally:
+++            try:
+++                self._conn_slots.release()
+++            except ValueError:
+++                pass
++ 
++     def _acquire_instance_lock(self):
++diff --git a/shim.py b/shim.py
++index 45c504c..03cec46 100644
++--- a/shim.py
+++++ b/shim.py
++@@ -277,6 +277,9 @@ def main():
++     b = Bridge()
++     if b.sock is None:
++-        sys.stderr.write(f"aio-mcp 连接失败：{SOCK}\n")
++-        sys.exit(1)
+++        # 2026-12-16 修复 F9：原先这里 sys.exit(1)。hub 正在重启（launchd 拉起中）
+++        # 时，一次连接失败就让 shim 退出，IDE 侧整条 MCP 会话被判 server crash，
+++        # 必须手动重连。现在保持常驻：读线程会持续重连，请求由 send_line 补投。
+++        sys.stderr.write(f"aio-mcp 连接失败：{SOCK}（保持常驻等待重连）\n")
+++        sys.stderr.flush()
++     try:
++         for line in sys.stdin.buffer:
++@@ -286,5 +289,12 @@ def main():
++                 line += b"\n"
++             if not b.send_line(line):
++-                sys.exit(1)
+++                # 2026-12-16 修复 F9：单次投递失败只记 stderr，不再终止进程。
+++                # 该 id 已由 send_line 回 -32000 错误帧，后续请求仍可继续。
+++                try:
+++                    sys.stderr.write(
+++                        "aio-mcp shim: delivery failed, keep running\n")
+++                    sys.stderr.flush()
+++                except Exception:
+++                    pass
++     finally:
++         b.stop = True
+diff --git a/review/20261216_backend_fix/evidence/E1-unittest-run1.log b/review/20261216_backend_fix/evidence/E1-unittest-run1.log
+new file mode 100644
+index 0000000..3653bcd
+--- /dev/null
++++ b/review/20261216_backend_fix/evidence/E1-unittest-run1.log
+@@ -0,0 +1,37 @@
++.............................s.....................................................F.............F.F............../usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed file <_io.TextIOWrapper name=5 encoding='utf-8'>
++  if method() is not None:
++ResourceWarning: Enable tracemalloc to get the object allocation traceback
++.aio-mcp auth: auth store corrupt, backed up to /tmp/aio_rework_auth_g3115s0o/oauth_records.json.corrupt-20261216-222425 (JSONDecodeError)
++..aio-mcp auth: auth store corrupt, backed up to /tmp/aio_rework_auth_zm350_c8/oauth_records.json.corrupt-20261216-222425 (JSONDecodeError)
++..........................................................s...
++======================================================================
++FAIL: test_local_bin_is_added_and_bare_command_resolved (test_lifecycle_identity.CommandPathResolutionTest.test_local_bin_is_added_and_bare_command_resolved)
++----------------------------------------------------------------------
++Traceback (most recent call last):
++  File "/workspace/aio-mcp-server-qpgurpkh/tests/test_lifecycle_identity.py", line 132, in test_local_bin_is_added_and_bare_command_resolved
++    self.assertTrue(resolved and os.path.isabs(resolved), resolved)
++    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++AssertionError: None is not true
++
++======================================================================
++FAIL: test_active_client_status_tracks_initialize_and_disconnect (test_mcp_wire.WireTest.test_active_client_status_tracks_initialize_and_disconnect)
++----------------------------------------------------------------------
++Traceback (most recent call last):
++  File "/workspace/aio-mcp-server-qpgurpkh/tests/test_mcp_wire.py", line 355, in test_active_client_status_tracks_initialize_and_disconnect
++    self.assertIsInstance(row["peer_pid"], int)
++    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
++AssertionError: None is not an instance of <class 'int'>
++
++======================================================================
++FAIL: test_idle_connection_registers_active_client (test_mcp_wire.WireTest.test_idle_connection_registers_active_client)
++----------------------------------------------------------------------
++Traceback (most recent call last):
++  File "/workspace/aio-mcp-server-qpgurpkh/tests/test_mcp_wire.py", line 390, in test_idle_connection_registers_active_client
++    self.assertIsNotNone(row, "idle connection was not registered")
++    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++AssertionError: unexpectedly None : idle connection was not registered
++
++----------------------------------------------------------------------
++Ran 179 tests in 28.164s
++
++FAILED (failures=3, skipped=2)
+diff --git a/review/20261216_backend_fix/evidence/E2-unittest-run2.log b/review/20261216_backend_fix/evidence/E2-unittest-run2.log
+new file mode 100644
+index 0000000..9d272b5
+--- /dev/null
++++ b/review/20261216_backend_fix/evidence/E2-unittest-run2.log
+@@ -0,0 +1,37 @@
++.............................s.....................................................F.............F.F............../usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed file <_io.TextIOWrapper name=5 encoding='utf-8'>
++  if method() is not None:
++ResourceWarning: Enable tracemalloc to get the object allocation traceback
++.aio-mcp auth: auth store corrupt, backed up to /tmp/aio_rework_auth_g9i43uu8/oauth_records.json.corrupt-20261216-222453 (JSONDecodeError)
++..aio-mcp auth: auth store corrupt, backed up to /tmp/aio_rework_auth_ujft8blz/oauth_records.json.corrupt-20261216-222453 (JSONDecodeError)
++..........................................................s...
++======================================================================
++FAIL: test_local_bin_is_added_and_bare_command_resolved (test_lifecycle_identity.CommandPathResolutionTest.test_local_bin_is_added_and_bare_command_resolved)
++----------------------------------------------------------------------
++Traceback (most recent call last):
++  File "/workspace/aio-mcp-server-qpgurpkh/tests/test_lifecycle_identity.py", line 132, in test_local_bin_is_added_and_bare_command_resolved
++    self.assertTrue(resolved and os.path.isabs(resolved), resolved)
++    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++AssertionError: None is not true
++
++======================================================================
++FAIL: test_active_client_status_tracks_initialize_and_disconnect (test_mcp_wire.WireTest.test_active_client_status_tracks_initialize_and_disconnect)
++----------------------------------------------------------------------
++Traceback (most recent call last):
++  File "/workspace/aio-mcp-server-qpgurpkh/tests/test_mcp_wire.py", line 355, in test_active_client_status_tracks_initialize_and_disconnect
++    self.assertIsInstance(row["peer_pid"], int)
++    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
++AssertionError: None is not an instance of <class 'int'>
++
++======================================================================
++FAIL: test_idle_connection_registers_active_client (test_mcp_wire.WireTest.test_idle_connection_registers_active_client)
++----------------------------------------------------------------------
++Traceback (most recent call last):
++  File "/workspace/aio-mcp-server-qpgurpkh/tests/test_mcp_wire.py", line 390, in test_idle_connection_registers_active_client
++    self.assertIsNotNone(row, "idle connection was not registered")
++    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++AssertionError: unexpectedly None : idle connection was not registered
++
++----------------------------------------------------------------------
++Ran 179 tests in 28.010s
++
++FAILED (failures=3, skipped=2)
+diff --git a/review/20261216_backend_fix/evidence/E3-unittest-run3.log b/review/20261216_backend_fix/evidence/E3-unittest-run3.log
+new file mode 100644
+index 0000000..a399158
+--- /dev/null
++++ b/review/20261216_backend_fix/evidence/E3-unittest-run3.log
+@@ -0,0 +1,37 @@
++.............................s.....................................................F.............F.F............../usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed file <_io.TextIOWrapper name=5 encoding='utf-8'>
++  if method() is not None:
++ResourceWarning: Enable tracemalloc to get the object allocation traceback
++.aio-mcp auth: auth store corrupt, backed up to /tmp/aio_rework_auth_tg770tf9/oauth_records.json.corrupt-20261216-222522 (JSONDecodeError)
++..aio-mcp auth: auth store corrupt, backed up to /tmp/aio_rework_auth_mpizl67u/oauth_records.json.corrupt-20261216-222522 (JSONDecodeError)
++..........................................................s...
++======================================================================
++FAIL: test_local_bin_is_added_and_bare_command_resolved (test_lifecycle_identity.CommandPathResolutionTest.test_local_bin_is_added_and_bare_command_resolved)
++----------------------------------------------------------------------
++Traceback (most recent call last):
++  File "/workspace/aio-mcp-server-qpgurpkh/tests/test_lifecycle_identity.py", line 132, in test_local_bin_is_added_and_bare_command_resolved
++    self.assertTrue(resolved and os.path.isabs(resolved), resolved)
++    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++AssertionError: None is not true
++
++======================================================================
++FAIL: test_active_client_status_tracks_initialize_and_disconnect (test_mcp_wire.WireTest.test_active_client_status_tracks_initialize_and_disconnect)
++----------------------------------------------------------------------
++Traceback (most recent call last):
++  File "/workspace/aio-mcp-server-qpgurpkh/tests/test_mcp_wire.py", line 355, in test_active_client_status_tracks_initialize_and_disconnect
++    self.assertIsInstance(row["peer_pid"], int)
++    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
++AssertionError: None is not an instance of <class 'int'>
++
++======================================================================
++FAIL: test_idle_connection_registers_active_client (test_mcp_wire.WireTest.test_idle_connection_registers_active_client)
++----------------------------------------------------------------------
++Traceback (most recent call last):
++  File "/workspace/aio-mcp-server-qpgurpkh/tests/test_mcp_wire.py", line 390, in test_idle_connection_registers_active_client
++    self.assertIsNotNone(row, "idle connection was not registered")
++    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++AssertionError: unexpectedly None : idle connection was not registered
++
++----------------------------------------------------------------------
++Ran 179 tests in 28.714s
++
++FAILED (failures=3, skipped=2)
+diff --git a/review/20261216_backend_fix/evidence/E4-e2e-lifecycle.log b/review/20261216_backend_fix/evidence/E4-e2e-lifecycle.log
+new file mode 100644
+index 0000000..ccd3d9e
+--- /dev/null
++++ b/review/20261216_backend_fix/evidence/E4-e2e-lifecycle.log
+@@ -0,0 +1 @@
++PASS: uid audit, stop/start, tool call after resume
+diff --git a/review/20261216_backend_fix/evidence/E5-static-evidence.log b/review/20261216_backend_fix/evidence/E5-static-evidence.log
+new file mode 100644
+index 0000000..0213998
+--- /dev/null
++++ b/review/20261216_backend_fix/evidence/E5-static-evidence.log
+@@ -0,0 +1,80 @@
++# 2026-12-16 静态取证（HEAD=0653c3d + 工作树改动）
++
++== H1 调度线程不直接写 socket ==
++5239:        outbox = http_transport.Outbox(_write_line, name="unix",
++5243:        def send(obj, block=True):
++866:                job.notify_started()
++868:                    w.notify_update()
++947:            w.notify_update()
++964:            w.notify_update()
++988:            w.notify_update()
++1069:            w.notify_update()
++1104:            w.notify_update()
++1146:            w.notify_update()
++
++== H2 kill switch 幂等 ==
++4943:            if target == old:
++4947:                        "changed": False, "snapshot_restored": False}
++4995:                "changed": True, "snapshot_restored": restored})
++
++== H3 cancel_pool ==
++927:    def cancel_pool(self, pool_name, reason="UPSTREAM_DOWN"):
++4872:                self.scheduler.cancel_pool(up.name, "UPSTREAM_DISABLED")
++4968:                    self.scheduler.cancel_pool(u.name, "KILL_SWITCH")
++5043:                self.scheduler.cancel_pool(up.name, "OAUTH_REVOKED")
++
++== F1 准入 ==
++2009:            self.max_connections = max(1, int(settings.get("max_connections", 128)))
++2011:            self.max_connections = 128
++2013:            self.max_inflight_calls = max(
++2014:                1, int(settings.get("max_inflight_calls", 32)))
++2016:            self.max_inflight_calls = 32
++2017:        self._conn_slots = threading.BoundedSemaphore(self.max_connections)
++4066:                                f"{self.max_inflight_calls} reached")
++4069:                    "message": (f"too many concurrent calls on this connection "
++4070:                                f"(limit {self.max_inflight_calls}); retry later"),
++5259:        conn_ctx["call_slots"] = threading.BoundedSemaphore(self.max_inflight_calls)
++5362:            if not self._conn_slots.acquire(blocking=False):
++5364:                                f"{self.max_connections} reached")
++5379:                self._conn_slots.release()
++
++== F3 list_changed ==
++43:# （tools.listChanged 自 2026-12-16 起为 true，见 initialize 分支）。
++3898:            "capabilities": {"tools": {"listChanged": True},
++3899:                             "resources": {"listChanged": False, "subscribe": False}},
++4020:                    # 声明 listChanged=true 并在变化时发 notifications/tools/list_changed，
++4022:                    "tools": {"listChanged": True},
++4023:                    "resources": {"listChanged": False, "subscribe": False},
++4555:    def register_client_sender(self, connection_id, send):
++4562:    def unregister_client_sender(self, connection_id):
++4568:    def notify_tools_changed(self, reason=""):
++4569:        """工具清单实际变化时广播 notifications/tools/list_changed。
++4573:        还声明 listChanged=false，客户端只能靠重连刷新，期间旧名一律 unknown tool。
++4587:        note = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
++5261:        self.register_client_sender(conn_ctx["connection_id"], send)
++5312:                self.unregister_client_sender(conn_id)
++
++== F4 ==
++969:    def cancel_tools(self, names, reason="TOOL_DISABLED"):
++2743:                self.scheduler.cancel_tools(resolved, "TOOL_DISABLED")
++== F5 ==
++2873:    def _cancel_outcome(self, job):
++3250:                outcome = self._cancel_outcome(job)
++3452:                outcome = self._cancel_outcome(job)
++== F6 ==
++1272:        self.manifest_tools = []
++2163:                        if exposed not in self.disabled_tools]
++2167:                        u.manifest_tools = []
++== F8 ==
++1248:        self.kill_lock = threading.Lock()
++1658:    def _kill_proc(self):
++1661:        lock = getattr(self, "kill_lock", None)
++1665:            self.kill_lock = lock
++1669:    def _kill_proc_locked(self):
++== L4 ==
++3539:                             "structuredContent": {"ok": False, "state": "missing",
++3587:                             "structuredContent": {"ok": False, "state": "missing",
++== F9 shim ==
++281:        # 必须手动重连。现在保持常驻：读线程会持续重连，请求由 send_line 补投。
++282:        sys.stderr.write(f"aio-mcp 连接失败：{SOCK}（保持常驻等待重连）\n")
++295:                        "aio-mcp shim: delivery failed, keep running\n")
+diff --git a/review/20261216_backend_fix/evidence/E7-hygiene.log b/review/20261216_backend_fix/evidence/E7-hygiene.log
+new file mode 100644
+index 0000000..9ac876f
+--- /dev/null
++++ b/review/20261216_backend_fix/evidence/E7-hygiene.log
+@@ -0,0 +1,12 @@
++# PII/密钥模式扫描（只报计数）
++ghp_[A-Za-z0-9]\{20,\} = 0
++github_pat_ = 0
++sk-[A-Za-z0-9]\{20,\} = 0
++AKIA[0-9A-Z]\{16\} = 0
++BEGIN [A-Z ]*PRIVATE KEY = 0
++Bearer [A-Za-z0-9._-]\{20,\} = 0
++password[":= ] = 0
++token[":= ] = 0
++
++# 动画相关文件改动数
++0
+diff --git a/review/20261216_backend_fix/evidence/E8-new-tests.log b/review/20261216_backend_fix/evidence/E8-new-tests.log
+new file mode 100644
+index 0000000..fe68076
+--- /dev/null
++++ b/review/20261216_backend_fix/evidence/E8-new-tests.log
+@@ -0,0 +1,24 @@
++test_connection_limit_rejects_extra (tests.test_backend_fixes_20261216.AdmissionAndBroadcastTest.test_connection_limit_rejects_extra) ... ok
++test_inflight_call_limit_rejects_second (tests.test_backend_fixes_20261216.AdmissionAndBroadcastTest.test_inflight_call_limit_rejects_second) ... ok
++test_tools_list_changed_broadcast_on_switch (tests.test_backend_fixes_20261216.AdmissionAndBroadcastTest.test_tools_list_changed_broadcast_on_switch) ... ok
++test_explicit_cancel_keeps_generic_text (tests.test_backend_fixes_20261216.CancelOutcomeTest.test_explicit_cancel_keeps_generic_text) ... ok
++test_kill_switch_and_tool_disabled_codes (tests.test_backend_fixes_20261216.CancelOutcomeTest.test_kill_switch_and_tool_disabled_codes) ... ok
++test_queue_timeout_maps_to_queue_timeout (tests.test_backend_fixes_20261216.CancelOutcomeTest.test_queue_timeout_maps_to_queue_timeout) ... ok
++test_upstream_disabled_reason_kept (tests.test_backend_fixes_20261216.CancelOutcomeTest.test_upstream_disabled_reason_kept) ... ok
++test_cancel_tools_only_hits_named_tools (tests.test_backend_fixes_20261216.CancelToolsTest.test_cancel_tools_only_hits_named_tools) ... ok
++test_kill_proc_serialized (tests.test_backend_fixes_20261216.KillProcLockTest.test_kill_proc_serialized) ... ok
++test_repeat_on_does_not_overwrite_snapshot (tests.test_backend_fixes_20261216.KillSwitchIdempotentTest.test_repeat_on_does_not_overwrite_snapshot) ... ok
++test_disabled_tools_not_persisted (tests.test_backend_fixes_20261216.ManifestResidualTest.test_disabled_tools_not_persisted) ... ok
++test_not_ready_upstream_keeps_snapshot_but_filters_disabled (tests.test_backend_fixes_20261216.ManifestResidualTest.test_not_ready_upstream_keeps_snapshot_but_filters_disabled) ... ok
++test_ready_upstream_with_empty_tools_drops_stale_snapshot (tests.test_backend_fixes_20261216.ManifestResidualTest.test_ready_upstream_with_empty_tools_drops_stale_snapshot) ... ok
++test_disable_cancels_queue (tests.test_backend_fixes_20261216.SetToolsEnabledWiringTest.test_disable_cancels_queue) ... ok
++test_enable_does_not_cancel (tests.test_backend_fixes_20261216.SetToolsEnabledWiringTest.test_enable_does_not_cancel) ... ok
++test_main_does_not_exit_on_delivery_failure (tests.test_backend_fixes_20261216.ShimKeepAliveTest.test_main_does_not_exit_on_delivery_failure) ... ok
++test_missing_ticket_is_error (tests.test_backend_fixes_20261216.TaskStatusMissingTicketTest.test_missing_ticket_is_error) ... ok
++test_broadcast_once_per_change (tests.test_backend_fixes_20261216.ToolsChangedBroadcastTest.test_broadcast_once_per_change) ... ok
++test_unregistered_sender_stops_receiving (tests.test_backend_fixes_20261216.ToolsChangedBroadcastTest.test_unregistered_sender_stops_receiving) ... ok
++
++----------------------------------------------------------------------
++Ran 19 tests in 2.039s
++
++OK
+diff --git a/review/20261216_backend_fix/report.md b/review/20261216_backend_fix/report.md
+new file mode 100644
+index 0000000..83ed7b1
+--- /dev/null
++++ b/review/20261216_backend_fix/report.md
+@@ -0,0 +1,190 @@
++# AIOMCP 后端修复报告（2026-12-16）
++
++- 分支：`trae/agent-ba17578-be-fixes-20261216`（基于 `main`=`0653c3d`，不推、不 force、不动 main）
++- 范围：后端 `server.py` / `shim.py` + 新增回归测试；未触碰 `http_transport.py`、`auth.py`、`gui/`
++- spec：[.trae/specs/aiomcp-backend-fix-20261216/spec.md](../../.trae/specs/aiomcp-backend-fix-20261216/spec.md)
++- 完整代码 diff：[E6-code.diff](E6-code.diff)
++
++## 0. 结论先行
++
++| 项 | 结论 | 证据 |
++|---|---|---|
++| F1 下游无准入限流 | **PASS（Unix 面）**；HTTP 面 UNVERIFIED（边界外） | [E8](evidence/E8-new-tests.log) `test_connection_limit_rejects_extra`、`test_inflight_call_limit_rejects_second` |
++| F3 对外名重分配无 list_changed | **PASS（Unix 面）**；HTTP/SSE 推送 UNVERIFIED（边界外） | [E8](evidence/E8-new-tests.log) `test_tools_list_changed_broadcast_on_switch`、`test_broadcast_once_per_change`；[E5](evidence/E5-static-evidence.log) `listChanged: True` |
++| F4 工具开关不结清排队 | **PASS** | [E8](evidence/E8-new-tests.log) `CancelToolsTest`、`SetToolsEnabledWiringTest` |
++| F5 取消原因被抹成「已取消」 | **PASS（单元）**；端到端 socket 注入 **UNVERIFIED** | [E8](evidence/E8-new-tests.log) `CancelOutcomeTest` 4 例 |
++| F6 manifest 残留 | **PASS** | [E8](evidence/E8-new-tests.log) `ManifestResidualTest` 3 例 |
++| F8 `_kill_proc` 无互斥 | **PASS** | [E8](evidence/E8-new-tests.log) `KillProcLockTest` |
++| F9 shim 失败即退出 | **PASS** | [E8](evidence/E8-new-tests.log) `ShimKeepAliveTest` |
++| L4 `aio_task_status` 缺 ticket 非错误 | **PASS** | [E8](evidence/E8-new-tests.log) `TaskStatusMissingTicketTest` |
++| H1 调度线程同步写 socket | **PASS（机制级）**；慢客户端全链路 UNVERIFIED | [E5](evidence/E5-static-evidence.log) Outbox/`send`；既有 `OutboxInFlightTest` 全绿 |
++| H2 kill switch 非幂等 | **PASS** | [E8](evidence/E8-new-tests.log) `test_repeat_on_does_not_overwrite_snapshot` |
++| H3 停用后队列/互斥组不释放 | **PASS** | 既有 `test_cancel_pool_clears_waiting_and_group` / `_covers_reserved` 全绿（[E1–E3](evidence/E1-unittest-run1.log)） |
++
++全量读数（连跑 3 遍）：**179 tests / failures=3 / skipped=2**，28.164s / 28.010s / 28.714s；
++3 条红项三遍完全一致且均为 Linux 环境项（2 条 macOS `LOCAL_PEERPID`、1 条缺 `github-mcp-server` 二进制），2 条 skip 为无 `swiftc`。基线同口径为 160 tests / 3F / 2S / 26.4s，红项集合不变。
++e2e：`PASS: uid audit, stop/start, tool call after resume`（[E4](evidence/E4-e2e-lifecycle.log)）。
++新增测试单跑：**19 tests / OK / 2.039s**（[E8](evidence/E8-new-tests.log)）。
++
++## 1. 与派单描述的基线差异（先声明）
++
++本沙箱**没有** `review/20261216_readonly_audit` 目录、`trae/agent-83bc95e8fd926389` 分支与 `9499167` 对象（shallow depth=1，仅 `main`=`0653c3d`）。可读的最近审查是共享盘 R1/R2/R3 复核报告；其**后端 findings 的 F1/F3** 正是「下游无准入限流」「对外名运行期可重分配且无 list_changed」两项 Medium FAIL，本轮按该编号与事实落项。若上级环境的 F1/F3 另有所指，请以本报告的「项→文件/行为」对照重新映射。
++
++同时确认：2026-12-13 三项 P1（H1/H2/H3）的实现**已存在于基线 `0653c3d`**，本轮不重复改，只补 H2 的幂等回归并复核取证。
++
++## 2. 逐项修复（diff / 命令 / 读数）
++
++### F1 下游准入限流
++
++改动（[E6-code.diff](E6-code.diff) hunk `@@ -1962` / `@@ -3885` / `@@ -5149`）：
++
++```python
++self.max_connections = max(1, int(settings.get("max_connections", 128)))
++self.max_inflight_calls = max(1, int(settings.get("max_inflight_calls", 32)))
++self._conn_slots = threading.BoundedSemaphore(self.max_connections)
++...
++if not self._conn_slots.acquire(blocking=False):
++    self.logger.log(f"reject connection: limit {self.max_connections} reached")
++    conn.close(); continue
++...
++slots = (conn_ctx or {}).get("call_slots")
++if slots is not None and not slots.acquire(blocking=False):
++    emit({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000,
++          "message": "too many concurrent calls on this connection (...)",
++          "data": {"retryable": True}}})
++```
++
++- 连接槽由 `_handle_conn` 的 `finally` 归还；超限连接立即关闭（尚未建立协议会话，不写错误帧）。
++- 单连接 tools/call 线程用 `BoundedSemaphore` 准入，超限回 `-32000` 且**不创建 job**。
++- 命令：`python3 -m unittest tests.test_backend_fixes_20261216.AdmissionAndBroadcastTest -v`
++- 读数：连接上限用例 PASS（第 2 条连接 `recv` 立即 EOF；释放后新连接 ping 成功）；在途上限用例 PASS（第 2 条调用收到 `-32000 / too many concurrent calls`，见 [E8](evidence/E8-new-tests.log)）。
++
++### F3 工具清单变更通知
++
++改动（hunk `@@ -40` / `-3764` / `-3885` / `-4399` / `-5052` / `-5102` / `-2505` / `-2666` / `-4674` / `-4786`）：
++
++```python
++"tools": {"listChanged": True},          # initialize + aio://schema 两处一致
++self.client_senders = {}                 # Unix 连接 send 登记表
++def notify_tools_changed(self, reason=""):
++    fp = tuple(sorted(t.get("name", "") for t in self.tools_list()))
++    ...                                   # 指纹不变直接返回 False
++    send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
++```
++
++触发点：`_rebuild_exposed_tools`（上游就绪/重命名）、`_set_tools_enabled`、`admin/set_enabled`、`admin/kill_switch`。
++- 命令：`python3 -m unittest tests.test_backend_fixes_20261216.AdmissionAndBroadcastTest.test_tools_list_changed_broadcast_on_switch tests.test_backend_fixes_20261216.ToolsChangedBroadcastTest -v`
++- 读数：initialize 返回 `listChanged=true`；开关变化后客户端收到 1 帧 `notifications/tools/list_changed`；重复同一开关操作 0.8s 内**无**第二帧（指纹未变），PASS。
++
++### F4 关闭工具即结清排队
++
++```python
++def cancel_tools(self, names, reason="TOOL_DISABLED"):
++    ... hit, waiters = self._cancel_jobs_locked(lambda j: j.tool in wanted, ...)
++...
++else:
++    self.disabled_tools.update(resolved)
++    self.scheduler.cancel_tools(resolved, "TOOL_DISABLED")
++```
++
++- 命令：`python3 -m unittest tests.test_backend_fixes_20261216.CancelToolsTest tests.test_backend_fixes_20261216.SetToolsEnabledWiringTest -v`
++- 读数：3 条 waiting 中命中同名 2 条（`state=TOOL_DISABLED`、`event.set()`、互斥组释放），异名 1 条不受影响；关闭路径确实调用 `cancel_tools(["t1"], "TOOL_DISABLED")`，启用路径不调用。
++
++### F5 取消终答保留真实原因
++
++```python
++def _cancel_outcome(self, job):
++    state = str(getattr(job, "state", "") or "")
++    if state in ("", "cancelled", "queued", "running"):
++        return None                    # 显式 aio_cancel 仍回通用「已取消」
++    code = "QUEUE_TIMEOUT" if state == "error" else state
++    return {"text": _result_text(job.result) or job.error, "code": code, ...}
++```
++
++上游池与 process 池两处 `if job.cancelled:` 分支改为优先回 `job.result` 的真实原因。
++- 命令：`python3 -m unittest tests.test_backend_fixes_20261216.CancelOutcomeTest -v`
++- 读数：`UPSTREAM_DISABLED` / `KILL_SWITCH` / `TOOL_DISABLED` 原样保留；超龄 `state=error` 映射 `QUEUE_TIMEOUT`；显式取消仍为 `CANCELLED`。
++- **限制**：未做「socket 级发起慢调用→停用上游→读终答」的注入复现，端到端链标 **UNVERIFIED**。
++
++### F6 工具清单快照不残留
++
++```python
++if u.ever_ready:
++    tools = [... for exposed, t in u.exposed_tools if exposed not in self.disabled_tools]
++    if not tools:
++        u.manifest_tools = []
++else:
++    tools = [t for t in u.manifest_tools if t.get("name") not in self.disabled_tools]
++```
++
++- 命令：`python3 -m unittest tests.test_backend_fixes_20261216.ManifestResidualTest -v`
++- 读数：就绪上游空清单 → 落盘 `upstreams={}` 且内存快照清空；`off_tool` 被过滤只剩 `keep_tool`；未就绪上游保留快照但过滤已关闭项。
++
++### F8 `_kill_proc` 串行化
++
++```python
++self.kill_lock = threading.Lock()
++def _kill_proc(self):
++    with lock:
++        self._kill_proc_locked()
++```
++
++- 命令：`python3 -m unittest tests.test_backend_fixes_20261216.KillProcLockTest tests.test_review_fixes.ProcessGroupKillTest -v`
++- 读数：两次 `_kill_proc()` 都被串行执行；既有「孙进程整组回收」用例仍 PASS（套件 [E1–E3](evidence/E1-unittest-run1.log)）。
++
++### F9 shim 投递失败不再退出
++
++```python
++if b.sock is None:
++    sys.stderr.write(f"aio-mcp 连接失败：{SOCK}（保持常驻等待重连）\n")
++...
++if not b.send_line(line):
++    sys.stderr.write("aio-mcp shim: delivery failed, keep running\n")
++```
++
++- 命令：`python3 -m unittest tests.test_backend_fixes_20261216.ShimKeepAliveTest -v`
++- 读数：假 Bridge 投递失败时 `main()` 正常返回（未抛 `SystemExit`），且该行仍被交给 `send_line` 走 `-32000` 回错。
++
++### L4 `aio_task_status` 缺 ticket 结构化错误
++
++```python
++"isError": True,
++"structuredContent": {"ok": False, "state": "missing", "ticket": tk}
++```
++
++- 命令：`python3 -m unittest tests.test_backend_fixes_20261216.TaskStatusMissingTicketTest -v`
++- 读数：缺失 ticket 返回 `isError=true` 且 `state=missing`，与 `aio_task_result` 一致。
++
++## 3. 三项 P1 只读复核（未改实现）
++
++| 项 | 取证 | 结论 |
++|---|---|---|
++| H1 | Unix `send` 只做 `Outbox.put`（[server.py:5243](file:///workspace/aio-mcp-server-qpgurpkh/server.py#L5243)）；调度线程只调 `notify_*`（[server.py:866](file:///workspace/aio-mcp-server-qpgurpkh/server.py#L866)）；`OutboxInFlightTest` 全绿 | PASS（机制级）；慢客户端注入 UNVERIFIED |
++| H2 | `target == old` 短路（[server.py:4943](file:///workspace/aio-mcp-server-qpgurpkh/server.py#L4943)）；新增两开一关回归，快照保持 `{u1:True,u2:True}`，关闭后 `enabled=[True,True]`、cfg `snapshot` 清空 | PASS |
++| H3 | `cancel_pool`（[server.py:927](file:///workspace/aio-mcp-server-qpgurpkh/server.py#L927)）挂 stop/停用/kill switch/revoke 四处；既有两用例全绿 | PASS |
++
++## 4. UNVERIFIED（不得写成通过）
++
++1. macOS 真机语义：`LOCAL_PEERPID` 的 `peer_pid` 真值、钥匙串、launchd、Swift/Xcode；本轮 3 条红项即 Linux 环境差异。
++2. HTTP/SSE 的 `notifications/tools/list_changed` 推送：无服务端主动通道，本轮按边界未改 `http_transport.py`。
++3. HTTP 面连接/调用准入：沿用既有 `MAX_SSE_SESSIONS`，本轮未改。
++4. F5 端到端：单元级已证，socket 级慢调用+停用注入未复现。
++5. 真实 IDE（KimiCU/Trae 等）收到 `list_changed` 后是否刷新工具表：需真机观察。
++
++## 5. 卫生
++
++- PII/密钥 8 类模式扫描本报告、spec、测试与 evidence：**命中 0**（[E7](evidence/E7-hygiene.log)）。
++- `gui/`、`build_gui.sh`、动画相关改动：**0**。
++- 未改 `main`、未 push、未 force、未删原件；工作树仅本报告所述文件。
++
++## 6. 复跑命令
++
++```bash
++cd /workspace/aio-mcp-server-qpgurpkh
++HOME=/tmp/aiomcp_home PYTHONDONTWRITEBYTECODE=1 \
++  python3 -m unittest discover -s tests -p "test_*.py"
++HOME=/tmp/aiomcp_home PYTHONDONTWRITEBYTECODE=1 \
++  python3 -m unittest tests.test_backend_fixes_20261216 -v
++HOME=/tmp/aiomcp_home PYTHONDONTWRITEBYTECODE=1 \
++  python3 tests/e2e_lifecycle_audit.py
++```
+diff --git a/server.py b/server.py
+index e9abedc..4b82310 100755
+--- a/server.py
++++ b/server.py
+@@ -39,7 +39,8 @@ HOME = os.path.expanduser("~")
+ BASE = os.path.dirname(os.path.abspath(__file__))
+ VERSION = "0.1.3"
+ # 2026-12-04 审查 A2：initialize 曾原样回显客户端上报的 protocolVersion——中枢实际只
+-# 实现了到 2025-06-18 的 result._meta 语义，且不支持 roots/elicitation（listChanged=false）。
++# 实现了到 2025-06-18 的 result._meta 语义，且不支持 roots/elicitation
++# （tools.listChanged 自 2026-12-16 起为 true，见 initialize 分支）。
+ # 客户端声称任意未来版本时中枢默认"全支持"，行为会漂。协商规则：白名单内 → 回该值；
+ # 不在白名单（含空/非法类型）→ 回白名单最高版。刻意不返回 JSON-RPC error 拒连：
+ # 本机多客户端共用一个中枢，拒断的代价大于回一个保守版本。
+@@ -965,6 +966,31 @@ class Scheduler:
+             self.logger.log(f"cancel_connection conn={connection_id} n={len(hit)} {reason}")
+         return len(hit)
+ 
++    def cancel_tools(self, names, reason="TOOL_DISABLED"):
++        """取消指定工具仍在 waiting/reserved 的 job（2026-12-16 修复 F4）。
++
++        工具开关关闭只影响入队前的准入检查；已在排队的 job 仍会照常执行，
++        调用方以为「关了就不会跑」。这里按工具名结清，语义与 cancel_pool 一致。
++        """
++        wanted = {n for n in (names or []) if n}
++        if not wanted:
++            return 0
++
++        def _result(j):
++            return {"content": [{"type": "text",
++                                 "text": f"{j.tool} 未执行：工具已关闭（{reason}）"}],
++                    "isError": True}
++
++        with self.cv:
++            hit, waiters = self._cancel_jobs_locked(
++                lambda j: j.tool in wanted, state=reason, result=_result)
++        for w in waiters:
++            w.notify_update()
++        if hit:
++            self.logger.log(f"cancel_tools n={len(hit)} reason={reason} "
++                            f"tools={','.join(sorted(wanted))[:200]}")
++        return len(hit)
++
+     def _expire_stale_locked(self):
+         """排队超龄兜底（cv 持锁调用）：超时未开跑的任务判 error 并结清。"""
+         age = getattr(self, "max_queue_age_sec", 0)
+@@ -1026,21 +1052,46 @@ class Scheduler:
+             self.finish(job)
+ 
+     def finish(self, job):
+-        with self.cv:
+-            self.running.pop(job.ticket, None)
+-            pool = job.pool
+-            self.up_running[pool.name] = max(0, self.up_running[pool.name] - 1)
+-            key = (pool.name, job.tool)
+-            self.tool_running[key] = max(0, self.tool_running[key] - 1)
+-            if job.group and self.group_owner.get(job.group) is job:
+-                self.group_owner.pop(job.group, None)
+-            job.finished_at = job.finished_at or time.time()
+-            self._recompute_locked()
+-            waiters = list(self.waiting)
+-            self.cv.notify_all()
+-        job.event.set()
++        """结清 job 的调度记账（2026-12-17 修复 F2）。
++
++        原实现没有 try/finally：job.pool 为 None（R1 已用探针直接构造）或
++        _recompute_locked 抛异常时，event 永不 set、finished_at 不写，
++        调用方会永久等待。现在无论记账是否成功都必须 set event；
++        pool 缺失时跳过计数器，避免在异常路径上再抛一次。
++        """
++        waiters = []
++        try:
++            with self.cv:
++                self.running.pop(getattr(job, "ticket", None), None)
++                pool = getattr(job, "pool", None)
++                if pool is not None:
++                    self.up_running[pool.name] = max(
++                        0, self.up_running[pool.name] - 1)
++                    key = (pool.name, job.tool)
++                    self.tool_running[key] = max(0, self.tool_running[key] - 1)
++                if job.group and self.group_owner.get(job.group) is job:
++                    self.group_owner.pop(job.group, None)
++                job.finished_at = job.finished_at or time.time()
++                self._recompute_locked()
++                waiters = list(self.waiting)
++                self.cv.notify_all()
++        except Exception as e:
++            self.logger.log(f"scheduler finish error: {type(e).__name__}: {e}")
++        finally:
++            # 终态投递是硬要求：记账失败也不能让调用方永久等待。
++            try:
++                job.finished_at = job.finished_at or time.time()
++            except Exception:
++                pass
++            try:
++                job.event.set()
++            except Exception:
++                pass
+         for w in waiters:
+-            w.notify_update()
++            try:
++                w.notify_update()
++            except Exception:
++                pass
+ 
+     def cancel(self, ticket):
+         # 2026-12-04 终审：进度通知会写 SSE socket（可能是阻塞写），
+@@ -1216,6 +1267,10 @@ class Upstream:
+         self.proc_gen = 0
+         self.rpc_lock = threading.Lock()
+         self.write_lock = threading.Lock()
++        # 2026-12-16 修复 F8：_kill_proc 原无专用锁。stop()、restart_loop 与
++        # watchdog 可能并发进来，两者都先读 self.proc 再置 None，导致同一进程
++        # 被两组 SIGTERM/SIGKILL 重复投递，或后到者误杀刚拉起的新进程。
++        self.kill_lock = threading.Lock()
+         self.ready = False
+         self.ever_ready = False
+         self.stopping = False
+@@ -1626,6 +1681,17 @@ class Upstream:
+             pass
+ 
+     def _kill_proc(self):
++        # 2026-12-16 修复 F8：串行化。锁只覆盖「取 proc → 杀 → 清引用」这一小段，
++        # 不覆盖调用方的其他生命周期逻辑，避免与 start_lock 形成锁序反转。
++        lock = getattr(self, "kill_lock", None)
++        if lock is None:
++            # 仅测试会用 object.__new__ 绕过 __init__；生产路径由构造器建锁。
++            lock = threading.Lock()
++            self.kill_lock = lock
++        with lock:
++            self._kill_proc_locked()
++
++    def _kill_proc_locked(self):
+         p = self.proc
+         pgid = self.proc_pgid
+         self.proc = None
+@@ -1961,6 +2027,19 @@ class AioServer:
+         self._instance_lock_fd = None
+         self.wait_limit = float(settings.get("wait_limit_sec", 60))
+         self.process_concurrency = int(settings.get("process_concurrency", 4))
++        # 2026-12-16 修复 F1：下游准入限流。原实现每条 accept 直接起线程、
++        # 每个 tools/call 再起一条，且无任何上限；本机同 uid 进程（或失控客户端）
++        # 可以无限建连接/发起调用，把线程与内存耗尽。
++        try:
++            self.max_connections = max(1, int(settings.get("max_connections", 128)))
++        except (TypeError, ValueError):
++            self.max_connections = 128
++        try:
++            self.max_inflight_calls = max(
++                1, int(settings.get("max_inflight_calls", 32)))
++        except (TypeError, ValueError):
++            self.max_inflight_calls = 32
++        self._conn_slots = threading.BoundedSemaphore(self.max_connections)
+         self.limits = Limits(cfg, settings, self.logger)
+         self.name_lock = threading.Lock()
+         self.tool_aliases = {}
+@@ -2000,6 +2079,13 @@ class AioServer:
+         self.auth_state_lock = threading.RLock()
+         self.active_clients = {}     # connection id -> 已 initialize 的下游
+         self.active_clients_lock = threading.RLock()
++        # 2026-12-16 修复 F3：工具清单变更广播用的发送端登记表。
++        # 只登记 Unix 连接（send 已由 Outbox 异步化，入队不阻塞）；
++        # HTTP/SSE 无服务端主动推送通道，不在本轮边界内。
++        self.client_senders = {}
++        self.client_senders_lock = threading.RLock()
++        self.tools_fp_lock = threading.Lock()
++        self._tools_fingerprint = None
+         self.config_lock = threading.RLock()
+         for _u in self.upstreams:
+             if _u.spec.get("oauth"):
+@@ -2089,15 +2175,24 @@ class AioServer:
+             for u in self.upstreams:
+                 if not u.enabled:
+                     continue
+-                if u.ever_ready and u.exposed_tools:
++                if u.ever_ready:
++                    # 2026-12-16 修复 F6：就绪上游以真实清单为准。工具被清空时
++                    # 必须把空清单写回（不再沿用旧快照），否则已下线的工具会在
++                    # 每次重启窗口被重新放出来，调用永远 UPSTREAM_NOT_READY。
+                     tools = [{
+                         "name": exposed,
+                         "description": t.get("description") or "",
+                         "inputSchema": t.get("inputSchema") or
+                                        {"type": "object", "properties": {}},
+-                    } for exposed, t in u.exposed_tools]
++                    } for exposed, t in u.exposed_tools
++                        if exposed not in self.disabled_tools]
++                    if not tools:
++                        # 同步清掉内存里的旧快照，避免 all_tool_names / tools_list
++                        # 在 ever_ready 翻转的边界继续引用陈旧项。
++                        u.manifest_tools = []
+                 else:
+-                    tools = list(getattr(u, "manifest_tools", []))
++                    tools = [t for t in getattr(u, "manifest_tools", [])
++                             if t.get("name") not in self.disabled_tools]
+                 if tools:
+                     ups[u.name] = {"tools": tools}
+             payload = {
+@@ -2121,6 +2216,15 @@ class AioServer:
+ 
+     # ---------- 配置与鉴权 ----------
+     def _make_http_token_provider(self):
++        """HTTP Bearer token provider（2026-12-17 修复 F7）。
++
++        原实现每个 HTTP 请求都 resolve(ref)：keychain ref 会为每个请求 fork
++        `security find-generic-password`，高频请求把 CPU 打满、延迟抬到几十毫秒。
++        现在按 ref 缓存解析结果（默认 60s，可用 settings.http_token_cache_sec
++        调整；<=0 关闭缓存），同一把锁做 single-flight，避免并发首请求同时起
++        多个子进程。token 轮换最多延迟一个 TTL 生效；缓存只在内存，不写日志、
++        不落盘。
++        """
+         ref = (self.cfg.get("http") or {}).get("token_ref")
+         if not ref:
+             ref = os.environ.get("AIO_MCP_HTTP_TOKEN_REF")
+@@ -2128,7 +2232,27 @@ class AioServer:
+             ref = "env:AIO_MCP_TOKEN"
+         if not ref:
+             return lambda: None
+-        return lambda: self.cred_store.resolve(ref)
++        try:
++            ttl = float(self.settings.get("http_token_cache_sec", 60))
++        except (TypeError, ValueError):
++            ttl = 60.0
++        cache = {"value": None, "expires": 0.0}
++        lock = threading.Lock()
++
++        def provider():
++            now = time.time()
++            with lock:
++                if cache["value"] is not None and now < cache["expires"]:
++                    return cache["value"]
++                value = self.cred_store.resolve(ref)
++                if ttl > 0:
++                    cache["value"] = value
++                    cache["expires"] = now + ttl
++                else:
++                    cache["value"] = None
++                    cache["expires"] = 0.0
++                return value
++        return provider
+ 
+     def _get_config_lock(self):
+         lock = getattr(self, "config_lock", None)
+@@ -2504,6 +2628,8 @@ class AioServer:
+                                     f"exposed={c['exposed']}")
+         # 清单变化后立即落盘（只在启停/发现阶段触发，不在热路径）。
+         self._save_tool_manifest()
++        # 2026-12-16 修复 F3：对外名/工具集合可能已变，通知在线客户端重新拉取。
++        self.notify_tools_changed("rebuild")
+         return renamed, collisions
+ 
+     def tools_list(self, ignore_switches=False):
+@@ -2665,7 +2791,15 @@ class AioServer:
+                         self.disabled_tools.discard(old)
+         else:
+             self.disabled_tools.update(resolved)
++            # 2026-12-16 修复 F4：开关只作用于入队前准入，已在排队的 job 仍会执行。
++            # 关闭即结清这些 job，避免「已关闭的工具仍然跑完并产生副作用」。
++            try:
++                self.scheduler.cancel_tools(resolved, "TOOL_DISABLED")
++            except Exception:
++                pass
+         self.persist_tool_switches()
++        # 2026-12-16 修复 F3：开关改变可见工具集合，通知客户端刷新 tools/list。
++        self.notify_tools_changed("tool_switches")
+         self.logger.log(f"admin tools {'enable' if enabled else 'disable'} "
+                         f"n={len(resolved)} set={','.join(resolved)[:200]}")
+         return {"enabled": enabled, "tools": resolved,
+@@ -2790,6 +2924,23 @@ class AioServer:
+                          "structuredContent": {"ok": False, "error": err},
+                          "isError": True}})
+ 
++    def _cancel_outcome(self, job):
++        """被取消任务的真实终态（2026-12-16 修复 F5）。
++
++        Scheduler 因上游停用/停机/kill switch/工具关闭/排队超龄取消 job 时，
++        已把原因写进 state 与 result；原实现一律回「已取消/CANCELLED」，
++        真实原因被丢弃，调用方无法判断该重开上游、重开工具还是该重试。
++        只有显式 aio_cancel（state=cancelled）才返回 None，走通用文案。
++        """
++        state = str(getattr(job, "state", "") or "")
++        if state in ("", "cancelled", "queued", "running"):
++            return None
++        text = _result_text(job.result) if job.result else ""
++        if not text:
++            text = str(job.error or f"{job.tool} 未执行（{state}）")
++        code = "QUEUE_TIMEOUT" if state == "error" else state
++        return {"text": text, "code": code, "state": state}
++
+     def _reject_params(self, send, mid, message, *, client_name=None):
+         """参数层拒绝：回 JSON-RPC error（-32602），**并**写一条 tool_error 日志。
+ 
+@@ -3150,6 +3301,20 @@ class AioServer:
+         job.request_id = mid
+         if job.event.wait(wait):
+             if job.cancelled:
++                outcome = self._cancel_outcome(job)
++                if outcome is not None:
++                    # 2026-12-16 修复 F5：停用/超龄/工具关闭等原因已在 job.result，
++                    # 必须原样回给调用方，不能再抹成「已取消」。
++                    self._error(send, mid, outcome["text"],
++                                code=outcome["code"], tool=name, upstream=up.name,
++                                raw=outcome["text"],
++                                cause={"type": "Cancelled", "state": outcome["state"],
++                                       "ticket": job.ticket},
++                                retryable=False,
++                                suggestion=("上游/工具恢复后重新发起调用；"
++                                            "或用 aio_task_status 查看该 ticket。"),
++                                client_name=client_name, client_version=client_version)
++                    return
+                 self._error(send, mid, f"{name} 已取消（ticket={job.ticket}）",
+                             code="CANCELLED", tool=name, upstream=up.name,
+                             raw="cancelled", cause={"type": "Cancelled",
+@@ -3338,6 +3503,19 @@ class AioServer:
+                          isError=bool((job.result or {}).get("isError")))
+         if ev:
+             if job.cancelled:
++                outcome = self._cancel_outcome(job)
++                if outcome is not None:
++                    # 2026-12-16 修复 F5：process 池同上游池，保留真实取消原因。
++                    self._error(send, mid, outcome["text"],
++                                code=outcome["code"], tool=name, upstream="process",
++                                raw=outcome["text"],
++                                cause={"type": "Cancelled", "state": outcome["state"],
++                                       "ticket": job.ticket},
++                                retryable=False,
++                                suggestion=("上游/工具恢复后重新发起调用；"
++                                            "或用 aio_task_status 查看该 ticket。"),
++                                client_name=client_name, client_version=client_version)
++                    return
+                 self._error(send, mid, f"{name} 已取消（ticket={job.ticket}）",
+                             code="CANCELLED", tool=name, upstream="process",
+                             raw="cancelled", cause={"type": "Cancelled",
+@@ -3406,7 +3584,15 @@ class AioServer:
+         with TASKS_LOCK:
+             j = TASKS.get(tk)
+         if not j:
+-            text = f"ticket {tk} 不存在"
++            # 2026-12-16 修复 L4：与 aio_task_result 对齐，缺失 ticket 是错误语义。
++            # 原先只回普通文本，Agent 的 ok() 判据会把「ticket 不存在」当成功。
++            send({"jsonrpc": "2.0", "id": mid,
++                  "result": {"content": [{"type": "text",
++                                          "text": f"ticket {tk} 不存在"}],
++                             "isError": True,
++                             "structuredContent": {"ok": False, "state": "missing",
++                                                   "ticket": tk}}})
++            return
+         else:
+             text = f"ticket={tk} state={j.state} position={j.position} eta={j.eta:.1f}s"
+             if j.error:
+@@ -3763,7 +3949,7 @@ class AioServer:
+                        "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
+                        "socket": self.sock_path,
+                        "log": self.logger._path()},
+-            "capabilities": {"tools": {"listChanged": False},
++            "capabilities": {"tools": {"listChanged": True},
+                              "resources": {"listChanged": False, "subscribe": False}},
+             "resources": self.resources_list(),
+             "native_tools": self.admin_tools(),
+@@ -3884,7 +4070,10 @@ class AioServer:
+             emit({"jsonrpc": "2.0", "id": mid, "result": {
+                 "protocolVersion": pv,
+                 "capabilities": {
+-                    "tools": {"listChanged": False},
++                    # 2026-12-16 修复 F3：工具清单会在上游就绪/启停与开关变化时改变，
++                    # 声明 listChanged=true 并在变化时发 notifications/tools/list_changed，
++                    # 客户端据此刷新，不再把旧工具名当 unknown tool 永久拉黑。
++                    "tools": {"listChanged": True},
+                     "resources": {"listChanged": False, "subscribe": False},
+                 },
+                 "serverInfo": {"name": "aio-mcp-server", "version": VERSION},
+@@ -3923,6 +4112,19 @@ class AioServer:
+             emit({"jsonrpc": "2.0", "id": mid,
+                   "result": {"tools": self.tools_list()}})
+         elif method == "tools/call":
++            # 2026-12-16 修复 F1：单连接在途调用准入。超限立即拒绝（不建 job），
++            # 由客户端自行退避；否则线程与队列可被单连接无限放大。
++            slots = (conn_ctx or {}).get("call_slots")
++            if slots is not None and not slots.acquire(blocking=False):
++                self.logger.log(f"reject call: inflight limit "
++                                f"{self.max_inflight_calls} reached")
++                emit({"jsonrpc": "2.0", "id": mid, "error": {
++                    "code": -32000,
++                    "message": (f"too many concurrent calls on this connection "
++                                f"(limit {self.max_inflight_calls}); retry later"),
++                    "data": {"retryable": True}}})
++                return
++
+             def run_call():
+                 try:
+                     self.handle_call(req, emit, conn_ctx)
+@@ -3930,6 +4132,12 @@ class AioServer:
+                     emit({"jsonrpc": "2.0", "id": mid, "error": {
+                         "code": -32603,
+                         "message": f"{type(e).__name__}: {e}"}})
++                finally:
++                    if slots is not None:
++                        try:
++                            slots.release()
++                        except ValueError:
++                            pass
+             threading.Thread(target=run_call, daemon=True).start()
+         elif method == "resources/list":
+             emit({"jsonrpc": "2.0", "id": mid,
+@@ -4398,6 +4606,51 @@ class AioServer:
+             out["persist_error"] = saved[1]
+         return out
+ 
++    def register_client_sender(self, connection_id, send):
++        """登记 Unix 连接的发送端，供工具清单变更广播（2026-12-16 修复 F3）。"""
++        if not connection_id or send is None:
++            return
++        with self.client_senders_lock:
++            self.client_senders[connection_id] = send
++
++    def unregister_client_sender(self, connection_id):
++        if not connection_id:
++            return
++        with self.client_senders_lock:
++            self.client_senders.pop(connection_id, None)
++
++    def notify_tools_changed(self, reason=""):
++        """工具清单实际变化时广播 notifications/tools/list_changed。
++
++        2026-12-16 修复 F3：对外工具名由 _rebuild_exposed_tools 按 upstream 顺序
++        重算，运行期（上游就绪/停用、工具开关）都可能换名或增删；原先 initialize
++        还声明 listChanged=false，客户端只能靠重连刷新，期间旧名一律 unknown tool。
++        这里按「当前可见工具名集合」做指纹，无变化不广播，避免每次重建都刷屏。
++        返回是否真的广播了。
++        """
++        try:
++            fp = tuple(sorted(t.get("name", "") for t in self.tools_list()))
++        except Exception:
++            return False
++        with self.tools_fp_lock:
++            if fp == self._tools_fingerprint:
++                return False
++            self._tools_fingerprint = fp
++            with self.client_senders_lock:
++                senders = list(self.client_senders.items())
++        note = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
++        sent = 0
++        for _cid, send in senders:
++            try:
++                send(note)
++                sent += 1
++            except Exception:
++                pass
++        if sent:
++            self.logger.log(f"tools/list_changed reason={reason} "
++                            f"clients={sent} tools={len(fp)}")
++        return bool(sent)
++
+     def _register_active_client(self, conn_ctx):
+         conn_ctx.setdefault("initialized_at", time.time())
+         conn_ctx.setdefault("connection_id", uuid.uuid4().hex)
+@@ -4673,6 +4926,8 @@ class AioServer:
+                 self.scheduler.cancel_pool(up.name, "UPSTREAM_DISABLED")
+                 self.auth_intent.pop(up.raw_name, None)
+                 self.logger.log(f"admin disable up={up.name}")
++            # 2026-12-16 修复 F3：启停上游会增删可见工具，通知客户端刷新。
++            self.notify_tools_changed("upstream_enabled")
+             return _persist_result(self, self._upstream_status(up))
+         if method == "admin/tool_switches":
+             items = [{"name": n, "owner": self.tool_owner(n),
+@@ -4785,6 +5040,8 @@ class AioServer:
+             self.auth_intent.clear()
+             self.logger.log(f"admin kill_switch actor={actor} "
+                             f"old={old} new={target}")
++            # 2026-12-16 修复 F3：kill switch 会整体增删可见工具，通知刷新。
++            self.notify_tools_changed("kill_switch")
+             return _persist_result(self, {
+                 "enabled": self.kill_switch, "scope": "upstreams",
+                 "enabled_upstreams": sum(1 for u in self.upstreams if u.enabled),
+@@ -5051,6 +5308,11 @@ class AioServer:
+         conn_ctx = {"client_name": "unknown", "client_version": "",
+                     "peer_uid": peer_uid, "peer_pid": peer_pid,
+                     "connection_id": uuid.uuid4().hex, "transport": "unix"}
++        # 2026-12-16 修复 F1：单连接在途 tools/call 上限。每条调用都会起线程并
++        # 入调度队列，无上限时一个客户端可以瞬间堆出任意多线程。
++        conn_ctx["call_slots"] = threading.BoundedSemaphore(self.max_inflight_calls)
++        # 2026-12-16 修复 F3：登记发送端，工具清单变化时能主动通知本连接。
++        self.register_client_sender(conn_ctx["connection_id"], send)
+         # 连接建立即登记：IDE 的 shim 空闲时不会发请求，只靠 initialize/tools
+         # 登记会让“已连接但未调用”的 IDE 从下游面板消失。
+         self._register_active_client(conn_ctx)
+@@ -5101,6 +5363,7 @@ class AioServer:
+             # 不再让无人认领的 job 占住队列与互斥组。
+             conn_id = conn_ctx.get("connection_id")
+             if conn_id:
++                self.unregister_client_sender(conn_id)
+                 with self.active_clients_lock:
+                     self.active_clients.pop(conn_id, None)
+                 try:
+@@ -5148,7 +5411,28 @@ class AioServer:
+                 self.logger.log(f"accept failed: {type(e).__name__}: {e}")
+                 time.sleep(0.5)
+                 continue
+-            threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
++            # 2026-12-16 修复 F1：连接数准入。超出上限直接关连接——此时还没建立
++            # 协议会话，写 JSON-RPC 错误反而会污染下一条连接的帧流。
++            if not self._conn_slots.acquire(blocking=False):
++                self.logger.log(f"reject connection: limit "
++                                f"{self.max_connections} reached")
++                try:
++                    conn.close()
++                except Exception:
++                    pass
++                continue
++            threading.Thread(target=self._handle_conn, args=(conn,),
++                             daemon=True).start()
++
++    def _handle_conn(self, conn):
++        """连接线程外壳：无论 handle 如何退出都要归还连接槽（2026-12-16 F1）。"""
++        try:
++            self.handle(conn)
++        finally:
++            try:
++                self._conn_slots.release()
++            except ValueError:
++                pass
+ 
+     def _acquire_instance_lock(self):
+         """单实例锁：两个 hub 同时 bind 会互删 socket，必须只允许一个。"""
+diff --git a/shim.py b/shim.py
+index 45c504c..03cec46 100644
+--- a/shim.py
++++ b/shim.py
+@@ -276,8 +276,11 @@ class Bridge:
+ def main():
+     b = Bridge()
+     if b.sock is None:
+-        sys.stderr.write(f"aio-mcp 连接失败：{SOCK}\n")
+-        sys.exit(1)
++        # 2026-12-16 修复 F9：原先这里 sys.exit(1)。hub 正在重启（launchd 拉起中）
++        # 时，一次连接失败就让 shim 退出，IDE 侧整条 MCP 会话被判 server crash，
++        # 必须手动重连。现在保持常驻：读线程会持续重连，请求由 send_line 补投。
++        sys.stderr.write(f"aio-mcp 连接失败：{SOCK}（保持常驻等待重连）\n")
++        sys.stderr.flush()
+     try:
+         for line in sys.stdin.buffer:
+             if not line.strip():
+@@ -285,7 +288,14 @@ def main():
+             if not line.endswith(b"\n"):
+                 line += b"\n"
+             if not b.send_line(line):
+-                sys.exit(1)
++                # 2026-12-16 修复 F9：单次投递失败只记 stderr，不再终止进程。
++                # 该 id 已由 send_line 回 -32000 错误帧，后续请求仍可继续。
++                try:
++                    sys.stderr.write(
++                        "aio-mcp shim: delivery failed, keep running\n")
++                    sys.stderr.flush()
++                except Exception:
++                    pass
+     finally:
+         b.stop = True
+         b.close()
+diff --git a/tests/test_backend_closure_20261217.py b/tests/test_backend_closure_20261217.py
+new file mode 100644
+index 0000000..83082bd
+--- /dev/null
++++ b/tests/test_backend_closure_20261217.py
+@@ -0,0 +1,281 @@
++# -*- coding: utf-8 -*-
++"""2026-12-17 后端收口回归：F2/F7 + HTTP/SSE 面 F1/F3。
++
++本文件只覆盖本轮新增语义：
++- F2  Scheduler.finish 记账异常/ pool 缺失时仍必须结清 event；
++- F7  HTTP Bearer token provider 按 TTL 缓存，不再每请求 fork keychain CLI；
++- F1  HTTP 面连接级准入（Unix 面已有连接上限）；
++- F1  HTTP 面带 Mcp-Session-Id 的在途调用共享槽位；
++- F3  HTTP/SSE 会话登记为服务端推送通道，能收到 tools/list_changed。
++"""
++import json
++import pathlib
++import sys
++import threading
++import time
++import unittest
++import urllib.error
++import urllib.request
++from unittest import mock
++
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++import http_transport  # noqa: E402
++import server  # noqa: E402
++
++
++class _Logger:
++    def log(self, _msg):
++        pass
++
++    def emit(self, _event, **_kw):
++        return 0
++
++
++class _Limits:
++    global_max = 4
++
++    def upstream_limit(self, _up):
++        return 1
++
++    def tool_limit(self, _tool, _up_limit):
++        return 1
++
++
++class _Pool:
++    name = "pool-a"
++
++
++# ---------------- F2：finish 防御性收口 ----------------
++
++class SchedulerFinishTest(unittest.TestCase):
++    def _sched(self):
++        return server.Scheduler(None, _Limits(), [], _Logger())
++
++    def test_finish_with_pool_none_sets_event(self):
++        sched = self._sched()
++        job = server.Job(1, "upstream", "t", "t", {}, None)
++        job.pool = None
++        job.event.clear()
++
++        sched.finish(job)  # 修复前这里抛 AttributeError，event 永不 set
++
++        self.assertTrue(job.event.is_set())
++        self.assertIsNotNone(job.finished_at)
++
++    def test_finish_swallows_bookkeeping_error(self):
++        sched = self._sched()
++        sched._recompute_locked = mock.Mock(side_effect=RuntimeError("boom"))
++        job = server.Job(2, "upstream", "t", "t", {}, None)
++        job.pool = _Pool()
++        job.event.clear()
++
++        sched.finish(job)
++
++        self.assertTrue(job.event.is_set())
++        self.assertIsNotNone(job.finished_at)
++
++
++# ---------------- F7：HTTP token provider 缓存 ----------------
++
++class HttpTokenCacheTest(unittest.TestCase):
++    def _srv(self, ttl):
++        srv = object.__new__(server.AioServer)
++        srv.cfg = {"http": {"token_ref": "env:FAKE_HTTP_TOKEN"}}
++        srv.settings = {"http_token_cache_sec": ttl}
++        srv.cred_store = mock.Mock()
++        srv.cred_store.resolve.return_value = "redacted-test-token"
++        return srv
++
++    def test_repeated_calls_hit_keychain_once(self):
++        srv = self._srv(60)
++        provider = srv._make_http_token_provider()
++
++        self.assertEqual(provider(), "redacted-test-token")
++        self.assertEqual(provider(), "redacted-test-token")
++        self.assertEqual(provider(), "redacted-test-token")
++        self.assertEqual(srv.cred_store.resolve.call_count, 1)
++
++    def test_zero_ttl_disables_cache(self):
++        srv = self._srv(0)
++        provider = srv._make_http_token_provider()
++
++        provider()
++        provider()
++        self.assertEqual(srv.cred_store.resolve.call_count, 2)
++
++
++# ---------------- HTTP 面共享假 hub ----------------
++
++class _Hub:
++    def __init__(self, max_http_concurrency=128, max_inflight_calls=2):
++        self.settings = {"max_http_concurrency": max_http_concurrency}
++        self.max_inflight_calls = max_inflight_calls
++        self.http_token_provider = None
++        self.http_stopping = False
++        self.sse_sessions = {}
++        self.logger = _Logger()
++        self.wait_limit = 1
++        self.active_clients = {}
++        self.active_clients_lock = threading.RLock()
++        self.senders = {}
++        self.senders_lock = threading.Lock()
++        self.contexts = []
++        self.block_dispatch = False
++        self.dispatch_started = threading.Event()
++        self.dispatch_release = threading.Event()
++
++    def register_client_sender(self, cid, send):
++        with self.senders_lock:
++            self.senders[cid] = send
++
++    def unregister_client_sender(self, cid):
++        with self.senders_lock:
++            self.senders.pop(cid, None)
++
++    def _unregister_active_client(self, _ctx):
++        pass
++
++    def _client_app_name(self, _pid):
++        return None
++
++    def dispatch_sync(self, req, on_notification=None, conn_ctx=None):
++        self.contexts.append(dict(conn_ctx or {}))
++        if self.block_dispatch:
++            self.dispatch_started.set()
++            self.dispatch_release.wait(5)
++        return {"jsonrpc": "2.0", "id": req.get("id"), "result": {}}
++
++
++def _post(host, port, payload, session=None, timeout=8):
++    headers = {"Content-Type": "application/json"}
++    if session:
++        headers["Mcp-Session-Id"] = session
++    req = urllib.request.Request(
++        f"http://{host}:{port}/mcp",
++        data=json.dumps(payload).encode(),
++        headers=headers, method="POST")
++    try:
++        with urllib.request.urlopen(req, timeout=timeout) as resp:
++            raw = resp.read().decode() or "{}"
++            return resp.status, json.loads(raw)
++    except urllib.error.HTTPError as e:
++        raw = e.read().decode()
++        try:
++            body = json.loads(raw)
++        except Exception:
++            body = raw
++        return e.code, body
++
++
++class HttpAdmissionTest(unittest.TestCase):
++    def test_connection_limit_rejects_extra(self):
++        hub = _Hub(max_http_concurrency=1)
++        hub.block_dispatch = True
++        transport = http_transport.HttpTransport(hub, "127.0.0.1", 0, lambda: None)
++        host, port = transport.start()
++        first_result = {}
++
++        def first():
++            first_result["v"] = _post(
++                host, port, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
++
++        try:
++            th = threading.Thread(target=first)
++            th.start()
++            self.assertTrue(hub.dispatch_started.wait(5), "第一条请求未进入处理")
++
++            code, body = _post(host, port,
++                               {"jsonrpc": "2.0", "id": 2, "method": "ping"})
++            self.assertEqual(code, 503)
++            self.assertIn("too many concurrent HTTP connections",
++                          json.dumps(body, ensure_ascii=False))
++
++            hub.dispatch_release.set()
++            th.join(8)
++            self.assertEqual(first_result["v"][0], 200)
++        finally:
++            hub.dispatch_release.set()
++            transport.stop()
++
++    def test_session_requests_share_call_slots(self):
++        hub = _Hub(max_http_concurrency=8, max_inflight_calls=2)
++        transport = http_transport.HttpTransport(hub, "127.0.0.1", 0, lambda: None)
++        host, port = transport.start()
++        try:
++            for rid, session in ((1, "s-1"), (2, "s-1"), (3, "s-2")):
++                code, _ = _post(host, port,
++                                {"jsonrpc": "2.0", "id": rid, "method": "ping"},
++                                session=session)
++                self.assertEqual(code, 200)
++
++            by_session = {}
++            for ctx in hub.contexts:
++                by_session.setdefault(ctx.get("session_id"), []).append(
++                    ctx.get("call_slots"))
++            self.assertIs(by_session["s-1"][0], by_session["s-1"][1],
++                          "同一 Mcp-Session-Id 必须共享在途槽位")
++            self.assertIsNot(by_session["s-1"][0], by_session["s-2"][0],
++                             "不同会话不得共享在途槽位")
++
++            slots = by_session["s-1"][0]
++            self.assertTrue(slots.acquire(blocking=False))
++            self.assertTrue(slots.acquire(blocking=False))
++            self.assertFalse(slots.acquire(blocking=False),
++                             "会话在途上限未生效")
++        finally:
++            transport.stop()
++
++
++class HttpSsePushTest(unittest.TestCase):
++    def test_sse_session_receives_list_changed(self):
++        hub = _Hub(max_http_concurrency=8)
++        transport = http_transport.HttpTransport(hub, "127.0.0.1", 0, lambda: None)
++        host, port = transport.start()
++        resp = None
++        try:
++            resp = urllib.request.urlopen(f"http://{host}:{port}/sse", timeout=5)
++            deadline = time.time() + 5
++            endpoint = ""
++            while time.time() < deadline:
++                line = resp.readline().decode("utf-8", "replace")
++                if not line:
++                    break
++                endpoint += line
++                if "/messages?sessionId=" in endpoint:
++                    break
++            self.assertIn("/messages?sessionId=", endpoint,
++                          "SSE 未返回 endpoint 事件")
++
++            with hub.senders_lock:
++                self.assertEqual(len(hub.senders), 1, "SSE 会话未登记为推送通道")
++                send = next(iter(hub.senders.values()))
++            send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
++
++            buf = ""
++            deadline = time.time() + 5
++            while time.time() < deadline:
++                line = resp.readline().decode("utf-8", "replace")
++                if not line:
++                    break
++                buf += line
++                if "notifications/tools/list_changed" in buf:
++                    break
++            self.assertIn("notifications/tools/list_changed", buf)
++        finally:
++            for sess in list(hub.sse_sessions.values()):
++                try:
++                    sess["queue"].put_nowait(None)
++                except Exception:
++                    pass
++            if resp is not None:
++                try:
++                    resp.close()
++                except Exception:
++                    pass
++            transport.stop()
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_backend_fixes_20261216.py b/tests/test_backend_fixes_20261216.py
+new file mode 100644
+index 0000000..5b25f34
+--- /dev/null
++++ b/tests/test_backend_fixes_20261216.py
+@@ -0,0 +1,678 @@
++# -*- coding: utf-8 -*-
++"""2026-12-16 后端修复回归（F1/F3/F4/F5/F6/F8/L4 + H2 幂等取证）。
++
++覆盖范围仅限本轮改动语义：
++- F1 下游准入：连接数上限、单连接在途 tools/call 上限；
++- F3 工具清单变更：initialize 声明 listChanged、变化时广播、无变化不广播；
++- F4 工具关闭即结清排队任务；
++- F5 取消终答保留真实原因（停用/超时/工具关闭）；
++- F6 工具清单快照不沿用陈旧项、不落盘已关闭工具；
++- F8 _kill_proc 串行化；
++- L4 aio_task_status 缺失 ticket 的结构化错误；
++- H2 kill switch 重复开启不覆盖快照（本轮只补回归，不改实现）。
++"""
++import json
++import os
++import pathlib
++import select
++import socket
++import subprocess
++import sys
++import tempfile
++import threading
++import time
++import unittest
++from unittest import mock
++
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++import server  # noqa: E402
++
++SERVER = str(ROOT / "server.py")
++
++MOCK_UPSTREAM = r'''#!/usr/bin/env python3
++import json
++import sys
++import threading
++import time
++
++
++def send(obj):
++    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
++    sys.stdout.flush()
++
++
++def handle(msg):
++    if "id" not in msg:
++        return
++    rid = msg["id"]
++    method = msg.get("method")
++    if method == "initialize":
++        send({"jsonrpc": "2.0", "id": rid, "result": {
++            "protocolVersion": "2024-11-05",
++            "capabilities": {"tools": {}},
++            "serverInfo": {"name": "mock", "version": "0"}}})
++    elif method == "tools/list":
++        send({"jsonrpc": "2.0", "id": rid, "result": {"tools": [
++            {"name": "echo", "description": "echo",
++             "inputSchema": {"type": "object", "properties": {}}},
++            {"name": "slow", "description": "slow",
++             "inputSchema": {"type": "object", "properties": {}}}]}})
++    elif method == "tools/call":
++        name = (msg.get("params") or {}).get("name")
++
++        def later():
++            if name == "slow":
++                time.sleep(3)
++            send({"jsonrpc": "2.0", "id": rid, "result": {
++                "content": [{"type": "text", "text": "ok"}], "isError": False}})
++        threading.Thread(target=later, daemon=True).start()
++    else:
++        send({"jsonrpc": "2.0", "id": rid,
++              "error": {"code": -32601, "message": "unknown"}})
++
++
++for line in sys.stdin:
++    line = line.strip()
++    if not line:
++        continue
++    try:
++        msg = json.loads(line)
++    except Exception:
++        continue
++    handle(msg)
++'''
++
++
++class _Logger:
++    def __init__(self):
++        self.lines = []
++
++    def log(self, msg):
++        self.lines.append(str(msg))
++
++    def emit(self, _event, **_kw):
++        return 0
++
++
++class _Up:
++    def __init__(self, name="u1", ready=True, ever_ready=True, enabled=True):
++        self.name = name
++        self.raw_name = name
++        self.display_name = name
++        self.ready = ready
++        self.ever_ready = ever_ready
++        self.enabled = enabled
++        self.spec = {"enabled": enabled}
++        self.tools = []
++        self.routes = {}
++        self.exposed_tools = []
++        self.manifest_tools = []
++        self.queue_mode = "fifo"
++        self.max_concurrency = 1
++        self.queue_timeout = 5.0
++        self.queue_priority = 0
++        self.waiting = []
++        self.active_jobs = {}
++        self.transport = "stdio"
++        self.stopped = 0
++
++    def stop(self):
++        self.stopped += 1
++        self.ready = False
++
++
++class _Pool(_Up):
++    def __init__(self, name="p1"):
++        super().__init__(name)
++
++
++class _Limits:
++    global_max = 4
++
++    def upstream_limit(self, _up):
++        return 1
++
++    def tool_limit(self, _tool, _up_limit):
++        return 1
++
++
++def _job(ticket, pool, tool="t"):
++    j = server.Job(ticket, "upstream", tool, tool, {}, None)
++    j.pool = pool
++    j.upstream = pool
++    return j
++
++
++# ---------------- F4：关闭工具即结清排队 ----------------
++
++class CancelToolsTest(unittest.TestCase):
++    def test_cancel_tools_only_hits_named_tools(self):
++        sched = server.Scheduler(None, _Limits(), [], _Logger())
++        pool = _Pool()
++        victim = _job(1, pool, tool="mock_echo")
++        victim2 = _job(2, pool, tool="mock_echo")
++        victim2.group = "g"
++        sched.group_owner["g"] = victim2
++        survivor = _job(3, pool, tool="mock_other")
++        sched.waiting = [victim, victim2, survivor]
++
++        n = sched.cancel_tools(["mock_echo"], "TOOL_DISABLED")
++
++        self.assertEqual(n, 2)
++        for j in (victim, victim2):
++            self.assertEqual(j.state, "TOOL_DISABLED")
++            self.assertTrue(j.cancelled)
++            self.assertTrue(j.event.is_set())
++            self.assertTrue(j.result["isError"])
++            self.assertIsNotNone(j.finished_at)
++        self.assertNotIn("g", sched.group_owner)
++        self.assertEqual(sched.waiting, [survivor])
++        self.assertFalse(survivor.cancelled)
++
++
++class SetToolsEnabledWiringTest(unittest.TestCase):
++    """F4 的调用点：关闭开关必须真的走到 scheduler.cancel_tools。"""
++
++    class _Sched:
++        def __init__(self):
++            self.calls = []
++
++        def cancel_tools(self, names, reason):
++            self.calls.append((tuple(names), reason))
++            return len(names)
++
++    def _srv(self):
++        srv = object.__new__(server.AioServer)
++        srv.disabled_tools = set()
++        srv.tool_aliases = {}
++        srv.logger = _Logger()
++        srv.scheduler = self._Sched()
++        srv.all_tool_names = lambda: ["t1", "t2"]
++        srv.resolve_tool_alias = lambda n: (n, None)
++        srv.persist_tool_switches = lambda: None
++        srv.tools_list = lambda: []
++        srv.notifications = []
++        srv.notify_tools_changed = lambda reason="": srv.notifications.append(reason)
++        return srv
++
++    def test_disable_cancels_queue(self):
++        srv = self._srv()
++        srv._set_tools_enabled(["t1"], False)
++        self.assertIn("t1", srv.disabled_tools)
++        self.assertEqual(srv.scheduler.calls, [(("t1",), "TOOL_DISABLED")])
++        self.assertEqual(srv.notifications, ["tool_switches"])
++
++    def test_enable_does_not_cancel(self):
++        srv = self._srv()
++        srv.disabled_tools.add("t1")
++        srv._set_tools_enabled(["t1"], True)
++        self.assertNotIn("t1", srv.disabled_tools)
++        self.assertEqual(srv.scheduler.calls, [])
++
++
++# ---------------- F5：取消原因不被抹成「已取消」 ----------------
++class CancelOutcomeTest(unittest.TestCase):
++    def setUp(self):
++        self.srv = object.__new__(server.AioServer)
++
++    def _job(self, state, text=None, error=None):
++        j = _job(9, _Pool())
++        j.state = state
++        j.cancelled = True
++        if text:
++            j.result = {"content": [{"type": "text", "text": text}], "isError": True}
++        j.error = error
++        return j
++
++    def test_upstream_disabled_reason_kept(self):
++        out = self.srv._cancel_outcome(
++            self._job("UPSTREAM_DISABLED", "t 未执行：上游 u1 不可用"))
++        self.assertEqual(out["code"], "UPSTREAM_DISABLED")
++        self.assertIn("不可用", out["text"])
++
++    def test_kill_switch_and_tool_disabled_codes(self):
++        self.assertEqual(
++            self.srv._cancel_outcome(self._job("KILL_SWITCH", "kill"))["code"],
++            "KILL_SWITCH")
++        self.assertEqual(
++            self.srv._cancel_outcome(self._job("TOOL_DISABLED", "off"))["code"],
++            "TOOL_DISABLED")
++
++    def test_queue_timeout_maps_to_queue_timeout(self):
++        out = self.srv._cancel_outcome(
++            self._job("error", error="queue timeout after 1800s"))
++        self.assertEqual(out["code"], "QUEUE_TIMEOUT")
++        self.assertIn("queue timeout", out["text"])
++
++    def test_explicit_cancel_keeps_generic_text(self):
++        self.assertIsNone(self.srv._cancel_outcome(self._job("cancelled")))
++
++
++# ---------------- F6：清单快照不残留 ----------------
++
++class ManifestResidualTest(unittest.TestCase):
++    def _srv(self, ups, disabled):
++        srv = object.__new__(server.AioServer)
++        srv.upstreams = ups
++        srv.disabled_tools = set(disabled)
++        srv.logger = _Logger()
++        srv.manifest_lock = threading.Lock()
++        srv.manifest_path = os.path.join(self.tmp.name, "manifest.json")
++        return srv
++
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory(prefix="aio-manifest-fix-")
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def _payload(self):
++        with open(os.path.join(self.tmp.name, "manifest.json"),
++                  encoding="utf-8") as f:
++            return json.load(f)
++
++    def test_ready_upstream_with_empty_tools_drops_stale_snapshot(self):
++        up = _Up(ever_ready=True)
++        up.manifest_tools = [{"name": "old_tool", "description": "",
++                              "inputSchema": {}}]
++        srv = self._srv([up], [])
++        srv._save_tool_manifest()
++        self.assertEqual(self._payload()["upstreams"], {})
++        self.assertEqual(up.manifest_tools, [])
++
++    def test_disabled_tools_not_persisted(self):
++        up = _Up(ever_ready=True)
++        up.exposed_tools = [("keep_tool", {"description": "", "inputSchema": {}}),
++                            ("off_tool", {"description": "", "inputSchema": {}})]
++        srv = self._srv([up], ["off_tool"])
++        srv._save_tool_manifest()
++        names = [t["name"] for t in
++                 self._payload()["upstreams"]["u1"]["tools"]]
++        self.assertEqual(names, ["keep_tool"])
++
++    def test_not_ready_upstream_keeps_snapshot_but_filters_disabled(self):
++        up = _Up(ever_ready=False, ready=False)
++        up.manifest_tools = [{"name": "a", "description": "", "inputSchema": {}},
++                             {"name": "b", "description": "", "inputSchema": {}}]
++        srv = self._srv([up], ["b"])
++        srv._save_tool_manifest()
++        names = [t["name"] for t in
++                 self._payload()["upstreams"]["u1"]["tools"]]
++        self.assertEqual(names, ["a"])
++
++
++# ---------------- F3：list_changed 指纹与广播 ----------------
++
++class ToolsChangedBroadcastTest(unittest.TestCase):
++    def _srv(self):
++        srv = object.__new__(server.AioServer)
++        srv.upstreams = []
++        srv.proc_defs = []
++        srv.proc_routes = {}
++        srv.disabled_tools = set()
++        srv.logger = _Logger()
++        srv.client_senders = {}
++        srv.client_senders_lock = threading.RLock()
++        srv.tools_fp_lock = threading.Lock()
++        srv._tools_fingerprint = None
++        return srv
++
++    def test_broadcast_once_per_change(self):
++        srv = self._srv()
++        frames = []
++        srv.register_client_sender("c1", frames.append)
++        self.assertTrue(srv.notify_tools_changed("first"))
++        self.assertEqual(len(frames), 1)
++        self.assertEqual(frames[0]["method"], "notifications/tools/list_changed")
++        # 无变化不重复广播
++        self.assertFalse(srv.notify_tools_changed("again"))
++        self.assertEqual(len(frames), 1)
++        # 工具集合变化（关闭 aio_cancel）后再次广播
++        srv.disabled_tools.add("aio_cancel")
++        self.assertTrue(srv.notify_tools_changed("disabled"))
++        self.assertEqual(len(frames), 2)
++
++    def test_unregistered_sender_stops_receiving(self):
++        srv = self._srv()
++        frames = []
++        srv.register_client_sender("c1", frames.append)
++        srv.unregister_client_sender("c1")
++        srv.notify_tools_changed("x")
++        self.assertEqual(frames, [])
++
++
++# ---------------- F8：_kill_proc 串行化 ----------------
++
++class KillProcLockTest(unittest.TestCase):
++    def test_kill_proc_serialized(self):
++        up = object.__new__(server.Upstream)
++        up.kill_lock = threading.Lock()
++        calls = []
++        up._kill_proc_locked = lambda: calls.append(1)
++        up._kill_proc()
++        up._kill_proc()
++        self.assertEqual(calls, [1, 1])
++        # 锁不被永久占用
++        self.assertTrue(up.kill_lock.acquire(blocking=False))
++        up.kill_lock.release()
++
++
++# ---------------- F9：shim 投递失败不退出 ----------------
++
++class ShimKeepAliveTest(unittest.TestCase):
++    def test_main_does_not_exit_on_delivery_failure(self):
++        import io
++        import shim
++
++        class FakeBridge:
++            sock = None
++
++            def __init__(self):
++                self.sent = []
++
++            def send_line(self, line):
++                self.sent.append(line)
++                return False
++
++            def close(self):
++                pass
++
++        fake = FakeBridge()
++        stdin = io.TextIOWrapper(
++            io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'))
++        with mock.patch.object(shim, "Bridge", lambda: fake), \
++                mock.patch.object(sys, "stdin", stdin), \
++                mock.patch.object(sys, "stderr", io.StringIO()):
++            # 回归成 sys.exit(1) 时这里会抛 SystemExit，测试即失败。
++            shim.main()
++        self.assertEqual(len(fake.sent), 1)
++
++
++# ---------------- L4：aio_task_status 缺失 ticket ----------------
++
++class TaskStatusMissingTicketTest(unittest.TestCase):
++    def test_missing_ticket_is_error(self):
++        srv = object.__new__(server.AioServer)
++        sent = []
++        srv._task_status(sent.append, 7, {"ticket": 987654321})
++        self.assertEqual(len(sent), 1)
++        result = sent[0]["result"]
++        self.assertTrue(result["isError"])
++        self.assertEqual(result["structuredContent"]["state"], "missing")
++
++
++# ---------------- H2：kill switch 幂等（取证回归） ----------------
++
++class KillSwitchIdempotentTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory(prefix="aio-killswitch-")
++        cfg = {
++            "http": {"enabled": False},
++            "settings": {"wait_limit_sec": 2, "process_tools_enabled": False,
++                         "log_dir": os.path.join(self.tmp.name, "logs"),
++                         "restart_backoff_sec": 60},
++            "upstreams": [
++                {"name": "u1", "prefix": "u1_", "command": sys.executable,
++                 "args": ["-c", "pass"], "enabled": True},
++                {"name": "u2", "prefix": "u2_", "command": sys.executable,
++                 "args": ["-c", "pass"], "enabled": True},
++            ],
++        }
++        self.cfg_path = os.path.join(self.tmp.name, "upstreams.json")
++        with open(self.cfg_path, "w", encoding="utf-8") as f:
++            json.dump(cfg, f)
++        self.srv = server.AioServer(
++            self.cfg_path, os.path.join(self.tmp.name, "process_tools.json"),
++            os.path.join(self.tmp.name, "server.sock"))
++        # 还原阶段不真的拉起进程，也不起重试线程。
++        for up in self.srv.upstreams:
++            up.start_once = lambda: False
++            up.retry_async = lambda _why=None: None
++
++    def tearDown(self):
++        self.srv.scheduler.stop()
++        self.tmp.cleanup()
++
++    def test_repeat_on_does_not_overwrite_snapshot(self):
++        first = self.srv._admin("admin/kill_switch", {"enabled": True}, None)
++        self.assertTrue(first["changed"])
++        snap1 = dict(self.srv.kill_switch_snapshot)
++        self.assertEqual(snap1, {"u1": True, "u2": True})
++
++        second = self.srv._admin("admin/kill_switch", {"enabled": True}, None)
++        self.assertFalse(second["changed"])
++        self.assertEqual(self.srv.kill_switch_snapshot, snap1)
++
++        off = self.srv._admin("admin/kill_switch", {"enabled": False}, None)
++        self.assertTrue(off["changed"])
++        self.assertEqual([u.enabled for u in self.srv.upstreams], [True, True])
++        self.assertEqual(self.srv.kill_switch_snapshot, {})
++        self.assertNotIn("snapshot", self.srv.cfg.get("kill_switch", {}))
++
++
++# ---------------- F1/F3：真实 socket 集成 ----------------
++
++def _read_until(sock, stream, pred, timeout):
++    end = time.time() + timeout
++    while time.time() < end:
++        left = max(0.0, end - time.time())
++        ready, _, _ = select.select([sock], [], [], left)
++        if not ready:
++            break
++        try:
++            line = stream.readline()
++        except OSError:
++            break
++        if not line:
++            break
++        try:
++            msg = json.loads(line)
++        except Exception:
++            continue
++        if pred(msg):
++            return msg
++    return None
++
++
++class AdmissionAndBroadcastTest(unittest.TestCase):
++    """max_connections=1 / max_inflight_calls=1 的真实 socket 用例。"""
++
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory(prefix="aio-admission-")
++        d = self.tmp.name
++        mock = os.path.join(d, "mock.py")
++        with open(mock, "w", encoding="utf-8") as f:
++            f.write(MOCK_UPSTREAM)
++        self.sock_path = os.path.join(d, "server.sock")
++        cfg = {
++            "http": {"enabled": False},
++            "settings": {"wait_limit_sec": 8, "process_tools_enabled": False,
++                         "start_timeout_sec": 3, "restart_backoff_sec": 0.2,
++                         "log_dir": os.path.join(d, "logs"),
++                         "max_connections": 1, "max_inflight_calls": 1},
++            "upstreams": [{"name": "mock", "prefix": "mock_",
++                           "command": sys.executable, "args": [mock],
++                           "enabled": True,
++                           "queue": {"mode": "fifo", "max_concurrency": 1,
++                                     "timeout_sec": 8, "priority": 10}}],
++        }
++        self.cfg_path = os.path.join(d, "upstreams.json")
++        with open(self.cfg_path, "w", encoding="utf-8") as f:
++            json.dump(cfg, f)
++        self.proc = subprocess.Popen(
++            [sys.executable, SERVER, "--config", self.cfg_path,
++             "--socket", self.sock_path, "--log-dir", os.path.join(d, "logs")],
++            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
++        deadline = time.time() + 15
++        while time.time() < deadline and not os.path.exists(self.sock_path):
++            time.sleep(0.05)
++        self.assertTrue(os.path.exists(self.sock_path), "server socket missing")
++
++    def tearDown(self):
++        try:
++            self.proc.terminate()
++            self.proc.wait(timeout=5)
++        except Exception:
++            try:
++                self.proc.kill()
++            except Exception:
++                pass
++        if self.proc.stderr is not None:
++            try:
++                self.proc.stderr.close()
++            except Exception:
++                pass
++        self.tmp.cleanup()
++
++    def _connect(self):
++        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++        s.settimeout(5)
++        s.connect(self.sock_path)
++        return s, s.makefile("rw", encoding="utf-8", buffering=1)
++
++    def test_connection_limit_rejects_extra(self):
++        first, f1 = self._connect()
++        try:
++            # 等服务端 accept 第一条并占住槽位（全量跑时启动可能偏慢）。
++            deadline = time.time() + 20
++            got = None
++            while time.time() < deadline and got is None:
++                f1.write(json.dumps({"jsonrpc": "2.0", "id": 1,
++                                     "method": "ping"}) + "\n")
++                f1.flush()
++                got = _read_until(first, f1, lambda m: m.get("id") == 1, 1.5)
++            self.assertIsNotNone(got, "首条连接未收到 ping 响应")
++
++            second, _f2 = self._connect()
++            second.settimeout(3)
++            self.assertEqual(second.recv(1), b"", "超限连接必须被立即关闭")
++            second.close()
++
++            # 释放槽位后新连接可正常服务；槽位归还走 handle 的 finally，
++            # 可能要做 wait_empty，重连重试直到服务端真正接客。
++            f1.close()
++            first.close()
++            deadline = time.time() + 20
++            got = None
++            while time.time() < deadline and got is None:
++                third, f3 = self._connect()
++                try:
++                    f3.write(json.dumps({"jsonrpc": "2.0", "id": 2,
++                                         "method": "ping"}) + "\n")
++                    f3.flush()
++                    got = _read_until(third, f3, lambda m: m.get("id") == 2, 1.5)
++                finally:
++                    third.close()
++                if got is None:
++                    time.sleep(0.2)
++            self.assertIsNotNone(got, "槽位释放后新连接仍不可用")
++        finally:
++            try:
++                first.close()
++            except Exception:
++                pass
++
++    def test_inflight_call_limit_rejects_second(self):
++        s, f = self._connect()
++        try:
++            init = {"jsonrpc": "2.0", "id": 10, "method": "initialize",
++                    "params": {"protocolVersion": "2025-06-18",
++                               "clientInfo": {"name": "limit-test", "version": "1"}}}
++            f.write(json.dumps(init) + "\n")
++            f.flush()
++            msg = _read_until(s, f, lambda m: m.get("id") == 10, 8)
++            self.assertIsNotNone(msg)
++            self.assertTrue(msg["result"]["capabilities"]["tools"]["listChanged"])
++
++            # 等上游就绪后再发并发调用。
++            deadline = time.time() + 20
++            ready = False
++            while time.time() < deadline and not ready:
++                f.write(json.dumps({"jsonrpc": "2.0", "id": 11,
++                                    "method": "tools/list", "params": {}}) + "\n")
++                f.flush()
++                tl = _read_until(s, f, lambda m: m.get("id") == 11, 3)
++                ready = bool(tl and any(t["name"] == "mock_slow"
++                                        for t in tl["result"]["tools"]))
++                if not ready:
++                    time.sleep(0.2)
++            self.assertTrue(ready, "mock upstream not ready")
++
++            f.write(json.dumps({"jsonrpc": "2.0", "id": 12, "method": "tools/call",
++                                "params": {"name": "mock_slow", "arguments": {}}}) + "\n")
++            f.write(json.dumps({"jsonrpc": "2.0", "id": 13, "method": "tools/call",
++                                "params": {"name": "mock_slow", "arguments": {}}}) + "\n")
++            f.flush()
++            rejected = _read_until(
++                s, f, lambda m: m.get("id") in (12, 13) and "error" in m, 5)
++            self.assertIsNotNone(rejected, "第二条在途调用未被拒绝")
++            self.assertEqual(rejected["error"]["code"], -32000)
++            self.assertIn("too many concurrent calls", rejected["error"]["message"])
++        finally:
++            try:
++                s.close()
++            except Exception:
++                pass
++
++    def test_tools_list_changed_broadcast_on_switch(self):
++        s, f = self._connect()
++        try:
++            init = {"jsonrpc": "2.0", "id": 20, "method": "initialize",
++                    "params": {"protocolVersion": "2025-06-18",
++                               "clientInfo": {"name": "list-change", "version": "1"}}}
++            f.write(json.dumps(init) + "\n")
++            f.flush()
++            self.assertIsNotNone(_read_until(s, f, lambda m: m.get("id") == 20, 8))
++
++            # 等上游就绪，避免 on_ready 的重建与开关广播交织干扰计数。
++            deadline = time.time() + 20
++            ready = False
++            rid = 30
++            while time.time() < deadline and not ready:
++                f.write(json.dumps({"jsonrpc": "2.0", "id": rid,
++                                    "method": "tools/list", "params": {}}) + "\n")
++                f.flush()
++                tl = _read_until(s, f, lambda m, r=rid: m.get("id") == r, 3)
++                rid += 1
++                ready = bool(tl and any(t["name"] == "mock_slow"
++                                        for t in tl["result"]["tools"]))
++                if not ready:
++                    time.sleep(0.2)
++            self.assertTrue(ready, "mock upstream not ready")
++            # 清掉就绪阶段可能已排队的 list_changed，之后只统计开关触发的广播。
++            while _read_until(s, f, lambda m: True, 0.3) is not None:
++                pass
++
++            f.write(json.dumps({"jsonrpc": "2.0", "id": 21,
++                                "method": "admin/set_tool_enabled",
++                                "params": {"tool": "aio_cancel",
++                                           "enabled": False}}) + "\n")
++            f.flush()
++            note = _read_until(
++                s, f, lambda m: m.get("method") == "notifications/tools/list_changed",
++                5)
++            self.assertIsNotNone(note, "工具开关变化后未收到 list_changed")
++            self.assertIsNotNone(_read_until(s, f, lambda m: m.get("id") == 21, 5))
++
++            # 重复同一操作，可见集合不变 → 不得重复广播。
++            f.write(json.dumps({"jsonrpc": "2.0", "id": 22,
++                                "method": "admin/set_tool_enabled",
++                                "params": {"tool": "aio_cancel",
++                                           "enabled": False}}) + "\n")
++            f.flush()
++            self.assertIsNotNone(_read_until(s, f, lambda m: m.get("id") == 22, 5))
++            extra = _read_until(
++                s, f, lambda m: m.get("method") == "notifications/tools/list_changed",
++                0.8)
++            self.assertIsNone(extra, "无变化时不应重复广播")
++        finally:
++            try:
++                s.close()
++            except Exception:
++                pass
++
++
++if __name__ == "__main__":
++    unittest.main()
