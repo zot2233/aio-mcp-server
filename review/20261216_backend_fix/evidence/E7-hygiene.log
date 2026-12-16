@@ -1,0 +1,12 @@
+# PII/密钥模式扫描（只报计数）
+ghp_[A-Za-z0-9]\{20,\} = 0
+github_pat_ = 0
+sk-[A-Za-z0-9]\{20,\} = 0
+AKIA[0-9A-Z]\{16\} = 0
+BEGIN [A-Z ]*PRIVATE KEY = 0
+Bearer [A-Za-z0-9._-]\{20,\} = 0
+password[":= ] = 0
+token[":= ] = 0
+
+# 动画相关文件改动数
+0
