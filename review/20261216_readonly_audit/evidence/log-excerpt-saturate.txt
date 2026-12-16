@@ -1,0 +1,15 @@
+### 源日志: /tmp/aiomcp_probe/r2b-saturate/logs/aio-mcp-20261216.log（server.py --log-dir 输出）
+### 命令: python3 /tmp/aiomcp_probe/p4b_control.py saturate
+
+## 丢帧日志（Outbox 进度帧队列满，非阻塞丢弃；证明 socket 已饱和）
+{"ts":"2026-12-16T11:49:57.355+08:00","epoch":1797392997.355,"seq":296,"ref":"aio-mcp-20261216.log#296","level":"info","event":"log","msg":"outbox unix dropped progress frames total=1"}
+{"ts":"2026-12-16T11:49:57.403+08:00","epoch":1797392997.403,"seq":313,"ref":"aio-mcp-20261216.log#313","level":"info","event":"log","msg":"outbox unix dropped progress frames total=100"}
+{"ts":"2026-12-16T11:49:57.406+08:00","epoch":1797392997.406,"seq":314,"ref":"aio-mcp-20261216.log#314","level":"info","event":"log","msg":"outbox unix dropped progress frames total=200"}
+## 计数
+dropped_progress_lines=891
+queue_done_lines=301
+
+## queue_done 抽样（调度持续派发）
+{"ts":"2026-12-16T11:49:57.202+08:00","epoch":1797392997.202,"seq":18,"ref":"aio-mcp-20261216.log#18","level":"info","event":"queue_done","upstream":"mock","tool":"mock_echo","native":"echo","ticket":1,"status":"ok","duration_ms":0.7,"queue_len":10,"result_cha
+{"ts":"2026-12-16T11:49:58.690+08:00","epoch":1797392998.691,"seq":1229,"ref":"aio-mcp-20261216.log#1229","level":"info","event":"queue_done","upstream":"mock","tool":"mock_echo","native":"echo","ticket":120,"status":"ok","duration_ms":0.4,"queue_len":180,"res
+{"ts":"2026-12-16T11:49:59.528+08:00","epoch":1797392999.528,"seq":2097,"ref":"aio-mcp-20261216.log#2097","level":"info","event":"queue_done","upstream":"mock","tool":"mock_echo","native":"echo","ticket":300,"status":"ok","duration_ms":0.2,"queue_len":1,"resul

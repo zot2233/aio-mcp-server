@@ -1,0 +1,23 @@
+### 命令: python3 /tmp/aiomcp_probe/p1_probe.py
+### 时间: 2026-12-16T11:49:52+08:00
+==================== probe_kill_switch
+KILL r1= {"enabled": true, "scope": "upstreams", "enabled_upstreams": 0, "ready_upstreams": 3, "changed": true, "snapshot_restored": 0}
+KILL r2= {"enabled": true, "scope": "upstreams", "enabled_upstreams": 0, "ready_upstreams": 3, "changed": false, "snapshot_restored": false}
+KILL r3= {"enabled": false, "scope": "upstreams", "enabled_upstreams": 2, "ready_upstreams": 3, "changed": true, "snapshot_restored": 2}
+KILL snap1= {'a': True, 'b': False, 'c': True} snap2= {'a': True, 'b': False, 'c': True} same= True
+KILL enabled_after_off= [('a', True), ('b', False), ('c', True)]
+KILL stop_calls= ['a', 'b', 'c']
+==================== probe_stop_releases_queue
+MUTEX conf lict expected: MutexBusy
+BEFORE stop: waiting= 1 group_owner= ['g1']
+AFTER stop: waiting= 0 group_owner= [] j1.state= UPSTREAM_DOWN j1.event= True j1.result= True
+MUTEX re-acquire after stop: OK
+==================== probe_finish_exception
+FINISH raised: AttributeError 'NoneType' object has no attribute 'name'
+FINISH event_set= False state= queued
+==================== probe_tool_name_stability
+AGG phase1 alpha= [] beta= ['search']
+AGG phase1 tools_list= ['search']
+AGG phase2 alpha= ['search'] beta= ['search__beta']
+AGG phase2 tools_list= ['search', 'search__beta']
+AGG aliases= {'alpha_search': 'search', 'beta_search': 'search__beta'} renames= [{'old': 'search', 'new': 'search__beta', 'upstream': 'beta'}]

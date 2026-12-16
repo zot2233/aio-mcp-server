@@ -1,0 +1,11 @@
+### 源日志: /tmp/aiomcp_probe/r3c/logs/aio-mcp-20261216.log
+### 命令: python3 /tmp/aiomcp_probe/p3_probe.py /tmp/aiomcp_probe/r3c
+
+{"ts":"2026-12-16T11:50:00.942+08:00","epoch":1797393000.943,"seq":2,"ref":"aio-mcp-20261216.log#2","level":"info","event":"log","msg":"upstream mock ready tools=1 exposed=1"}
+{"ts":"2026-12-16T11:50:01.463+08:00","epoch":1797393001.463,"seq":15,"ref":"aio-mcp-20261216.log#15","level":"info","event":"log","msg":"upstream mock reader exit rc=-9"}
+{"ts":"2026-12-16T11:50:01.970+08:00","epoch":1797393001.97,"seq":18,"ref":"aio-mcp-20261216.log#18","level":"info","event":"tool_error","trace_id":"4","code":"UPSTREAM_NOT_READY","severity":"warning","rule":"SINGLE_CALL_FAILURE","tool":"mo
+{"ts":"2026-12-16T11:50:02.472+08:00","epoch":1797393002.473,"seq":20,"ref":"aio-mcp-20261216.log#20","level":"info","event":"tool_error","trace_id":"5","code":"UPSTREAM_NOT_READY","severity":"error","rule":"CONSECUTIVE_FAILURES","tool":"mo
+{"ts":"2026-12-16T11:50:02.978+08:00","epoch":1797393002.978,"seq":22,"ref":"aio-mcp-20261216.log#22","level":"info","event":"tool_error","trace_id":"6","code":"UPSTREAM_NOT_READY","severity":"error","rule":"CONSECUTIVE_FAILURES","tool":"mo
+{"ts":"2026-12-16T11:50:03.481+08:00","epoch":1797393003.482,"seq":24,"ref":"aio-mcp-20261216.log#24","level":"info","event":"tool_error","trace_id":"7","code":"UPSTREAM_NOT_READY","severity":"error","rule":"CONSECUTIVE_FAILURES","tool":"mo
+{"ts":"2026-12-16T11:50:03.984+08:00","epoch":1797393003.985,"seq":26,"ref":"aio-mcp-20261216.log#26","level":"info","event":"tool_error","trace_id":"8","code":"UPSTREAM_NOT_READY","severity":"error","rule":"CONSECUTIVE_FAILURES","tool":"mo
+{"ts":"2026-12-16T11:50:04.488+08:00","epoch":1797393004.489,"seq":28,"ref":"aio-mcp-20261216.log#28","level":"info","event":"tool_error","trace_id":"9","code":"UPSTREAM_NOT_READY","severity":"error","rule":"CONSECUTIVE_FAILURES","tool":"mo

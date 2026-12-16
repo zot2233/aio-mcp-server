@@ -1,0 +1,11 @@
+### 命令: python3 /tmp/aiomcp_probe/p3_probe.py /tmp/aiomcp_probe/r3c
+### 时间: 2026-12-16T11:50:00+08:00
+call1_ok= True dt=0.004
+server_children= ['22709']
+unknown_tool_error= UNKNOWN_TOOL
+killed upstream pid= 22709
+post_kill_attempts= [(0.01, 'UPSTREAM_ERROR', False, 0.006), (0.51, 'UPSTREAM_NOT_READY', False, 0.003), (1.01, 'UPSTREAM_NOT_READY', False, 0.002), (1.52, 'UPSTREAM_NOT_READY', False, 0.003), (2.02, 'UPSTREAM_NOT_READY', False, 0.002), (2.53, 'UPSTREAM_NOT_READY', False, 0.003), (3.03, 'UPSTREAM_NOT_READY', False, 0.002), (3.53, 'UPSTREAM_NOT_READY', False, 0.003), (4.04, 'UPSTREAM_NOT_READY', False, 0.003), (4.56, None, True, 0.027)]
+first_success_after_kill_s= 4.56
+call_after_recovery ok=True dt=0.003
+children_after_recovery= ['22753']
+log_tail=

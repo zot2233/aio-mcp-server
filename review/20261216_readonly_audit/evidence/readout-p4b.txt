@@ -1,0 +1,18 @@
+### 命令: python3 /tmp/aiomcp_probe/p4b_control.py control
+### 时间: 2026-12-16T11:49:52+08:00
+mode=control clientA_SO_RCVBUF=4096
+burst_sent_n=300 elapsed_ms=1
+clientB_latency_s=0.888 ok=True
+queue_done: t1.5=129 t2.5=301 delta=172 (jobs/s=172)
+dropped_progress_log_lines: t1.5=294 final=372
+drained_bytes=18689784
+log=/tmp/aiomcp_probe/r2b-control/logs/aio-mcp-20261216.log
+
+### 命令: python3 /tmp/aiomcp_probe/p4b_control.py saturate
+mode=saturate clientA_SO_RCVBUF=4096
+burst_sent_n=300 elapsed_ms=1
+clientB_latency_s=0.830 ok=True
+queue_done: t1.5=121 t2.5=301 delta=180 (jobs/s=180)
+dropped_progress_log_lines: t1.5=568 final=891
+drained_bytes=0
+log=/tmp/aiomcp_probe/r2b-saturate/logs/aio-mcp-20261216.log
