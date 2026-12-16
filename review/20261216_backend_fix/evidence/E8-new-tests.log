@@ -1,0 +1,24 @@
+test_connection_limit_rejects_extra (tests.test_backend_fixes_20261216.AdmissionAndBroadcastTest.test_connection_limit_rejects_extra) ... ok
+test_inflight_call_limit_rejects_second (tests.test_backend_fixes_20261216.AdmissionAndBroadcastTest.test_inflight_call_limit_rejects_second) ... ok
+test_tools_list_changed_broadcast_on_switch (tests.test_backend_fixes_20261216.AdmissionAndBroadcastTest.test_tools_list_changed_broadcast_on_switch) ... ok
+test_explicit_cancel_keeps_generic_text (tests.test_backend_fixes_20261216.CancelOutcomeTest.test_explicit_cancel_keeps_generic_text) ... ok
+test_kill_switch_and_tool_disabled_codes (tests.test_backend_fixes_20261216.CancelOutcomeTest.test_kill_switch_and_tool_disabled_codes) ... ok
+test_queue_timeout_maps_to_queue_timeout (tests.test_backend_fixes_20261216.CancelOutcomeTest.test_queue_timeout_maps_to_queue_timeout) ... ok
+test_upstream_disabled_reason_kept (tests.test_backend_fixes_20261216.CancelOutcomeTest.test_upstream_disabled_reason_kept) ... ok
+test_cancel_tools_only_hits_named_tools (tests.test_backend_fixes_20261216.CancelToolsTest.test_cancel_tools_only_hits_named_tools) ... ok
+test_kill_proc_serialized (tests.test_backend_fixes_20261216.KillProcLockTest.test_kill_proc_serialized) ... ok
+test_repeat_on_does_not_overwrite_snapshot (tests.test_backend_fixes_20261216.KillSwitchIdempotentTest.test_repeat_on_does_not_overwrite_snapshot) ... ok
+test_disabled_tools_not_persisted (tests.test_backend_fixes_20261216.ManifestResidualTest.test_disabled_tools_not_persisted) ... ok
+test_not_ready_upstream_keeps_snapshot_but_filters_disabled (tests.test_backend_fixes_20261216.ManifestResidualTest.test_not_ready_upstream_keeps_snapshot_but_filters_disabled) ... ok
+test_ready_upstream_with_empty_tools_drops_stale_snapshot (tests.test_backend_fixes_20261216.ManifestResidualTest.test_ready_upstream_with_empty_tools_drops_stale_snapshot) ... ok
+test_disable_cancels_queue (tests.test_backend_fixes_20261216.SetToolsEnabledWiringTest.test_disable_cancels_queue) ... ok
+test_enable_does_not_cancel (tests.test_backend_fixes_20261216.SetToolsEnabledWiringTest.test_enable_does_not_cancel) ... ok
+test_main_does_not_exit_on_delivery_failure (tests.test_backend_fixes_20261216.ShimKeepAliveTest.test_main_does_not_exit_on_delivery_failure) ... ok
+test_missing_ticket_is_error (tests.test_backend_fixes_20261216.TaskStatusMissingTicketTest.test_missing_ticket_is_error) ... ok
+test_broadcast_once_per_change (tests.test_backend_fixes_20261216.ToolsChangedBroadcastTest.test_broadcast_once_per_change) ... ok
+test_unregistered_sender_stops_receiving (tests.test_backend_fixes_20261216.ToolsChangedBroadcastTest.test_unregistered_sender_stops_receiving) ... ok
+
+----------------------------------------------------------------------
+Ran 19 tests in 2.039s
+
+OK

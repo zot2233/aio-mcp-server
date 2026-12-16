@@ -1,0 +1,80 @@
+# 2026-12-16 静态取证（HEAD=0653c3d + 工作树改动）
+
+== H1 调度线程不直接写 socket ==
+5239:        outbox = http_transport.Outbox(_write_line, name="unix",
+5243:        def send(obj, block=True):
+866:                job.notify_started()
+868:                    w.notify_update()
+947:            w.notify_update()
+964:            w.notify_update()
+988:            w.notify_update()
+1069:            w.notify_update()
+1104:            w.notify_update()
+1146:            w.notify_update()
+
+== H2 kill switch 幂等 ==
+4943:            if target == old:
+4947:                        "changed": False, "snapshot_restored": False}
+4995:                "changed": True, "snapshot_restored": restored})
+
+== H3 cancel_pool ==
+927:    def cancel_pool(self, pool_name, reason="UPSTREAM_DOWN"):
+4872:                self.scheduler.cancel_pool(up.name, "UPSTREAM_DISABLED")
+4968:                    self.scheduler.cancel_pool(u.name, "KILL_SWITCH")
+5043:                self.scheduler.cancel_pool(up.name, "OAUTH_REVOKED")
+
+== F1 准入 ==
+2009:            self.max_connections = max(1, int(settings.get("max_connections", 128)))
+2011:            self.max_connections = 128
+2013:            self.max_inflight_calls = max(
+2014:                1, int(settings.get("max_inflight_calls", 32)))
+2016:            self.max_inflight_calls = 32
+2017:        self._conn_slots = threading.BoundedSemaphore(self.max_connections)
+4066:                                f"{self.max_inflight_calls} reached")
+4069:                    "message": (f"too many concurrent calls on this connection "
+4070:                                f"(limit {self.max_inflight_calls}); retry later"),
+5259:        conn_ctx["call_slots"] = threading.BoundedSemaphore(self.max_inflight_calls)
+5362:            if not self._conn_slots.acquire(blocking=False):
+5364:                                f"{self.max_connections} reached")
+5379:                self._conn_slots.release()
+
+== F3 list_changed ==
+43:# （tools.listChanged 自 2026-12-16 起为 true，见 initialize 分支）。
+3898:            "capabilities": {"tools": {"listChanged": True},
+3899:                             "resources": {"listChanged": False, "subscribe": False}},
+4020:                    # 声明 listChanged=true 并在变化时发 notifications/tools/list_changed，
+4022:                    "tools": {"listChanged": True},
+4023:                    "resources": {"listChanged": False, "subscribe": False},
+4555:    def register_client_sender(self, connection_id, send):
+4562:    def unregister_client_sender(self, connection_id):
+4568:    def notify_tools_changed(self, reason=""):
+4569:        """工具清单实际变化时广播 notifications/tools/list_changed。
+4573:        还声明 listChanged=false，客户端只能靠重连刷新，期间旧名一律 unknown tool。
+4587:        note = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+5261:        self.register_client_sender(conn_ctx["connection_id"], send)
+5312:                self.unregister_client_sender(conn_id)
+
+== F4 ==
+969:    def cancel_tools(self, names, reason="TOOL_DISABLED"):
+2743:                self.scheduler.cancel_tools(resolved, "TOOL_DISABLED")
+== F5 ==
+2873:    def _cancel_outcome(self, job):
+3250:                outcome = self._cancel_outcome(job)
+3452:                outcome = self._cancel_outcome(job)
+== F6 ==
+1272:        self.manifest_tools = []
+2163:                        if exposed not in self.disabled_tools]
+2167:                        u.manifest_tools = []
+== F8 ==
+1248:        self.kill_lock = threading.Lock()
+1658:    def _kill_proc(self):
+1661:        lock = getattr(self, "kill_lock", None)
+1665:            self.kill_lock = lock
+1669:    def _kill_proc_locked(self):
+== L4 ==
+3539:                             "structuredContent": {"ok": False, "state": "missing",
+3587:                             "structuredContent": {"ok": False, "state": "missing",
+== F9 shim ==
+281:        # 必须手动重连。现在保持常驻：读线程会持续重连，请求由 send_line 补投。
+282:        sys.stderr.write(f"aio-mcp 连接失败：{SOCK}（保持常驻等待重连）\n")
+295:                        "aio-mcp shim: delivery failed, keep running\n")
