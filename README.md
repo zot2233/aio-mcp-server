@@ -218,7 +218,9 @@ KIMI_CU_MCP_BINARY       KimiCU MCP binary (vendor/kimi_cu_mcp_wrapper.py)
 ```
 
 No credential is ever stored in these files: `upstreams.json` only carries refs such as
-`keychain://aio-mcp/http-token` or `env:AIO_MCP_TOKEN`, and the value is resolved on every call.
+`keychain://aio-mcp/http-token` or `env:AIO_MCP_TOKEN`, and the value is resolved on demand
+(the HTTP bearer token is cached for at most 60s by default, configurable via
+`settings.http_token_cache_sec`).
 
 ## Layout
 

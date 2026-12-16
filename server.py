@@ -1052,21 +1052,46 @@ class Scheduler:
             self.finish(job)
 
     def finish(self, job):
-        with self.cv:
-            self.running.pop(job.ticket, None)
-            pool = job.pool
-            self.up_running[pool.name] = max(0, self.up_running[pool.name] - 1)
-            key = (pool.name, job.tool)
-            self.tool_running[key] = max(0, self.tool_running[key] - 1)
-            if job.group and self.group_owner.get(job.group) is job:
-                self.group_owner.pop(job.group, None)
-            job.finished_at = job.finished_at or time.time()
-            self._recompute_locked()
-            waiters = list(self.waiting)
-            self.cv.notify_all()
-        job.event.set()
+        """结清 job 的调度记账（2026-12-17 修复 F2）。
+
+        原实现没有 try/finally：job.pool 为 None（R1 已用探针直接构造）或
+        _recompute_locked 抛异常时，event 永不 set、finished_at 不写，
+        调用方会永久等待。现在无论记账是否成功都必须 set event；
+        pool 缺失时跳过计数器，避免在异常路径上再抛一次。
+        """
+        waiters = []
+        try:
+            with self.cv:
+                self.running.pop(getattr(job, "ticket", None), None)
+                pool = getattr(job, "pool", None)
+                if pool is not None:
+                    self.up_running[pool.name] = max(
+                        0, self.up_running[pool.name] - 1)
+                    key = (pool.name, job.tool)
+                    self.tool_running[key] = max(0, self.tool_running[key] - 1)
+                if job.group and self.group_owner.get(job.group) is job:
+                    self.group_owner.pop(job.group, None)
+                job.finished_at = job.finished_at or time.time()
+                self._recompute_locked()
+                waiters = list(self.waiting)
+                self.cv.notify_all()
+        except Exception as e:
+            self.logger.log(f"scheduler finish error: {type(e).__name__}: {e}")
+        finally:
+            # 终态投递是硬要求：记账失败也不能让调用方永久等待。
+            try:
+                job.finished_at = job.finished_at or time.time()
+            except Exception:
+                pass
+            try:
+                job.event.set()
+            except Exception:
+                pass
         for w in waiters:
-            w.notify_update()
+            try:
+                w.notify_update()
+            except Exception:
+                pass
 
     def cancel(self, ticket):
         # 2026-12-04 终审：进度通知会写 SSE socket（可能是阻塞写），
@@ -2191,6 +2216,15 @@ class AioServer:
 
     # ---------- 配置与鉴权 ----------
     def _make_http_token_provider(self):
+        """HTTP Bearer token provider（2026-12-17 修复 F7）。
+
+        原实现每个 HTTP 请求都 resolve(ref)：keychain ref 会为每个请求 fork
+        `security find-generic-password`，高频请求把 CPU 打满、延迟抬到几十毫秒。
+        现在按 ref 缓存解析结果（默认 60s，可用 settings.http_token_cache_sec
+        调整；<=0 关闭缓存），同一把锁做 single-flight，避免并发首请求同时起
+        多个子进程。token 轮换最多延迟一个 TTL 生效；缓存只在内存，不写日志、
+        不落盘。
+        """
         ref = (self.cfg.get("http") or {}).get("token_ref")
         if not ref:
             ref = os.environ.get("AIO_MCP_HTTP_TOKEN_REF")
@@ -2198,7 +2232,27 @@ class AioServer:
             ref = "env:AIO_MCP_TOKEN"
         if not ref:
             return lambda: None
-        return lambda: self.cred_store.resolve(ref)
+        try:
+            ttl = float(self.settings.get("http_token_cache_sec", 60))
+        except (TypeError, ValueError):
+            ttl = 60.0
+        cache = {"value": None, "expires": 0.0}
+        lock = threading.Lock()
+
+        def provider():
+            now = time.time()
+            with lock:
+                if cache["value"] is not None and now < cache["expires"]:
+                    return cache["value"]
+                value = self.cred_store.resolve(ref)
+                if ttl > 0:
+                    cache["value"] = value
+                    cache["expires"] = now + ttl
+                else:
+                    cache["value"] = None
+                    cache["expires"] = 0.0
+                return value
+        return provider
 
     def _get_config_lock(self):
         lock = getattr(self, "config_lock", None)
