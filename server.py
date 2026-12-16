@@ -39,7 +39,8 @@ HOME = os.path.expanduser("~")
 BASE = os.path.dirname(os.path.abspath(__file__))
 VERSION = "0.1.3"
 # 2026-12-04 审查 A2：initialize 曾原样回显客户端上报的 protocolVersion——中枢实际只
-# 实现了到 2025-06-18 的 result._meta 语义，且不支持 roots/elicitation（listChanged=false）。
+# 实现了到 2025-06-18 的 result._meta 语义，且不支持 roots/elicitation
+# （tools.listChanged 自 2026-12-16 起为 true，见 initialize 分支）。
 # 客户端声称任意未来版本时中枢默认"全支持"，行为会漂。协商规则：白名单内 → 回该值；
 # 不在白名单（含空/非法类型）→ 回白名单最高版。刻意不返回 JSON-RPC error 拒连：
 # 本机多客户端共用一个中枢，拒断的代价大于回一个保守版本。
@@ -965,6 +966,31 @@ class Scheduler:
             self.logger.log(f"cancel_connection conn={connection_id} n={len(hit)} {reason}")
         return len(hit)
 
+    def cancel_tools(self, names, reason="TOOL_DISABLED"):
+        """取消指定工具仍在 waiting/reserved 的 job（2026-12-16 修复 F4）。
+
+        工具开关关闭只影响入队前的准入检查；已在排队的 job 仍会照常执行，
+        调用方以为「关了就不会跑」。这里按工具名结清，语义与 cancel_pool 一致。
+        """
+        wanted = {n for n in (names or []) if n}
+        if not wanted:
+            return 0
+
+        def _result(j):
+            return {"content": [{"type": "text",
+                                 "text": f"{j.tool} 未执行：工具已关闭（{reason}）"}],
+                    "isError": True}
+
+        with self.cv:
+            hit, waiters = self._cancel_jobs_locked(
+                lambda j: j.tool in wanted, state=reason, result=_result)
+        for w in waiters:
+            w.notify_update()
+        if hit:
+            self.logger.log(f"cancel_tools n={len(hit)} reason={reason} "
+                            f"tools={','.join(sorted(wanted))[:200]}")
+        return len(hit)
+
     def _expire_stale_locked(self):
         """排队超龄兜底（cv 持锁调用）：超时未开跑的任务判 error 并结清。"""
         age = getattr(self, "max_queue_age_sec", 0)
@@ -1216,6 +1242,10 @@ class Upstream:
         self.proc_gen = 0
         self.rpc_lock = threading.Lock()
         self.write_lock = threading.Lock()
+        # 2026-12-16 修复 F8：_kill_proc 原无专用锁。stop()、restart_loop 与
+        # watchdog 可能并发进来，两者都先读 self.proc 再置 None，导致同一进程
+        # 被两组 SIGTERM/SIGKILL 重复投递，或后到者误杀刚拉起的新进程。
+        self.kill_lock = threading.Lock()
         self.ready = False
         self.ever_ready = False
         self.stopping = False
@@ -1626,6 +1656,17 @@ class Upstream:
             pass
 
     def _kill_proc(self):
+        # 2026-12-16 修复 F8：串行化。锁只覆盖「取 proc → 杀 → 清引用」这一小段，
+        # 不覆盖调用方的其他生命周期逻辑，避免与 start_lock 形成锁序反转。
+        lock = getattr(self, "kill_lock", None)
+        if lock is None:
+            # 仅测试会用 object.__new__ 绕过 __init__；生产路径由构造器建锁。
+            lock = threading.Lock()
+            self.kill_lock = lock
+        with lock:
+            self._kill_proc_locked()
+
+    def _kill_proc_locked(self):
         p = self.proc
         pgid = self.proc_pgid
         self.proc = None
@@ -1961,6 +2002,19 @@ class AioServer:
         self._instance_lock_fd = None
         self.wait_limit = float(settings.get("wait_limit_sec", 60))
         self.process_concurrency = int(settings.get("process_concurrency", 4))
+        # 2026-12-16 修复 F1：下游准入限流。原实现每条 accept 直接起线程、
+        # 每个 tools/call 再起一条，且无任何上限；本机同 uid 进程（或失控客户端）
+        # 可以无限建连接/发起调用，把线程与内存耗尽。
+        try:
+            self.max_connections = max(1, int(settings.get("max_connections", 128)))
+        except (TypeError, ValueError):
+            self.max_connections = 128
+        try:
+            self.max_inflight_calls = max(
+                1, int(settings.get("max_inflight_calls", 32)))
+        except (TypeError, ValueError):
+            self.max_inflight_calls = 32
+        self._conn_slots = threading.BoundedSemaphore(self.max_connections)
         self.limits = Limits(cfg, settings, self.logger)
         self.name_lock = threading.Lock()
         self.tool_aliases = {}
@@ -2000,6 +2054,13 @@ class AioServer:
         self.auth_state_lock = threading.RLock()
         self.active_clients = {}     # connection id -> 已 initialize 的下游
         self.active_clients_lock = threading.RLock()
+        # 2026-12-16 修复 F3：工具清单变更广播用的发送端登记表。
+        # 只登记 Unix 连接（send 已由 Outbox 异步化，入队不阻塞）；
+        # HTTP/SSE 无服务端主动推送通道，不在本轮边界内。
+        self.client_senders = {}
+        self.client_senders_lock = threading.RLock()
+        self.tools_fp_lock = threading.Lock()
+        self._tools_fingerprint = None
         self.config_lock = threading.RLock()
         for _u in self.upstreams:
             if _u.spec.get("oauth"):
@@ -2089,15 +2150,24 @@ class AioServer:
             for u in self.upstreams:
                 if not u.enabled:
                     continue
-                if u.ever_ready and u.exposed_tools:
+                if u.ever_ready:
+                    # 2026-12-16 修复 F6：就绪上游以真实清单为准。工具被清空时
+                    # 必须把空清单写回（不再沿用旧快照），否则已下线的工具会在
+                    # 每次重启窗口被重新放出来，调用永远 UPSTREAM_NOT_READY。
                     tools = [{
                         "name": exposed,
                         "description": t.get("description") or "",
                         "inputSchema": t.get("inputSchema") or
                                        {"type": "object", "properties": {}},
-                    } for exposed, t in u.exposed_tools]
+                    } for exposed, t in u.exposed_tools
+                        if exposed not in self.disabled_tools]
+                    if not tools:
+                        # 同步清掉内存里的旧快照，避免 all_tool_names / tools_list
+                        # 在 ever_ready 翻转的边界继续引用陈旧项。
+                        u.manifest_tools = []
                 else:
-                    tools = list(getattr(u, "manifest_tools", []))
+                    tools = [t for t in getattr(u, "manifest_tools", [])
+                             if t.get("name") not in self.disabled_tools]
                 if tools:
                     ups[u.name] = {"tools": tools}
             payload = {
@@ -2504,6 +2574,8 @@ class AioServer:
                                     f"exposed={c['exposed']}")
         # 清单变化后立即落盘（只在启停/发现阶段触发，不在热路径）。
         self._save_tool_manifest()
+        # 2026-12-16 修复 F3：对外名/工具集合可能已变，通知在线客户端重新拉取。
+        self.notify_tools_changed("rebuild")
         return renamed, collisions
 
     def tools_list(self, ignore_switches=False):
@@ -2665,7 +2737,15 @@ class AioServer:
                         self.disabled_tools.discard(old)
         else:
             self.disabled_tools.update(resolved)
+            # 2026-12-16 修复 F4：开关只作用于入队前准入，已在排队的 job 仍会执行。
+            # 关闭即结清这些 job，避免「已关闭的工具仍然跑完并产生副作用」。
+            try:
+                self.scheduler.cancel_tools(resolved, "TOOL_DISABLED")
+            except Exception:
+                pass
         self.persist_tool_switches()
+        # 2026-12-16 修复 F3：开关改变可见工具集合，通知客户端刷新 tools/list。
+        self.notify_tools_changed("tool_switches")
         self.logger.log(f"admin tools {'enable' if enabled else 'disable'} "
                         f"n={len(resolved)} set={','.join(resolved)[:200]}")
         return {"enabled": enabled, "tools": resolved,
@@ -2789,6 +2869,23 @@ class AioServer:
               "result": {"content": [{"type": "text", "text": text}],
                          "structuredContent": {"ok": False, "error": err},
                          "isError": True}})
+
+    def _cancel_outcome(self, job):
+        """被取消任务的真实终态（2026-12-16 修复 F5）。
+
+        Scheduler 因上游停用/停机/kill switch/工具关闭/排队超龄取消 job 时，
+        已把原因写进 state 与 result；原实现一律回「已取消/CANCELLED」，
+        真实原因被丢弃，调用方无法判断该重开上游、重开工具还是该重试。
+        只有显式 aio_cancel（state=cancelled）才返回 None，走通用文案。
+        """
+        state = str(getattr(job, "state", "") or "")
+        if state in ("", "cancelled", "queued", "running"):
+            return None
+        text = _result_text(job.result) if job.result else ""
+        if not text:
+            text = str(job.error or f"{job.tool} 未执行（{state}）")
+        code = "QUEUE_TIMEOUT" if state == "error" else state
+        return {"text": text, "code": code, "state": state}
 
     def _reject_params(self, send, mid, message, *, client_name=None):
         """参数层拒绝：回 JSON-RPC error（-32602），**并**写一条 tool_error 日志。
@@ -3150,6 +3247,20 @@ class AioServer:
         job.request_id = mid
         if job.event.wait(wait):
             if job.cancelled:
+                outcome = self._cancel_outcome(job)
+                if outcome is not None:
+                    # 2026-12-16 修复 F5：停用/超龄/工具关闭等原因已在 job.result，
+                    # 必须原样回给调用方，不能再抹成「已取消」。
+                    self._error(send, mid, outcome["text"],
+                                code=outcome["code"], tool=name, upstream=up.name,
+                                raw=outcome["text"],
+                                cause={"type": "Cancelled", "state": outcome["state"],
+                                       "ticket": job.ticket},
+                                retryable=False,
+                                suggestion=("上游/工具恢复后重新发起调用；"
+                                            "或用 aio_task_status 查看该 ticket。"),
+                                client_name=client_name, client_version=client_version)
+                    return
                 self._error(send, mid, f"{name} 已取消（ticket={job.ticket}）",
                             code="CANCELLED", tool=name, upstream=up.name,
                             raw="cancelled", cause={"type": "Cancelled",
@@ -3338,6 +3449,19 @@ class AioServer:
                          isError=bool((job.result or {}).get("isError")))
         if ev:
             if job.cancelled:
+                outcome = self._cancel_outcome(job)
+                if outcome is not None:
+                    # 2026-12-16 修复 F5：process 池同上游池，保留真实取消原因。
+                    self._error(send, mid, outcome["text"],
+                                code=outcome["code"], tool=name, upstream="process",
+                                raw=outcome["text"],
+                                cause={"type": "Cancelled", "state": outcome["state"],
+                                       "ticket": job.ticket},
+                                retryable=False,
+                                suggestion=("上游/工具恢复后重新发起调用；"
+                                            "或用 aio_task_status 查看该 ticket。"),
+                                client_name=client_name, client_version=client_version)
+                    return
                 self._error(send, mid, f"{name} 已取消（ticket={job.ticket}）",
                             code="CANCELLED", tool=name, upstream="process",
                             raw="cancelled", cause={"type": "Cancelled",
@@ -3406,7 +3530,15 @@ class AioServer:
         with TASKS_LOCK:
             j = TASKS.get(tk)
         if not j:
-            text = f"ticket {tk} 不存在"
+            # 2026-12-16 修复 L4：与 aio_task_result 对齐，缺失 ticket 是错误语义。
+            # 原先只回普通文本，Agent 的 ok() 判据会把「ticket 不存在」当成功。
+            send({"jsonrpc": "2.0", "id": mid,
+                  "result": {"content": [{"type": "text",
+                                          "text": f"ticket {tk} 不存在"}],
+                             "isError": True,
+                             "structuredContent": {"ok": False, "state": "missing",
+                                                   "ticket": tk}}})
+            return
         else:
             text = f"ticket={tk} state={j.state} position={j.position} eta={j.eta:.1f}s"
             if j.error:
@@ -3763,7 +3895,7 @@ class AioServer:
                        "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
                        "socket": self.sock_path,
                        "log": self.logger._path()},
-            "capabilities": {"tools": {"listChanged": False},
+            "capabilities": {"tools": {"listChanged": True},
                              "resources": {"listChanged": False, "subscribe": False}},
             "resources": self.resources_list(),
             "native_tools": self.admin_tools(),
@@ -3884,7 +4016,10 @@ class AioServer:
             emit({"jsonrpc": "2.0", "id": mid, "result": {
                 "protocolVersion": pv,
                 "capabilities": {
-                    "tools": {"listChanged": False},
+                    # 2026-12-16 修复 F3：工具清单会在上游就绪/启停与开关变化时改变，
+                    # 声明 listChanged=true 并在变化时发 notifications/tools/list_changed，
+                    # 客户端据此刷新，不再把旧工具名当 unknown tool 永久拉黑。
+                    "tools": {"listChanged": True},
                     "resources": {"listChanged": False, "subscribe": False},
                 },
                 "serverInfo": {"name": "aio-mcp-server", "version": VERSION},
@@ -3923,6 +4058,19 @@ class AioServer:
             emit({"jsonrpc": "2.0", "id": mid,
                   "result": {"tools": self.tools_list()}})
         elif method == "tools/call":
+            # 2026-12-16 修复 F1：单连接在途调用准入。超限立即拒绝（不建 job），
+            # 由客户端自行退避；否则线程与队列可被单连接无限放大。
+            slots = (conn_ctx or {}).get("call_slots")
+            if slots is not None and not slots.acquire(blocking=False):
+                self.logger.log(f"reject call: inflight limit "
+                                f"{self.max_inflight_calls} reached")
+                emit({"jsonrpc": "2.0", "id": mid, "error": {
+                    "code": -32000,
+                    "message": (f"too many concurrent calls on this connection "
+                                f"(limit {self.max_inflight_calls}); retry later"),
+                    "data": {"retryable": True}}})
+                return
+
             def run_call():
                 try:
                     self.handle_call(req, emit, conn_ctx)
@@ -3930,6 +4078,12 @@ class AioServer:
                     emit({"jsonrpc": "2.0", "id": mid, "error": {
                         "code": -32603,
                         "message": f"{type(e).__name__}: {e}"}})
+                finally:
+                    if slots is not None:
+                        try:
+                            slots.release()
+                        except ValueError:
+                            pass
             threading.Thread(target=run_call, daemon=True).start()
         elif method == "resources/list":
             emit({"jsonrpc": "2.0", "id": mid,
@@ -4398,6 +4552,51 @@ class AioServer:
             out["persist_error"] = saved[1]
         return out
 
+    def register_client_sender(self, connection_id, send):
+        """登记 Unix 连接的发送端，供工具清单变更广播（2026-12-16 修复 F3）。"""
+        if not connection_id or send is None:
+            return
+        with self.client_senders_lock:
+            self.client_senders[connection_id] = send
+
+    def unregister_client_sender(self, connection_id):
+        if not connection_id:
+            return
+        with self.client_senders_lock:
+            self.client_senders.pop(connection_id, None)
+
+    def notify_tools_changed(self, reason=""):
+        """工具清单实际变化时广播 notifications/tools/list_changed。
+
+        2026-12-16 修复 F3：对外工具名由 _rebuild_exposed_tools 按 upstream 顺序
+        重算，运行期（上游就绪/停用、工具开关）都可能换名或增删；原先 initialize
+        还声明 listChanged=false，客户端只能靠重连刷新，期间旧名一律 unknown tool。
+        这里按「当前可见工具名集合」做指纹，无变化不广播，避免每次重建都刷屏。
+        返回是否真的广播了。
+        """
+        try:
+            fp = tuple(sorted(t.get("name", "") for t in self.tools_list()))
+        except Exception:
+            return False
+        with self.tools_fp_lock:
+            if fp == self._tools_fingerprint:
+                return False
+            self._tools_fingerprint = fp
+            with self.client_senders_lock:
+                senders = list(self.client_senders.items())
+        note = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+        sent = 0
+        for _cid, send in senders:
+            try:
+                send(note)
+                sent += 1
+            except Exception:
+                pass
+        if sent:
+            self.logger.log(f"tools/list_changed reason={reason} "
+                            f"clients={sent} tools={len(fp)}")
+        return bool(sent)
+
     def _register_active_client(self, conn_ctx):
         conn_ctx.setdefault("initialized_at", time.time())
         conn_ctx.setdefault("connection_id", uuid.uuid4().hex)
@@ -4673,6 +4872,8 @@ class AioServer:
                 self.scheduler.cancel_pool(up.name, "UPSTREAM_DISABLED")
                 self.auth_intent.pop(up.raw_name, None)
                 self.logger.log(f"admin disable up={up.name}")
+            # 2026-12-16 修复 F3：启停上游会增删可见工具，通知客户端刷新。
+            self.notify_tools_changed("upstream_enabled")
             return _persist_result(self, self._upstream_status(up))
         if method == "admin/tool_switches":
             items = [{"name": n, "owner": self.tool_owner(n),
@@ -4785,6 +4986,8 @@ class AioServer:
             self.auth_intent.clear()
             self.logger.log(f"admin kill_switch actor={actor} "
                             f"old={old} new={target}")
+            # 2026-12-16 修复 F3：kill switch 会整体增删可见工具，通知刷新。
+            self.notify_tools_changed("kill_switch")
             return _persist_result(self, {
                 "enabled": self.kill_switch, "scope": "upstreams",
                 "enabled_upstreams": sum(1 for u in self.upstreams if u.enabled),
@@ -5051,6 +5254,11 @@ class AioServer:
         conn_ctx = {"client_name": "unknown", "client_version": "",
                     "peer_uid": peer_uid, "peer_pid": peer_pid,
                     "connection_id": uuid.uuid4().hex, "transport": "unix"}
+        # 2026-12-16 修复 F1：单连接在途 tools/call 上限。每条调用都会起线程并
+        # 入调度队列，无上限时一个客户端可以瞬间堆出任意多线程。
+        conn_ctx["call_slots"] = threading.BoundedSemaphore(self.max_inflight_calls)
+        # 2026-12-16 修复 F3：登记发送端，工具清单变化时能主动通知本连接。
+        self.register_client_sender(conn_ctx["connection_id"], send)
         # 连接建立即登记：IDE 的 shim 空闲时不会发请求，只靠 initialize/tools
         # 登记会让“已连接但未调用”的 IDE 从下游面板消失。
         self._register_active_client(conn_ctx)
@@ -5101,6 +5309,7 @@ class AioServer:
             # 不再让无人认领的 job 占住队列与互斥组。
             conn_id = conn_ctx.get("connection_id")
             if conn_id:
+                self.unregister_client_sender(conn_id)
                 with self.active_clients_lock:
                     self.active_clients.pop(conn_id, None)
                 try:
@@ -5148,7 +5357,28 @@ class AioServer:
                 self.logger.log(f"accept failed: {type(e).__name__}: {e}")
                 time.sleep(0.5)
                 continue
-            threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+            # 2026-12-16 修复 F1：连接数准入。超出上限直接关连接——此时还没建立
+            # 协议会话，写 JSON-RPC 错误反而会污染下一条连接的帧流。
+            if not self._conn_slots.acquire(blocking=False):
+                self.logger.log(f"reject connection: limit "
+                                f"{self.max_connections} reached")
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            threading.Thread(target=self._handle_conn, args=(conn,),
+                             daemon=True).start()
+
+    def _handle_conn(self, conn):
+        """连接线程外壳：无论 handle 如何退出都要归还连接槽（2026-12-16 F1）。"""
+        try:
+            self.handle(conn)
+        finally:
+            try:
+                self._conn_slots.release()
+            except ValueError:
+                pass
 
     def _acquire_instance_lock(self):
         """单实例锁：两个 hub 同时 bind 会互删 socket，必须只允许一个。"""

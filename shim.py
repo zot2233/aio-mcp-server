@@ -276,8 +276,11 @@ class Bridge:
 def main():
     b = Bridge()
     if b.sock is None:
-        sys.stderr.write(f"aio-mcp 连接失败：{SOCK}\n")
-        sys.exit(1)
+        # 2026-12-16 修复 F9：原先这里 sys.exit(1)。hub 正在重启（launchd 拉起中）
+        # 时，一次连接失败就让 shim 退出，IDE 侧整条 MCP 会话被判 server crash，
+        # 必须手动重连。现在保持常驻：读线程会持续重连，请求由 send_line 补投。
+        sys.stderr.write(f"aio-mcp 连接失败：{SOCK}（保持常驻等待重连）\n")
+        sys.stderr.flush()
     try:
         for line in sys.stdin.buffer:
             if not line.strip():
@@ -285,7 +288,14 @@ def main():
             if not line.endswith(b"\n"):
                 line += b"\n"
             if not b.send_line(line):
-                sys.exit(1)
+                # 2026-12-16 修复 F9：单次投递失败只记 stderr，不再终止进程。
+                # 该 id 已由 send_line 回 -32000 错误帧，后续请求仍可继续。
+                try:
+                    sys.stderr.write(
+                        "aio-mcp shim: delivery failed, keep running\n")
+                    sys.stderr.flush()
+                except Exception:
+                    pass
     finally:
         b.stop = True
         b.close()
