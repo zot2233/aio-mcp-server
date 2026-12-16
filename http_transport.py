@@ -2,7 +2,7 @@
 """HTTP 传输：下游 streamable-http / SSE，上游 sse / streamable-http 客户端。
 
 鉴权：Bearer token；缺失或错误返回 401 并带 WWW-Authenticate 挑战。
-令牌通过回调按请求解析，不缓存。
+令牌由 hub 的 token provider 提供（2026-12-17 起默认按 TTL 缓存，见 server.py）。
 """
 import collections
 import hmac
@@ -275,8 +275,44 @@ class _Handler(BaseHTTPRequestHandler):
         write_s = max(1, min(int(WRITE_TIMEOUT), read_s))
         set_recv_timeout(self.connection, read_s)
         set_send_timeout(self.connection, write_s)
+        # 2026-12-17 修复 F1（HTTP 面）：连接级准入。Unix 面已有连接上限，
+        # HTTP 面原先只限 SSE 会话数；ThreadingHTTPServer 仍可为任意多条
+        # 普通连接各起一个线程。槽位按连接持有到 finish()，也覆盖空闲 keep-alive。
+        self._slots = getattr(self.server, "slots", None)
+        self._slot_held = False
+        if self._slots is not None:
+            self._slot_held = self._slots.acquire(blocking=False)
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            if getattr(self, "_slot_held", False) and self._slots is not None:
+                try:
+                    self._slots.release()
+                except ValueError:
+                    pass
+                self._slot_held = False
 
     def handle_one_request(self):
+        if getattr(self, "_slots", None) is not None and not self._slot_held:
+            # 超连接上限：连接尚未建立协议会话。此时 request_version 还没解析，
+            # 不能走 send_response（会按 HTTP/0.9 跳过状态行），直接写原始响应。
+            try:
+                body = json.dumps({"jsonrpc": "2.0", "id": None,
+                                   "error": {"code": -32000,
+                                             "message": "too many concurrent HTTP connections"}},
+                                  ensure_ascii=False).encode()
+                head = (b"HTTP/1.1 503 Service Unavailable\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                        b"Connection: close\r\n\r\n")
+                self.wfile.write(head + body)
+                self.wfile.flush()
+            except Exception:
+                pass
+            self.close_connection = True
+            return
         # 2026-12-13 复审 R2-4：写超时抛 BlockingIOError（macOS AF_UNIX/套接字
         # SO_SNDTIMEO 到点是 EAGAIN），标准库只接 TimeoutError，会往 stderr
         # 刷整页栈。这里一并按超时处理：安静关连接。
@@ -397,6 +433,13 @@ class _Handler(BaseHTTPRequestHandler):
                     "connection_id": "http-" + (sess_hdr or uuid.uuid4().hex),
                     "session_id": sess_hdr or None,
                     "transport": "http"}
+        # 2026-12-17 修复 F1（HTTP 面）：带 Mcp-Session-Id 的请求共享一份
+        # 在途 tools/call 槽位，语义与 Unix 单连接上限一致；裸 POST 没有会话，
+        # 由连接级上限兜底（客户端可用任意 id 伪造会话，按会话限流不可依赖）。
+        if sess_hdr:
+            getter = getattr(self.server, "get_call_slots", None)
+            if getter is not None:
+                conn_ctx["call_slots"] = getter(sess_hdr)
         try:
             resp = None
             use_sse = False
@@ -476,6 +519,9 @@ class _Handler(BaseHTTPRequestHandler):
         conn_ctx = {"client_name": "unknown", "client_version": "",
                     "connection_id": "sse-" + sid, "session_id": sid,
                     "transport": "http"}
+        getter = getattr(self.server, "get_call_slots", None)
+        if getter is not None:
+            conn_ctx["call_slots"] = getter("sse-" + sid)
         self.hub.sse_sessions[sid] = {"queue": q, "created": time.time(),
                                       "conn_ctx": conn_ctx}
         self.send_response(200)
@@ -518,10 +564,20 @@ class _Handler(BaseHTTPRequestHandler):
                 and ("result" in obj or "error" in obj)
             sse_box.put(chunk, block=is_terminal, timeout=5.0)
 
+        # 2026-12-17 修复 F3（HTTP/SSE 面）：把 SSE 流登记为服务端推送通道。
+        # Unix 面早已登记 client_sender；HTTP/SSE 原先把事件只挂在单个请求的
+        # on_notification 上，请求结束后服务端主动通知（如 tools/list_changed）
+        # 无处可送。登记放在 endpoint 事件之后，保证客户端先拿到会话地址。
         try:
             write_raw(
                 f"event: endpoint\ndata: /messages?sessionId={sid}\n\n".encode(),
                 block=True, timeout=5.0)
+            register_sender = getattr(self.hub, "register_client_sender", None)
+            if register_sender is not None:
+                try:
+                    register_sender(conn_ctx["connection_id"], write_message)
+                except Exception:
+                    pass
             while not self.hub.http_stopping and not sse_box.closed:
                 try:
                     req = q.get(timeout=15)
@@ -540,6 +596,12 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             sse_box.wait_empty(timeout=3.0)
             sse_box.close()
+            unregister_sender = getattr(self.hub, "unregister_client_sender", None)
+            if unregister_sender is not None:
+                try:
+                    unregister_sender(conn_ctx["connection_id"])
+                except Exception:
+                    pass
             self.hub.sse_sessions.pop(sid, None)
             unregister = getattr(self.hub, "_unregister_active_client", None)
             if unregister is not None:
@@ -566,11 +628,46 @@ class HttpTransport:
         self.token_provider = token_provider
         self.httpd = None
         self.thread = None
+        # 2026-12-17 修复 F1（HTTP 面）：连接级并发上限。settings 可调，
+        # 默认 128（与 Unix max_connections 默认值对齐）；SSE 长连接同样占槽。
+        try:
+            self.max_concurrency = max(
+                1, int((getattr(hub, "settings", {}) or {}).get(
+                    "max_http_concurrency", 128)))
+        except (TypeError, ValueError):
+            self.max_concurrency = 128
+        self.slots = threading.BoundedSemaphore(self.max_concurrency)
+        # 每个 MCP 会话共享一份在途调用槽位；Key 由客户端 Mcp-Session-Id 决定，
+        # 做有界 LRU，避免任意 session 头造成内存增长。
+        try:
+            self.max_inflight_calls = max(
+                1, int(getattr(hub, "max_inflight_calls", 32)))
+        except (TypeError, ValueError):
+            self.max_inflight_calls = 32
+        self._call_slots = collections.OrderedDict()
+        self._call_slots_lock = threading.Lock()
+        self._call_slots_cap = 512
+
+    def get_call_slots(self, key):
+        """按会话返回同一个 BoundedSemaphore；超过 cap 时淘汰最旧一项。"""
+        key = str(key or "")
+        with self._call_slots_lock:
+            slots = self._call_slots.get(key)
+            if slots is not None:
+                self._call_slots.move_to_end(key)
+                return slots
+            slots = threading.BoundedSemaphore(self.max_inflight_calls)
+            self._call_slots[key] = slots
+            while len(self._call_slots) > self._call_slots_cap:
+                self._call_slots.popitem(last=False)
+            return slots
 
     def start(self):
         httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
         httpd.hub = self.hub
         httpd.daemon_threads = True
+        httpd.slots = self.slots
+        httpd.get_call_slots = self.get_call_slots
         self.httpd = httpd
         self.thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         self.thread.start()
