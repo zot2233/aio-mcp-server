@@ -777,8 +777,12 @@ class Scheduler:
                 pass
             # 取消发生在 reserve 之后、入队之前：不得再进 waiting。
             # event 已由取消方 set，调用方的 wait 会立刻拿回 cancelled 状态。
+            # 2026-12-17 修复 F5-RACE：取消方可能已写入具体原因
+            # （UPSTREAM_DISABLED/KILL_SWITCH/...），这里不得用通用
+            # "cancelled" 覆盖，否则 _cancel_outcome 又退回通用文案。
             if job.cancelled:
-                job.state = "cancelled"
+                if job.state in ("", "reserved", "queued", "cancelled"):
+                    job.state = "cancelled"
                 job.finished_at = job.finished_at or time.time()
                 self._recompute_locked()
                 self.cv.notify_all()
@@ -1962,7 +1966,7 @@ class Upstream:
             self.restart_async(err[:120])
         return ran
 
-    def stop(self):
+    def stop(self, reason="UPSTREAM_DOWN"):
         # 2026-12-04：停机时必须同时清 ready；否则 kill switch 关闭后
         # 仍被当作"已就绪"而跳过重启。lifecycle_gen 作废正在进行的启动尝试。
         with self.life_lock:
@@ -1975,10 +1979,14 @@ class Upstream:
             self._kill_proc()
         # 2026-12-13 审查 H3：停机后该池排队的 job 永远等不到执行（_pick_locked
         # 对 not ready 的池只跳过不推进），必须结清，否则永久占队列与互斥组。
+        # 2026-12-17 修复 F5-E2E：取消原因必须由调用方传入。原先这里固定
+        # UPSTREAM_DOWN，而 admin/set_enabled、kill switch、oauth_revoke 都是
+        # 先 stop() 再 cancel_pool(具体原因)，排队任务已被这里按 UPSTREAM_DOWN
+        # 结清，后面的具体原因永远落不到终答上。
         sched = getattr(self, "scheduler", None)
         if sched is not None:
             try:
-                sched.cancel_pool(self.name, "UPSTREAM_DOWN")
+                sched.cancel_pool(self.name, reason)
             except Exception:
                 pass
 
@@ -4373,7 +4381,7 @@ class AioServer:
                 if up is not None:
                     up.enabled = False
                     up.spec["enabled"] = False
-                    up.stop()
+                    up.stop("KILL_SWITCH")
                 self.save_config()
                 self.logger.log(f"auth reload blocked by kill switch up={provider}")
                 return {"enable_requested": intent, "ok": False,
@@ -4921,9 +4929,9 @@ class AioServer:
             elif not enabled and up.enabled:
                 up.enabled = False
                 up.spec["enabled"] = False
-                up.stop()
-                # 2026-12-13 审查 H3：手工停用同样要结清该池排队任务。
-                self.scheduler.cancel_pool(up.name, "UPSTREAM_DISABLED")
+                # 2026-12-17 修复 F5-E2E：具体原因必须在 stop() 内用它结清排队
+                # 任务；原先 stop() 先按 UPSTREAM_DOWN 取消，再 cancel_pool 已晚。
+                up.stop("UPSTREAM_DISABLED")
                 self.auth_intent.pop(up.raw_name, None)
                 self.logger.log(f"admin disable up={up.name}")
             # 2026-12-16 修复 F3：启停上游会增删可见工具，通知客户端刷新。
@@ -5017,9 +5025,9 @@ class AioServer:
                 ks_cfg["snapshot"] = dict(self.kill_switch_snapshot)
                 for u in self.upstreams:
                     u.enabled = False
-                    u.stop()
-                    # 2026-12-13 审查 H3：停用后池内排队任务永远等不到执行，先结清。
-                    self.scheduler.cancel_pool(u.name, "KILL_SWITCH")
+                    # 2026-12-17 修复 F5-E2E：把 KILL_SWITCH 传进 stop()，
+                    # 让排队终答保留具体原因，而不是被 stop 内的默认值覆盖。
+                    u.stop("KILL_SWITCH")
             else:
                 # 无快照就不擅自改 enabled（可能是重启后接管的中枢）。
                 snapshot = self.kill_switch_snapshot or (ks_cfg.get("snapshot") or {})
@@ -5093,8 +5101,7 @@ class AioServer:
             if up.enabled:
                 up.enabled = False
                 up.spec["enabled"] = False
-                up.stop()
-                self.scheduler.cancel_pool(up.name, "OAUTH_REVOKED")
+                up.stop("OAUTH_REVOKED")
                 stopped = True
             self.auth_failures.pop(up.raw_name, None)
             self.logger.log(f"admin oauth_revoke provider={up.raw_name} "

@@ -101,6 +101,28 @@ class Bridge:
             except Exception:
                 return
 
+    def fail_id(self, rid, reason):
+        """给单个带 id 的请求回 -32000 终帧（2026-12-17 修复 SHIM-1）。
+
+        原先只有 fail_pending(sock) 会写错误帧；hub 完全不可达、connect()
+        连续失败时没有 socket 可挂，send_line 只返回 False，调用方永远等不到
+        result/error。这里直接按 id 回帧，并登记 failed 以丢弃迟到的真实终答。
+        """
+        with self.lock:
+            if not hasattr(self, "failed"):
+                self.failed = collections.OrderedDict()
+            self.failed[rid] = time.time()
+            while len(self.failed) > 512:
+                self.failed.popitem(last=False)
+        try:
+            err = {"jsonrpc": "2.0", "id": rid,
+                   "error": {"code": -32000,
+                             "message": f"connection lost: {reason}"}}
+            self.write_stdout(
+                (json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
+        except Exception:
+            pass
+
     def connect(self, timeout):
         end = time.time() + timeout
         first = True
@@ -165,6 +187,14 @@ class Bridge:
                 s = self.sock
                 try:
                     if track:
+                        # 2026-12-17 修复 SHIM-2：同一 id 在 connection lost 后
+                        # 可能被重试。清 failed 必须与登记 pending 在同一临界区：
+                        # 先清后登记会让旧连接迟到的终帧被当成新请求的终答转发。
+                        # 锁内先清后登记，read_loop 看不到中间态；旧 socket 的
+                        # 迟到帧仍会被 pending 的 socket 代次判定丢弃。
+                        failed = getattr(self, "failed", None)
+                        if failed is not None:
+                            failed.pop(rid, None)
                         # 必须在 sendall 前登记：极快响应可能让读线程先收到。
                         self.pending[rid] = s
                     s.sendall(line)
@@ -196,6 +226,10 @@ class Bridge:
                 self.pending[rid] = s
         if s is not None:
             self.fail_pending("send failed", s)
+        elif track:
+            # 2026-12-17 修复 SHIM-1：connect() 连续失败时 s 为 None，
+            # 原实现直接返回 False，带 id 的请求没有任何终帧。
+            self.fail_id(rid, "hub unavailable")
         return False
 
     def read_loop(self):

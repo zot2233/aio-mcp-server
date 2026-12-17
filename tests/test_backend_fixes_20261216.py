@@ -674,5 +674,207 @@ class AdmissionAndBroadcastTest(unittest.TestCase):
                 pass
 
 
+class F5SocketEndToEndTest(unittest.TestCase):
+    """F5 真 socket 注入：慢调用占上游 → 第二条排队 → 停用上游 → 读终答。
+
+    修复前只做了 `_cancel_outcome` 单元测试；本用例从 Unix socket 发起真实
+    tools/call，经 Scheduler/Upstream.stop/cancel_pool 全链路，验证排队任务
+    拿到的是 UPSTREAM_DISABLED，而不是通用 CANCELLED。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="aio-f5-e2e-")
+        d = self.tmp.name
+        mock = os.path.join(d, "mock.py")
+        with open(mock, "w", encoding="utf-8") as f:
+            # F5 用例要把“一跑一等”的窗口拉长，避免慢机上第一条 3s 内就跑完。
+            f.write(MOCK_UPSTREAM.replace("time.sleep(3)", "time.sleep(10)"))
+        self.sock_path = os.path.join(d, "server.sock")
+        cfg = {
+            "http": {"enabled": False},
+            "settings": {"wait_limit_sec": 12, "process_tools_enabled": False,
+                         "start_timeout_sec": 3, "restart_backoff_sec": 0.2,
+                         "log_dir": os.path.join(d, "logs"),
+                         "max_connections": 8, "max_inflight_calls": 8},
+            "upstreams": [{"name": "mock", "prefix": "mock_",
+                           "command": sys.executable, "args": [mock],
+                           "enabled": True,
+                           "queue": {"mode": "fifo", "max_concurrency": 1,
+                                     "timeout_sec": 12, "priority": 10}}],
+        }
+        self.cfg_path = os.path.join(d, "upstreams.json")
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        self.proc = subprocess.Popen(
+            [sys.executable, SERVER, "--config", self.cfg_path,
+             "--socket", self.sock_path, "--log-dir", os.path.join(d, "logs")],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 15
+        while time.time() < deadline and not os.path.exists(self.sock_path):
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(self.sock_path), "server socket missing")
+
+    def tearDown(self):
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+        if self.proc.stderr is not None:
+            try:
+                self.proc.stderr.close()
+            except Exception:
+                pass
+        self.tmp.cleanup()
+
+    def _connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(8)
+        s.connect(self.sock_path)
+        return s, s.makefile("rw", encoding="utf-8", buffering=1)
+
+    def _send(self, f, obj):
+        f.write(json.dumps(obj) + "\n")
+        f.flush()
+
+    def _read_ids(self, s, f, wanted, timeout):
+        """读到 wanted 里的 id 都出现为止；其它通知/无关帧丢弃。"""
+        left = set(wanted)
+        got = {}
+        end = time.time() + timeout
+        while left and time.time() < end:
+            s.settimeout(max(0.1, end - time.time()))
+            try:
+                line = f.readline()
+            except (OSError, socket.timeout):
+                break
+            if not line:
+                break
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            mid = msg.get("id")
+            if mid in left:
+                left.discard(mid)
+                got[mid] = msg
+        return got
+
+    def _init_ready(self, s, f):
+        self._send(f, {"jsonrpc": "2.0", "id": 10, "method": "initialize",
+                       "params": {"protocolVersion": "2025-06-18",
+                                  "clientInfo": {"name": "f5-e2e",
+                                                 "version": "1"}}})
+        self.assertIsNotNone(_read_until(s, f, lambda m: m.get("id") == 10, 8))
+        deadline = time.time() + 20
+        ready = False
+        rid = 20
+        while time.time() < deadline and not ready:
+            self._send(f, {"jsonrpc": "2.0", "id": rid, "method": "tools/list",
+                           "params": {}})
+            tl = _read_until(s, f, lambda m, r=rid: m.get("id") == r, 3)
+            rid += 1
+            ready = bool(tl and any(t["name"] == "mock_slow"
+                                    for t in tl["result"]["tools"]))
+            if not ready:
+                time.sleep(0.2)
+        self.assertTrue(ready, "mock upstream not ready")
+
+    def _queue_one_running_one_waiting(self, s, f):
+        # 第一条占住唯一的上游并发，第二条进入 waiting。
+        self._send(f, {"jsonrpc": "2.0", "id": 40, "method": "tools/call",
+                       "params": {"name": "mock_slow", "arguments": {}}})
+        time.sleep(0.2)
+        self._send(f, {"jsonrpc": "2.0", "id": 41, "method": "tools/call",
+                       "params": {"name": "mock_slow", "arguments": {}}})
+
+        # 用 aio_queue_stats 证明“一跑一等”，避免只凭 sleep 猜。
+        stats_text = ""
+        deadline = time.time() + 10
+        stat_id = 60
+        while time.time() < deadline:
+            self._send(f, {"jsonrpc": "2.0", "id": stat_id,
+                           "method": "tools/call",
+                           "params": {"name": "aio_queue_stats", "arguments": {}}})
+            msg = _read_until(s, f, lambda m, r=stat_id: m.get("id") == r, 3)
+            stat_id += 1
+            if msg:
+                stats_text = msg["result"]["content"][0]["text"]
+                if ("mock:" in stats_text and "active=1" in stats_text
+                        and "qlen=1" in stats_text):
+                    break
+            time.sleep(0.1)
+        self.assertIn("mock:", stats_text)
+        self.assertIn("active=1", stats_text, f"首条调用未在运行：{stats_text}")
+        self.assertIn("qlen=1", stats_text, f"第二条未在排队：{stats_text}")
+
+    def test_queued_call_keeps_upstream_disabled_terminal(self):
+        s, f = self._connect()
+        try:
+            self._init_ready(s, f)
+            self._queue_one_running_one_waiting(s, f)
+
+            # 停用上游：running 被 kill，waiting 走 cancel_pool(UPSTREAM_DISABLED)。
+            self._send(f, {"jsonrpc": "2.0", "id": 50, "method": "admin/set_enabled",
+                           "params": {"upstream": "mock", "enabled": False}})
+            got = self._read_ids(s, f, {40, 41, 50}, 12)
+
+            self.assertIn(40, got, "运行中的慢调用没有终答")
+            self.assertIn(41, got, "排队中的调用没有终答")
+            self.assertIn(50, got, "admin/set_enabled 没有终答")
+            self.assertFalse(got[50]["result"].get("enabled", True))
+
+            queued = got[41]
+            self.assertTrue(queued["result"]["isError"])
+            err = queued["result"]["structuredContent"]["error"]
+            self.assertEqual(err["code"], "UPSTREAM_DISABLED",
+                             f"排队终答丢失真实原因：{queued}")
+            self.assertNotEqual(err["code"], "CANCELLED")
+            self.assertNotIn("已取消", queued["result"]["content"][0]["text"])
+
+            running = got[40]
+            self.assertTrue("result" in running or "error" in running,
+                            "运行中的慢调用终答形状异常")
+
+            # 停用后服务仍可响应。
+            self._send(f, {"jsonrpc": "2.0", "id": 70, "method": "ping"})
+            self.assertIsNotNone(_read_until(s, f, lambda m: m.get("id") == 70, 5))
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def test_queued_call_keeps_kill_switch_terminal(self):
+        s, f = self._connect()
+        try:
+            self._init_ready(s, f)
+            self._queue_one_running_one_waiting(s, f)
+
+            self._send(f, {"jsonrpc": "2.0", "id": 51,
+                           "method": "admin/kill_switch",
+                           "params": {"enabled": True}})
+            got = self._read_ids(s, f, {40, 41, 51}, 12)
+
+            self.assertIn(41, got, "kill switch 后排队调用没有终答")
+            queued = got[41]
+            err = queued["result"]["structuredContent"]["error"]
+            self.assertEqual(err["code"], "KILL_SWITCH",
+                             f"kill switch 终答丢失真实原因：{queued}")
+            self.assertIn(51, got, "admin/kill_switch 没有终答")
+            self.assertTrue(got[51]["result"].get("enabled"))
+
+            self._send(f, {"jsonrpc": "2.0", "id": 71, "method": "ping"})
+            self.assertIsNotNone(_read_until(s, f, lambda m: m.get("id") == 71, 5))
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
     unittest.main()
