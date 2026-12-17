@@ -1,0 +1,577 @@
+diff --git a/.trae/specs/aiomcp-backend-loop-20261217/spec.md b/.trae/specs/aiomcp-backend-loop-20261217/spec.md
+new file mode 100644
+index 0000000..50a2911
+--- /dev/null
++++ b/.trae/specs/aiomcp-backend-loop-20261217/spec.md
+@@ -0,0 +1,65 @@
++# AIOMCP 后端闭环 spec（2026-12-17 第二轮）
++
++## 0. 锚点
++
++- 工作分支：`trae/agent-ba17578-be-loop-20261217`，从 `cc112be` 起（`cc112be` = `151841b` + 两份 patch 产物，代码 diff 为空）。
++- `main` = `0653c3d`，不动；不 push、不 force、不改历史、不删原件。
++- 基线读数：全量 `186 tests / failures=3 / skipped=2`，3 红均为 Linux 环境项。
++
++## 1. 做什么
++
++| 项 | 内容 | 落点 |
++|---|---|---|
++| F5-E2E | 真正做 socket 级注入：慢调用占住上游 → 第二条排队 → 停用上游 → 读排队任务的终答，必须是 `UPSTREAM_DISABLED`，不是通用 `CANCELLED` | `tests/test_backend_fixes_20261216.py` 新增 socket 用例 |
++| AUDIT | 扫 `server.py`、`http_transport.py`、`shim.py`，以及 Scheduler / 凭据缓存路径；每个可疑点先写可执行复现，再决定修/接受风险 | 同左 + 新回归测试 |
++| FIX | 只修「可复现、非 GUI」缺陷；每条给修复前后对照 | 后端/传输面 |
++
++### 明确不做
++
++- 不碰 `gui/`、`build_gui.sh`、任何动画代码、时长、曲线、过渡。
++- 不改 `auth.py`；OAuth/钥匙串语义不在本轮。
++- 不重做 HTTP 协议；不引入新依赖。
++- 不把 macOS 专属语义（`LOCAL_PEERPID`、钥匙串、launchd、Swift/Xcode）在 Linux 上写成 PASS。
++
++## 2. F5-E2E 验收口径
++
++场景：
++
++1. 真实 `server.py` 子进程 + mock stdio 上游（`slow` 固定睡眠 3s，上游 `max_concurrency=1`）。
++2. 下游 Unix socket 完成 `initialize`，等 `tools/list` 出现 `mock_slow`。
++3. 同连接发两条 `mock_slow`（id 40/41）；轮询 `aio_queue_stats`，直到 `mock: ... active=1 ... qlen>=1`，证明第一条在跑、第二条在排队。
++4. 发 `admin/set_enabled {"upstream":"mock","enabled":false}`（id 50）。
++5. 读终答：
++   - id 41（排队任务）：`result.structuredContent.error.code == "UPSTREAM_DISABLED"`，`isError=true`；不得是 `CANCELLED`/「已取消」。
++   - id 40（运行中任务）：必须收到终答（错误或结果均可），不能悬挂。
++   - id 50：`enabled=false`。
++6. 再发 `ping`，必须收到响应，证明停用后服务仍可用。
++
++读数口径：用例重复 3 次全绿；全量套件红项集合不增加。
++
++## 3. AUDIT 方法与三态
++
++- 对每个可疑点先写最小复现（单元或 socket），记录修复前读数；能稳定复现才修。
++- 修复后同一条复现转绿，并保留为回归。
++- **PASS**：本沙箱可复跑命令 + 读数。
++- **FAIL**：改动与本 spec 冲突或引入回归，返工。
++- **UNVERIFIED**：仅 macOS 真机/真实 IDE/钥匙串可证；必须写物理原因。
++
++## 4. 已知可疑点（待复现，不预设结论）
++
++1. `shim.Bridge.send_line`：hub 完全不可达、`connect()` 连续失败时，带 id 的请求只返回 False，未写 `-32000` 终帧；调用方可能永久等待。
++2. HTTP 会话级在途槽位：512 个 session 后 LRU 淘汰可能重置在途限额；影响面是否可接受。
++3. `Scheduler.finish` 异常路径：已保证 `event.set()`，但若 `_recompute_locked` 抛错，排队位置是否残留。
++4. HTTP `notify_tools_changed` 发送端计数：Outbox 丢弃时仍计 `sent`，只影响日志，是否修由复现决定。
++
++## 5. 复跑命令
++
++```bash
++cd /workspace/aio-mcp-server-f1ptz1ps
++HOME=/tmp/aiomcp_home PYTHONDONTWRITEBYTECODE=1 \
++  python3 -m unittest discover -s tests -p "test_*.py"
++HOME=/tmp/aiomcp_home PYTHONDONTWRITEBYTECODE=1 \
++  python3 -m unittest tests.test_backend_fixes_20261216.F5SocketEndToEndTest -v
++HOME=/tmp/aiomcp_home PYTHONDONTWRITEBYTECODE=1 \
++  python3 tests/e2e_lifecycle_audit.py
++```
+diff --git a/server.py b/server.py
+index 4b82310..de349c3 100755
+--- a/server.py
++++ b/server.py
+@@ -777,8 +777,12 @@ class Scheduler:
+                 pass
+             # 取消发生在 reserve 之后、入队之前：不得再进 waiting。
+             # event 已由取消方 set，调用方的 wait 会立刻拿回 cancelled 状态。
++            # 2026-12-17 修复 F5-RACE：取消方可能已写入具体原因
++            # （UPSTREAM_DISABLED/KILL_SWITCH/...），这里不得用通用
++            # "cancelled" 覆盖，否则 _cancel_outcome 又退回通用文案。
+             if job.cancelled:
+-                job.state = "cancelled"
++                if job.state in ("", "reserved", "queued", "cancelled"):
++                    job.state = "cancelled"
+                 job.finished_at = job.finished_at or time.time()
+                 self._recompute_locked()
+                 self.cv.notify_all()
+@@ -1962,7 +1966,7 @@ class Upstream:
+             self.restart_async(err[:120])
+         return ran
+ 
+-    def stop(self):
++    def stop(self, reason="UPSTREAM_DOWN"):
+         # 2026-12-04：停机时必须同时清 ready；否则 kill switch 关闭后
+         # 仍被当作"已就绪"而跳过重启。lifecycle_gen 作废正在进行的启动尝试。
+         with self.life_lock:
+@@ -1975,10 +1979,14 @@ class Upstream:
+             self._kill_proc()
+         # 2026-12-13 审查 H3：停机后该池排队的 job 永远等不到执行（_pick_locked
+         # 对 not ready 的池只跳过不推进），必须结清，否则永久占队列与互斥组。
++        # 2026-12-17 修复 F5-E2E：取消原因必须由调用方传入。原先这里固定
++        # UPSTREAM_DOWN，而 admin/set_enabled、kill switch、oauth_revoke 都是
++        # 先 stop() 再 cancel_pool(具体原因)，排队任务已被这里按 UPSTREAM_DOWN
++        # 结清，后面的具体原因永远落不到终答上。
+         sched = getattr(self, "scheduler", None)
+         if sched is not None:
+             try:
+-                sched.cancel_pool(self.name, "UPSTREAM_DOWN")
++                sched.cancel_pool(self.name, reason)
+             except Exception:
+                 pass
+ 
+@@ -4373,7 +4381,7 @@ class AioServer:
+                 if up is not None:
+                     up.enabled = False
+                     up.spec["enabled"] = False
+-                    up.stop()
++                    up.stop("KILL_SWITCH")
+                 self.save_config()
+                 self.logger.log(f"auth reload blocked by kill switch up={provider}")
+                 return {"enable_requested": intent, "ok": False,
+@@ -4921,9 +4929,9 @@ class AioServer:
+             elif not enabled and up.enabled:
+                 up.enabled = False
+                 up.spec["enabled"] = False
+-                up.stop()
+-                # 2026-12-13 审查 H3：手工停用同样要结清该池排队任务。
+-                self.scheduler.cancel_pool(up.name, "UPSTREAM_DISABLED")
++                # 2026-12-17 修复 F5-E2E：具体原因必须在 stop() 内用它结清排队
++                # 任务；原先 stop() 先按 UPSTREAM_DOWN 取消，再 cancel_pool 已晚。
++                up.stop("UPSTREAM_DISABLED")
+                 self.auth_intent.pop(up.raw_name, None)
+                 self.logger.log(f"admin disable up={up.name}")
+             # 2026-12-16 修复 F3：启停上游会增删可见工具，通知客户端刷新。
+@@ -5017,9 +5025,9 @@ class AioServer:
+                 ks_cfg["snapshot"] = dict(self.kill_switch_snapshot)
+                 for u in self.upstreams:
+                     u.enabled = False
+-                    u.stop()
+-                    # 2026-12-13 审查 H3：停用后池内排队任务永远等不到执行，先结清。
+-                    self.scheduler.cancel_pool(u.name, "KILL_SWITCH")
++                    # 2026-12-17 修复 F5-E2E：把 KILL_SWITCH 传进 stop()，
++                    # 让排队终答保留具体原因，而不是被 stop 内的默认值覆盖。
++                    u.stop("KILL_SWITCH")
+             else:
+                 # 无快照就不擅自改 enabled（可能是重启后接管的中枢）。
+                 snapshot = self.kill_switch_snapshot or (ks_cfg.get("snapshot") or {})
+@@ -5093,8 +5101,7 @@ class AioServer:
+             if up.enabled:
+                 up.enabled = False
+                 up.spec["enabled"] = False
+-                up.stop()
+-                self.scheduler.cancel_pool(up.name, "OAUTH_REVOKED")
++                up.stop("OAUTH_REVOKED")
+                 stopped = True
+             self.auth_failures.pop(up.raw_name, None)
+             self.logger.log(f"admin oauth_revoke provider={up.raw_name} "
+diff --git a/shim.py b/shim.py
+index 03cec46..0188a26 100644
+--- a/shim.py
++++ b/shim.py
+@@ -101,6 +101,28 @@ class Bridge:
+             except Exception:
+                 return
+ 
++    def fail_id(self, rid, reason):
++        """给单个带 id 的请求回 -32000 终帧（2026-12-17 修复 SHIM-1）。
++
++        原先只有 fail_pending(sock) 会写错误帧；hub 完全不可达、connect()
++        连续失败时没有 socket 可挂，send_line 只返回 False，调用方永远等不到
++        result/error。这里直接按 id 回帧，并登记 failed 以丢弃迟到的真实终答。
++        """
++        with self.lock:
++            if not hasattr(self, "failed"):
++                self.failed = collections.OrderedDict()
++            self.failed[rid] = time.time()
++            while len(self.failed) > 512:
++                self.failed.popitem(last=False)
++        try:
++            err = {"jsonrpc": "2.0", "id": rid,
++                   "error": {"code": -32000,
++                             "message": f"connection lost: {reason}"}}
++            self.write_stdout(
++                (json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
++        except Exception:
++            pass
++
+     def connect(self, timeout):
+         end = time.time() + timeout
+         first = True
+@@ -165,6 +187,14 @@ class Bridge:
+                 s = self.sock
+                 try:
+                     if track:
++                        # 2026-12-17 修复 SHIM-2：同一 id 在 connection lost 后
++                        # 可能被重试。清 failed 必须与登记 pending 在同一临界区：
++                        # 先清后登记会让旧连接迟到的终帧被当成新请求的终答转发。
++                        # 锁内先清后登记，read_loop 看不到中间态；旧 socket 的
++                        # 迟到帧仍会被 pending 的 socket 代次判定丢弃。
++                        failed = getattr(self, "failed", None)
++                        if failed is not None:
++                            failed.pop(rid, None)
+                         # 必须在 sendall 前登记：极快响应可能让读线程先收到。
+                         self.pending[rid] = s
+                     s.sendall(line)
+@@ -196,6 +226,10 @@ class Bridge:
+                 self.pending[rid] = s
+         if s is not None:
+             self.fail_pending("send failed", s)
++        elif track:
++            # 2026-12-17 修复 SHIM-1：connect() 连续失败时 s 为 None，
++            # 原实现直接返回 False，带 id 的请求没有任何终帧。
++            self.fail_id(rid, "hub unavailable")
+         return False
+ 
+     def read_loop(self):
+diff --git a/tests/test_backend_fixes_20261216.py b/tests/test_backend_fixes_20261216.py
+index 5b25f34..d26d365 100644
+--- a/tests/test_backend_fixes_20261216.py
++++ b/tests/test_backend_fixes_20261216.py
+@@ -674,5 +674,207 @@ class AdmissionAndBroadcastTest(unittest.TestCase):
+                 pass
+ 
+ 
++class F5SocketEndToEndTest(unittest.TestCase):
++    """F5 真 socket 注入：慢调用占上游 → 第二条排队 → 停用上游 → 读终答。
++
++    修复前只做了 `_cancel_outcome` 单元测试；本用例从 Unix socket 发起真实
++    tools/call，经 Scheduler/Upstream.stop/cancel_pool 全链路，验证排队任务
++    拿到的是 UPSTREAM_DISABLED，而不是通用 CANCELLED。
++    """
++
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory(prefix="aio-f5-e2e-")
++        d = self.tmp.name
++        mock = os.path.join(d, "mock.py")
++        with open(mock, "w", encoding="utf-8") as f:
++            # F5 用例要把“一跑一等”的窗口拉长，避免慢机上第一条 3s 内就跑完。
++            f.write(MOCK_UPSTREAM.replace("time.sleep(3)", "time.sleep(10)"))
++        self.sock_path = os.path.join(d, "server.sock")
++        cfg = {
++            "http": {"enabled": False},
++            "settings": {"wait_limit_sec": 12, "process_tools_enabled": False,
++                         "start_timeout_sec": 3, "restart_backoff_sec": 0.2,
++                         "log_dir": os.path.join(d, "logs"),
++                         "max_connections": 8, "max_inflight_calls": 8},
++            "upstreams": [{"name": "mock", "prefix": "mock_",
++                           "command": sys.executable, "args": [mock],
++                           "enabled": True,
++                           "queue": {"mode": "fifo", "max_concurrency": 1,
++                                     "timeout_sec": 12, "priority": 10}}],
++        }
++        self.cfg_path = os.path.join(d, "upstreams.json")
++        with open(self.cfg_path, "w", encoding="utf-8") as f:
++            json.dump(cfg, f)
++        self.proc = subprocess.Popen(
++            [sys.executable, SERVER, "--config", self.cfg_path,
++             "--socket", self.sock_path, "--log-dir", os.path.join(d, "logs")],
++            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
++        deadline = time.time() + 15
++        while time.time() < deadline and not os.path.exists(self.sock_path):
++            time.sleep(0.05)
++        self.assertTrue(os.path.exists(self.sock_path), "server socket missing")
++
++    def tearDown(self):
++        try:
++            self.proc.terminate()
++            self.proc.wait(timeout=5)
++        except Exception:
++            try:
++                self.proc.kill()
++            except Exception:
++                pass
++        if self.proc.stderr is not None:
++            try:
++                self.proc.stderr.close()
++            except Exception:
++                pass
++        self.tmp.cleanup()
++
++    def _connect(self):
++        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++        s.settimeout(8)
++        s.connect(self.sock_path)
++        return s, s.makefile("rw", encoding="utf-8", buffering=1)
++
++    def _send(self, f, obj):
++        f.write(json.dumps(obj) + "\n")
++        f.flush()
++
++    def _read_ids(self, s, f, wanted, timeout):
++        """读到 wanted 里的 id 都出现为止；其它通知/无关帧丢弃。"""
++        left = set(wanted)
++        got = {}
++        end = time.time() + timeout
++        while left and time.time() < end:
++            s.settimeout(max(0.1, end - time.time()))
++            try:
++                line = f.readline()
++            except (OSError, socket.timeout):
++                break
++            if not line:
++                break
++            try:
++                msg = json.loads(line)
++            except Exception:
++                continue
++            mid = msg.get("id")
++            if mid in left:
++                left.discard(mid)
++                got[mid] = msg
++        return got
++
++    def _init_ready(self, s, f):
++        self._send(f, {"jsonrpc": "2.0", "id": 10, "method": "initialize",
++                       "params": {"protocolVersion": "2025-06-18",
++                                  "clientInfo": {"name": "f5-e2e",
++                                                 "version": "1"}}})
++        self.assertIsNotNone(_read_until(s, f, lambda m: m.get("id") == 10, 8))
++        deadline = time.time() + 20
++        ready = False
++        rid = 20
++        while time.time() < deadline and not ready:
++            self._send(f, {"jsonrpc": "2.0", "id": rid, "method": "tools/list",
++                           "params": {}})
++            tl = _read_until(s, f, lambda m, r=rid: m.get("id") == r, 3)
++            rid += 1
++            ready = bool(tl and any(t["name"] == "mock_slow"
++                                    for t in tl["result"]["tools"]))
++            if not ready:
++                time.sleep(0.2)
++        self.assertTrue(ready, "mock upstream not ready")
++
++    def _queue_one_running_one_waiting(self, s, f):
++        # 第一条占住唯一的上游并发，第二条进入 waiting。
++        self._send(f, {"jsonrpc": "2.0", "id": 40, "method": "tools/call",
++                       "params": {"name": "mock_slow", "arguments": {}}})
++        time.sleep(0.2)
++        self._send(f, {"jsonrpc": "2.0", "id": 41, "method": "tools/call",
++                       "params": {"name": "mock_slow", "arguments": {}}})
++
++        # 用 aio_queue_stats 证明“一跑一等”，避免只凭 sleep 猜。
++        stats_text = ""
++        deadline = time.time() + 10
++        stat_id = 60
++        while time.time() < deadline:
++            self._send(f, {"jsonrpc": "2.0", "id": stat_id,
++                           "method": "tools/call",
++                           "params": {"name": "aio_queue_stats", "arguments": {}}})
++            msg = _read_until(s, f, lambda m, r=stat_id: m.get("id") == r, 3)
++            stat_id += 1
++            if msg:
++                stats_text = msg["result"]["content"][0]["text"]
++                if ("mock:" in stats_text and "active=1" in stats_text
++                        and "qlen=1" in stats_text):
++                    break
++            time.sleep(0.1)
++        self.assertIn("mock:", stats_text)
++        self.assertIn("active=1", stats_text, f"首条调用未在运行：{stats_text}")
++        self.assertIn("qlen=1", stats_text, f"第二条未在排队：{stats_text}")
++
++    def test_queued_call_keeps_upstream_disabled_terminal(self):
++        s, f = self._connect()
++        try:
++            self._init_ready(s, f)
++            self._queue_one_running_one_waiting(s, f)
++
++            # 停用上游：running 被 kill，waiting 走 cancel_pool(UPSTREAM_DISABLED)。
++            self._send(f, {"jsonrpc": "2.0", "id": 50, "method": "admin/set_enabled",
++                           "params": {"upstream": "mock", "enabled": False}})
++            got = self._read_ids(s, f, {40, 41, 50}, 12)
++
++            self.assertIn(40, got, "运行中的慢调用没有终答")
++            self.assertIn(41, got, "排队中的调用没有终答")
++            self.assertIn(50, got, "admin/set_enabled 没有终答")
++            self.assertFalse(got[50]["result"].get("enabled", True))
++
++            queued = got[41]
++            self.assertTrue(queued["result"]["isError"])
++            err = queued["result"]["structuredContent"]["error"]
++            self.assertEqual(err["code"], "UPSTREAM_DISABLED",
++                             f"排队终答丢失真实原因：{queued}")
++            self.assertNotEqual(err["code"], "CANCELLED")
++            self.assertNotIn("已取消", queued["result"]["content"][0]["text"])
++
++            running = got[40]
++            self.assertTrue("result" in running or "error" in running,
++                            "运行中的慢调用终答形状异常")
++
++            # 停用后服务仍可响应。
++            self._send(f, {"jsonrpc": "2.0", "id": 70, "method": "ping"})
++            self.assertIsNotNone(_read_until(s, f, lambda m: m.get("id") == 70, 5))
++        finally:
++            try:
++                s.close()
++            except Exception:
++                pass
++
++    def test_queued_call_keeps_kill_switch_terminal(self):
++        s, f = self._connect()
++        try:
++            self._init_ready(s, f)
++            self._queue_one_running_one_waiting(s, f)
++
++            self._send(f, {"jsonrpc": "2.0", "id": 51,
++                           "method": "admin/kill_switch",
++                           "params": {"enabled": True}})
++            got = self._read_ids(s, f, {40, 41, 51}, 12)
++
++            self.assertIn(41, got, "kill switch 后排队调用没有终答")
++            queued = got[41]
++            err = queued["result"]["structuredContent"]["error"]
++            self.assertEqual(err["code"], "KILL_SWITCH",
++                             f"kill switch 终答丢失真实原因：{queued}")
++            self.assertIn(51, got, "admin/kill_switch 没有终答")
++            self.assertTrue(got[51]["result"].get("enabled"))
++
++            self._send(f, {"jsonrpc": "2.0", "id": 71, "method": "ping"})
++            self.assertIsNotNone(_read_until(s, f, lambda m: m.get("id") == 71, 5))
++        finally:
++            try:
++                s.close()
++            except Exception:
++                pass
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_backend_loop_20261217.py b/tests/test_backend_loop_20261217.py
+new file mode 100644
+index 0000000..f954562
+--- /dev/null
++++ b/tests/test_backend_loop_20261217.py
+@@ -0,0 +1,141 @@
++# -*- coding: utf-8 -*-
++"""2026-12-17 后端 loop 回归：F5 e2e 暴露的取消原因 + shim 终帧缺口。
++
++覆盖：
++- SHIM-1：hub 完全不可达时，带 id 的请求必须收到 -32000 终帧；
++- SHIM-2：同一 id 收到 connection lost 后重试，真实终答不得被 failed 表吞掉；
++- STOP-REASON：Upstream.stop() 必须把具体取消原因传给 Scheduler.cancel_pool。
++"""
++import collections
++import json
++import pathlib
++import sys
++import threading
++import time
++import unittest
++
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++import server  # noqa: E402
++import shim  # noqa: E402
++
++
++def _bare_bridge():
++    b = object.__new__(shim.Bridge)
++    b.sock = None
++    b.lock = threading.RLock()
++    b.generation = 0
++    b.stop = False
++    b.pending = {}
++    b.failed = collections.OrderedDict()
++    b.stdout_lock = threading.Lock()
++    b.frames = []
++    b.write_stdout = lambda data: b.frames.append(data)
++    return b
++
++
++class ShimTerminalFrameTest(unittest.TestCase):
++    def test_hub_unavailable_request_gets_error_frame(self):
++        b = _bare_bridge()
++        b.connect = lambda timeout: False
++
++        rc = b.send_line('{"jsonrpc":"2.0","id":7,"method":"ping"}\n')
++
++        self.assertFalse(rc)
++        payload = b"".join(b.frames).decode().strip()
++        self.assertIn('"id": 7', payload)
++        self.assertIn('"code": -32000', payload)
++        self.assertIn("hub unavailable", payload)
++
++    def test_notification_still_gets_no_frame(self):
++        b = _bare_bridge()
++        b.connect = lambda timeout: False
++
++        rc = b.send_line('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
++
++        self.assertFalse(rc)
++        self.assertEqual(b.frames, [])
++
++    def test_retry_with_same_id_delivers_terminal(self):
++        b = _bare_bridge()
++        b.failed[1] = time.time()
++
++        class FakeSock:
++            def __init__(self):
++                self.calls = 0
++
++            def sendall(self, _data):
++                pass
++
++            def recv(self, _n):
++                self.calls += 1
++                if self.calls == 1:
++                    return b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n'
++                b.stop = True
++                return b""
++
++            def close(self):
++                pass
++
++        fake = FakeSock()
++        b.sock = fake
++        b.generation = 1
++        b.connect = lambda timeout: False
++
++        self.assertTrue(b.send_line('{"jsonrpc":"2.0","id":1,"method":"ping"}\n'))
++        self.assertNotIn(1, b.failed, "重试发出后必须清掉旧的失败标记")
++
++        th = threading.Thread(target=b.read_loop, daemon=True)
++        th.start()
++        th.join(3)
++        payload = b"".join(b.frames).decode().strip()
++        msg = json.loads(payload)
++        self.assertEqual(msg["id"], 1)
++        self.assertTrue(msg["result"]["ok"])
++
++
++class UpstreamStopReasonTest(unittest.TestCase):
++    def test_stop_passes_reason_to_cancel_pool(self):
++        up = object.__new__(server.Upstream)
++        up.name = "u1"
++        up.life_lock = threading.RLock()
++        up.stopping = False
++        up.ready = True
++        up.lifecycle_gen = 0
++        up.remote_rpc = None
++        up._kill_proc = lambda: None
++        calls = []
++        up.scheduler = type("S", (), {
++            "cancel_pool": lambda _self, name, reason: calls.append((name, reason)),
++        })()
++
++        up.stop("KILL_SWITCH")
++
++        self.assertEqual(calls, [("u1", "KILL_SWITCH")])
++
++
++class SubmitPreservesCancelReasonTest(unittest.TestCase):
++    """F5-RACE：reserve 后被 cancel_pool 取消，submit 不得改回 cancelled。"""
++
++    def test_submit_keeps_specific_cancel_reason(self):
++        logger = type("L", (), {"log": lambda _self, _msg: None})()
++        sched = server.Scheduler(None, None, [], logger)
++        job = server.Job(1, "upstream", "mock_slow", "slow", {}, None)
++        job.pool = type("P", (), {"name": "mock"})()
++        sched.reserve(job)
++
++        # 走真实 cancel_pool 路径，而不是手工改 state。
++        n = sched.cancel_pool("mock", "UPSTREAM_DISABLED")
++        self.assertEqual(n, 1)
++        self.assertEqual(job.state, "UPSTREAM_DISABLED")
++
++        ret = sched.submit(job, 1, 1)
++
++        self.assertFalse(ret)
++        self.assertEqual(job.state, "UPSTREAM_DISABLED")
++        self.assertTrue(job.result["isError"])
++
++
++if __name__ == "__main__":
++    unittest.main()
