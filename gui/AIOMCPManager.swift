@@ -1826,7 +1826,7 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
     /// 下方固定显示所选 IDE 的名称与两个工具组件；默认选「正在亮的第一个」，点其它图标切换。
     /// 亮暗分级沿用灵动岛口径：5 分钟内在线亮色置前、5–30 分钟暗淡后退、超过 30 分钟消失。
     private var sidebarDownstreamDock: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 0) {
                 Color.clear.frame(width: SidebarGrid.dotSlot, height: 1)
                 Image(systemName: deviceSymbol)
