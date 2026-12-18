@@ -624,6 +624,13 @@ enum Brand {
         }
         return Color(nsColor: dynamic)
     }()
+
+    /// 选中底色统一中性灰（2026-12-14 用户令「不要蓝色的选择框，保留原来的灰色」）：
+    /// 侧栏行、调用表选中行、工具列表选中行三处共用一把尺子，深浅外观都读作灰，
+    /// 不跟系统强调色（蓝）走。数值沿用 2026-12-12 之前侧栏的 0.09。
+    static let selectionFill = Color.primary.opacity(0.09)
+    /// 选中描边：只有工具列表用（侧栏与调用表是纯填充、无边框），同样中性灰。
+    static let selectionStroke = Color.primary.opacity(0.12)
 }
 
 /// 界面动画统一速度（2026-12-06 用户令）：全部内容动画按 0.9× 播放，
@@ -706,7 +713,7 @@ private enum SidebarGrid {
 
 /// 侧栏底色：macOS 27 SDK 的系统侧栏材质（NSVisualEffectView .sidebar + behindWindow）。
 /// 与「备忘录」侧栏同源——同一材质、同一混合方式，颜色随桌面自动一致，不写死任何色值。
-/// 选中强调色不在这里，见 sidebarUpstreamRow 的 unemphasized 选中底色。
+/// 选中底色不在这里，见 Brand.selectionFill（中性灰，不跟系统强调色走）。
 private struct SidebarGlassBackground: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
@@ -2597,10 +2604,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             .background {
                 // 2026-12-07 用户令：去掉每一行的圆角底板（没有实际作用），恢复为只有选中行高亮。
                 // 选中行用纯色高亮，不再叠玻璃模糊：侧栏每秒随状态重算，模糊太贵。
-                // 2026-12-12 用户令：选中强调色照「备忘录」侧栏的失焦色（系统 unemphasized
-                // 选中底色），并且不随窗口是否 key 变化——聚焦、失焦都是同一块颜色。
+                // 2026-12-14 用户令：不要蓝色选择框，回到原来的中性灰；聚焦、失焦仍是同一块颜色。
                 if isSelected {
-                    shape.fill(Color(nsColor: .unemphasizedSelectedContentBackgroundColor))
+                    shape.fill(Brand.selectionFill)
                         .matchedGeometryEffect(id: "sidebar-selection", in: sidebarSelection)
                 }
             }
@@ -4011,21 +4017,19 @@ struct HomeDashboard: View {
                 VStack(spacing: 6) {
                     // 表头与数据行共用同一组比例列。
                     HStack(spacing: cols.spacing) {
-                        // 六个列头只用标题、不带冒号；下游/上游列用显式左内距（22/18）
-                        // 对齐数据行的文字起点，表头文字与数据文字严格同 x。
+                        // 六个列头只用标题、不带冒号；文字列一律对到列的左缘（与数据行起点同 x）。
                         Text(T("col.tool"))
                             .frame(width: cols.tool, alignment: .leading)
-                        // 2026-12-12：表头文字用显式左内距对齐数据行（图标槽 16 + 间距 6 = 22），
-                        // 不再用 Color.clear 占位——占位在 HStack 里实测多顶出 24pt。
+                        // 2026-12-13 用户令（列头对齐）：下游/上游两列的列头都对到列的左缘，
+                        // 即数据行的图标起点，不再用「图标槽+间距」把列头文字往右推 22/18pt。
+                        // 两列图标槽统一 16pt、槽与文字间距统一 6pt，列头与数据的起点规则完全一致。
                         Text(T("col.client"))
-                            .padding(.leading, 22)
                             .frame(width: cols.client, alignment: .leading)
                         Text(T("col.result"))
                             .frame(width: cols.result, alignment: .trailing)
                         Text(T("col.time"))
                             .frame(width: cols.time, alignment: .trailing)
                         Text(T("col.upstream"))
-                            .padding(.leading, 18)
                             .frame(width: cols.upstream, alignment: .leading)
                         Text(T("col.duration"))
                             .frame(width: cols.duration, alignment: .trailing)
@@ -4259,8 +4263,9 @@ struct HomeDashboard: View {
                 .foregroundStyle(Color.primary.opacity(0.72))
                 .lineLimit(1)
                 .frame(width: columns.time, alignment: .trailing)
-            HStack(spacing: 4) {
-                UpstreamIcon(name: c.upstream ?? "native", size: 14)
+            // 图标槽与下游列同规格（16pt + 6pt 间距）：两列的图标中心线、文字基线一致。
+            HStack(spacing: 6) {
+                UpstreamIcon(name: c.upstream ?? "native", size: 16)
                 Text(c.upstream ?? "native")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.primary.opacity(0.72))
@@ -4275,12 +4280,16 @@ struct HomeDashboard: View {
                 // 数值列统一右对齐：位数变化时个位仍对齐。
                 .frame(width: columns.duration, alignment: .trailing)
         }
-        // 行宽与表头共用同一把尺子：HStack 先钉到列净宽，再交给内距撑出整行宽。
-        // 行背景（选中底色）因此永远等于行框，不会出现内容越出底色的“多出来的一段”。
+        // 行宽与表头共用同一把尺子：HStack 先钉到列净宽 track，再交给内距撑出整行宽。
+        // 选中底色只染 track（见下方 .background），不跟内距一起铺满，避免外扩到卡片边。
         .frame(width: columns.track, alignment: .leading)
         // 2026-12-13 审查 C11：行高钉死 26pt。AX 三指翻页按 /26 估算页行数，
         // 原实现只有垂直 padding 5（实际约 27pt），估算与实际不一致。
         .frame(height: 26)
+        // 2026-12-13 用户令（选中底色不越界）：底色只盖列宽 track，左右各留 4pt 内距，
+        // 左缘与「工具」列头、右缘与「耗时」数字同一条线；不再连内距一起染、外扩到卡片边。
+        .background(isSelected ? Brand.selectionFill : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .padding(.horizontal, columns.horizontalPadding)
         // 行间发丝线：密集列表靠横向分隔才追得住行，透明度过低等于没有。
         .overlay(alignment: .bottom) {
@@ -4290,8 +4299,6 @@ struct HomeDashboard: View {
                 .padding(.horizontal, 2)
                 .allowsHitTesting(false)
         }
-        .background(isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture { selectedCallId = c.id }
         .accessibilityElement(children: .contain)
@@ -5793,11 +5800,11 @@ private struct ToolsCard: View, Equatable {
             limit = t.effectiveLimit ?? toolLimits[t.name] ?? upstreamMaxConcurrency
         }
         let isSelected = selectedToolName == t.name
-        // 窗口或列表不在焦点时，选中行退回中性灰，不留常驻蓝底。
+        // 窗口或列表不在焦点时不显示选中底色。
         let selectedActive = isSelected && windowActive
-        // 2026-12-12 用户令：行底色单独取变量，避免在 body 里写复杂三元把类型检查拖爆。
-        let rowFill: Color = selectedActive ? Color.accentColor.opacity(0.12) : Color.clear
-        let rowStroke: Color = selectedActive ? Color.accentColor.opacity(0.28) : Color.clear
+        // 2026-12-14 用户令：选中底色一律中性灰（不跟强调色走），不留常驻蓝底。
+        let rowFill: Color = selectedActive ? Brand.selectionFill : Color.clear
+        let rowStroke: Color = selectedActive ? Brand.selectionStroke : Color.clear
         return VStack(alignment: .leading, spacing: 8) {
             // 第一行：工具名 + Limit + 开关。工具名通常很短，右侧留白正好放控件；
             // 描述移到第二行并占满整行宽度，不再被控件挤到截断。
