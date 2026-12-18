@@ -1,0 +1,58 @@
+From 856d218d4dcabf3e83fafe712091c12f27001333 Mon Sep 17 00:00:00 2001
+From: trae-gui-agent <trae-gui-agent@localhost>
+Date: Thu, 17 Dec 2026 01:00:02 +0800
+Subject: [PATCH] =?UTF-8?q?fix(gui):=20G1=20=E5=AE=9A=E6=97=B6=E5=99=A8?=
+ =?UTF-8?q?=E7=94=9F=E5=91=BD=E5=91=A8=E6=9C=9F=E2=80=94=E2=80=94onAppear?=
+ =?UTF-8?q?=20=E6=AF=8F=E6=AC=A1=E6=97=A0=E6=9D=A1=E4=BB=B6=E6=81=A2?=
+ =?UTF-8?q?=E5=A4=8D=E8=BD=AE=E8=AF=A2=E4=B8=8E=E6=BB=9A=E5=8A=A8=E7=9B=91?=
+ =?UTF-8?q?=E5=90=AC?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ gui/AIOMCPManager.swift | 21 +++++++++++++--------
+ 1 file changed, 13 insertions(+), 8 deletions(-)
+
+diff --git a/gui/AIOMCPManager.swift b/gui/AIOMCPManager.swift
+index 95958ca..39a744a 100644
+--- a/gui/AIOMCPManager.swift
++++ b/gui/AIOMCPManager.swift
+@@ -1550,7 +1550,8 @@ struct ContentView: View {
+     @State private var refreshSeq = 0
+     /// 窗口尺寸动画进行中：隐藏的首页面板钉在原尺寸，不参与每帧重排。
+     @State private var frameAnimating = false
+-    /// 首次启动已完成：内容视图重挂后的再次 onAppear 不再重置页面与定时器。
++    /// 首次启动已完成：内容视图重挂后的再次 onAppear 不再重置页面；
++    /// 定时器/滚动监听不受此标志影响，每次 onAppear 都无条件恢复。
+     @State private var didBootstrap = false
+     /// 详情列自身尺寸（不含侧栏）。首页面板在窗口尺寸动画期间钉这个宽度，
+     /// 钉窗口内容宽度会把 1100 塞进 812 的列里，整页被撑出去再弹回。
+@@ -1774,13 +1775,17 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
+         // 去掉系统侧栏开关：侧栏固定展开，不再提供收起入口（纯 SwiftUI 修饰符）。
+         .toolbar(removing: .sidebarToggle)
+         .onAppear {
+-            // 快照动画会把内容视图临时换下再装回，onAppear 随之再触发一次；
+-            // 再次出现不得把详情页重置回首页，也不得重复起一套定时器。
+-            guard !didBootstrap else { return }
+-            didBootstrap = true
+-            selected = HomeKey.id
+-            refresh()
+-            refreshLogs()
++            // 快照动画、换语言（.id(i18n.lang)）或窗口重开都会让内容视图换下再装回，
++            // onAppear 随之再触发一次。再次出现不得把详情页重置回首页，但定时器与
++            // 滚动监听必须无条件恢复：onDisappear 已把它们停掉，这里若跟着早退，
++            // 2s/3s/1s 轮询和侧滑手势就永久停摆。两者各自幂等
++            // （startTimers 先 stopTimers；installScrollMonitor 先 guard nil）。
++            if !didBootstrap {
++                didBootstrap = true
++                selected = HomeKey.id
++                refresh()
++                refreshLogs()
++            }
+             startTimers()
+             installScrollMonitor()
+         }
+-- 
+2.47.3
+
