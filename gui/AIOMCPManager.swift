@@ -1550,7 +1550,8 @@ struct ContentView: View {
     @State private var refreshSeq = 0
     /// 窗口尺寸动画进行中：隐藏的首页面板钉在原尺寸，不参与每帧重排。
     @State private var frameAnimating = false
-    /// 首次启动已完成：内容视图重挂后的再次 onAppear 不再重置页面与定时器。
+    /// 首次启动已完成：内容视图重挂后的再次 onAppear 不再重置页面；
+    /// 定时器/滚动监听不受此标志影响，每次 onAppear 都无条件恢复。
     @State private var didBootstrap = false
     /// 详情列自身尺寸（不含侧栏）。首页面板在窗口尺寸动画期间钉这个宽度，
     /// 钉窗口内容宽度会把 1100 塞进 812 的列里，整页被撑出去再弹回。
@@ -1774,13 +1775,17 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         // 去掉系统侧栏开关：侧栏固定展开，不再提供收起入口（纯 SwiftUI 修饰符）。
         .toolbar(removing: .sidebarToggle)
         .onAppear {
-            // 快照动画会把内容视图临时换下再装回，onAppear 随之再触发一次；
-            // 再次出现不得把详情页重置回首页，也不得重复起一套定时器。
-            guard !didBootstrap else { return }
-            didBootstrap = true
-            selected = HomeKey.id
-            refresh()
-            refreshLogs()
+            // 快照动画、换语言（.id(i18n.lang)）或窗口重开都会让内容视图换下再装回，
+            // onAppear 随之再触发一次。再次出现不得把详情页重置回首页，但定时器与
+            // 滚动监听必须无条件恢复：onDisappear 已把它们停掉，这里若跟着早退，
+            // 2s/3s/1s 轮询和侧滑手势就永久停摆。两者各自幂等
+            // （startTimers 先 stopTimers；installScrollMonitor 先 guard nil）。
+            if !didBootstrap {
+                didBootstrap = true
+                selected = HomeKey.id
+                refresh()
+                refreshLogs()
+            }
             startTimers()
             installScrollMonitor()
         }
