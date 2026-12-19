@@ -1,0 +1,112 @@
+# 审查面文件清单（非 GUI）
+# 生成时间: 2026-12-19T13:41:18+08:00  正本来源: bundle 克隆（见 defect_spec.md §0）
+
+## AIOMCP  cc112be (== 151841b 代码，树仅多 2 个 .patch 文档)
+server.py                5879 行  sha256=0b7cd07196f912a6
+shim.py                   305 行  sha256=850c558fb583bd9d
+http_transport.py        1020 行  sha256=1a00fae1cdb59ef9
+
+  功能段落（server.py，按 def/class 行号）:
+    L66    def expand(p)
+    L70    def public_name(name)
+    L75    def allocate_name(desired, raw, owner, seen)
+    L128   def _redact_text(text)
+    L138   def _redact_value(value, key=None, depth=0)
+    L154   def _clip(text, limit)
+    L162   def _result_text(result)
+    L172   def _is_plaintext_secret_read(tool, params)
+    L201   def _is_confirmed_auth_failure(text)
+    L223   def _classify_error(text)
+    L241   class Logger
+    L438   def _pgid_alive(pgid)
+    L457   class UpstreamError(Exception)
+    L460   class UpstreamTimeout(UpstreamError)
+    L464   class UpstreamDown(UpstreamError)
+    L468   class Job
+    L548   def new_ticket()
+    L555   def _pending_ticket_for(since, client_name=None)
+    L570   class MutexBusy(Exception)
+    L581   class Limits
+    L655   def normalize_priority(value, default=PRIORITY_MAX)
+    L670   class ProcessPool
+    L700   def tool_upstream_ready(owner, upstreams_by_name, process_pool)
+    L716   class Scheduler
+    L1220  class Upstream
+    L2001  class AioServer
+    L5673  def _parse_when(value, end=False)
+    L5697  def _format_event(rec)
+    L5735  def logs_main(argv)
+    L5811  def _persist_result(obj, resp)
+    L5829  def main()
+
+  审查聚焦区间:
+    L128-240   脱敏与错误分类 (_redact_text/_redact_value/_is_confirmed_auth_failure/_classify_error)
+    L468-560   Job / new_ticket / _pending_ticket_for
+    L581-700   Limits / ProcessPool / tool_upstream_ready
+    L716-1220  Scheduler（reserve/submit/_take_next/_loop/_cancel*/_expire_stale/finish/cancel*)
+    L1221-2000 Upstream（_write/_discard_partial_stdin/_remember_late/_take_late/_rpc/execute/stop/resume）
+    L2115-2218 tool_manifest 载入/原子落盘
+    L2405-2550 _run_process / _env_for_process
+    L2580-2760 _rebuild_exposed_tools / tools_list / tool_owner
+    L2878-2968 _error / _cancel_outcome / _reject_params
+    L2972-3578 handle_call / _upstream_call / _process_call
+    L3579-3760 _task_status / _task_result / _cancel / _queue_stats / _prune_loop
+    L4015-4240 process_message / dispatch_sync
+    L4548-5120 _admin_actor / _set_tool_limit / _admin（含 kill_switch、set_enabled、OAuth 吊销）
+    L5243-5377 handle（Unix 连接生命周期、限行、断连回收）
+    L5477-5602 _health_loop / _health_check_upstream / _maybe_reload_oauth_upstream
+    L5602-5671 start / stop
+
+  tests/（23 项，本轮只做存在性核对，未代跑全量）:
+    e2e_lifecycle_audit.py
+    test_auth_status_truth.py
+    test_backend_closure_20261217.py
+    test_backend_fixes_20261216.py
+    test_call_log_merge.py
+    test_calls_list_contract.py
+    test_client_catalog.swift
+    test_defect_regressions_20261207.py
+    test_detail_header_contract.py
+    test_hardening.py
+    test_icon_assets.swift
+    test_ide_icon_style.swift
+    test_l10n.swift
+    test_lifecycle_identity.py
+    test_mcp_wire.py
+    test_review_fixes.py
+    test_rework_regressions_20261213.py
+    test_secret_redaction.py
+    test_sidebar_animation_contract.py
+    test_static_token.py
+    test_swift_suite.py
+    test_tool_manifest.py
+    test_window_layout.swift
+
+## secretcli  d7fbf9c（父 a05300f，基线 75167a7）
+  tools/secrets-editor/secret_store.sh                   302 行  sha256=dba5d50075315e9a
+  tools/secrets-editor/memory_inject.py                  224 行  sha256=7af8c44d1d0a8910
+  tools/secrets-editor/memory_inject.sh                    6 行  sha256=45ccdcc85a490519
+  tools/secrets-editor/export_secrets.sh                 166 行  sha256=a6d4ce80b2ae9076
+  tools/secrets-editor/add_secret.sh                      88 行  sha256=3e9ef1006a82f7b6
+  tools/env-inject/inject_env.sh                         151 行  sha256=9cde2d4f6a62ea21
+  tools/env-inject/selftest.sh                           193 行  sha256=be37fd25ea74fb39
+  tools/vault-sync/sync_vault.sh                          99 行  sha256=c49743661705da4c
+  tools/vault-sync/com.aisandbox.vault-sync.plist.template    21 行  sha256=0bb107a221fb529c
+  tools/vault-sync/com.aisandbox.env-export.plist.template    18 行  sha256=81e51d3ea552627a
+
+  辅助（只读引用，非本轮判定面）:
+  tools/secrets-editor/secretctl.swift                   569 行  sha256=bb37652863a11307
+
+  审查聚焦区间:
+    secret_store.sh  L33-96 全局选项解析 / REG 登记表 / runbin
+    secret_store.sh  L103-150 set（--no-inject、回读、注入）
+    secret_store.sh  L153-220 delete（备份、--no-backup/--no-inject、rc=7/rc=0 分支）
+    secret_store.sh  L222-301 status/has/lens/export/pairs
+    memory_inject.py L25-66 norm_key/valid_key/entries（碰撞面）
+    memory_inject.py L69-138 _run/existing/get_value/delete_key/content_digest/set_value
+    memory_inject.py L141-220 main（status/apply/purge）
+    inject_env.sh    L40-89 pairs 解析与 setenv
+    inject_env.sh    L96-151 全灭保护 / 失效清理 / 清单落盘
+
+## 明确排除（不在本轮改动面）
+  gui/**、build_gui.sh、SecretManager.swift、*.swift 中 UI 代码；secretcli fd2b32c 历史 Swift 差异（遗留项）

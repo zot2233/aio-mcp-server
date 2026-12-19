@@ -1,0 +1,6 @@
+client_A_state=ok len=83
+client_B_state=ok len=83
+B_got_same_bytes_as_A=True (content masked, len only)
+task_status_signature="('self', 'send', 'mid')"
+task_result_signature="('self', 'send', 'mid')"
+VERDICT: BUG PRESENT (ticket 全局可枚举、无连接归属校验)

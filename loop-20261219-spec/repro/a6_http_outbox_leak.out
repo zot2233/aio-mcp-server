@@ -1,0 +1,4 @@
+outbox_threads_before=0
+requests=20 outbox_threads_after=20 leaked=20
+outbox_threads_after_transport_stop=20
+VERDICT: BUG PRESENT (每请求泄漏 1 个 Outbox 写线程，且不受 transport.stop 回收)

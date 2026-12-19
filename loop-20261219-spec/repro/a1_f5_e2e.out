@@ -1,0 +1,15 @@
+caller_reason=UPSTREAM_DISABLED
+  job.state='UPSTREAM_DOWN'  cancel_pool(specific)_hits=0
+  _cancel_outcome=None? False  -> code='UPSTREAM_DOWN'
+  caller_sees_text='gh_pr 未执行：上游 gh 不可用（UPSTREAM_DOWN）'
+caller_reason=KILL_SWITCH
+  job.state='UPSTREAM_DOWN'  cancel_pool(specific)_hits=0
+  _cancel_outcome=None? False  -> code='UPSTREAM_DOWN'
+  caller_sees_text='gh_pr 未执行：上游 gh 不可用（UPSTREAM_DOWN）'
+caller_reason=OAUTH_REVOKED
+  job.state='UPSTREAM_DOWN'  cancel_pool(specific)_hits=0
+  _cancel_outcome=None? False  -> code='UPSTREAM_DOWN'
+  caller_sees_text='gh_pr 未执行：上游 gh 不可用（UPSTREAM_DOWN）'
+
+SUMMARY states=['UPSTREAM_DOWN'] codes=['UPSTREAM_DOWN']
+VERDICT: BUG PRESENT (具体原因被固定文案覆盖)

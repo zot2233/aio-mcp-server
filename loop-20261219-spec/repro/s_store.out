@@ -1,0 +1,29 @@
+===== D-1：memory 镜像写入带 --no-inject 是否仍污染环境/清单
+rc_set_no_inject=0
+launchctl_calls=0
+registry_lines=0
+rc_set_plain=0
+launchctl_calls_after_plain=1
+registry_after_plain=PUB_KEY,
+registry_has_PUB_KEY=yes
+
+===== D-2：删除未登记键是否仍无条件 unsetenv
+rc_delete_unregistered=7
+unsetenv_calls_unregistered=0
+rc_delete_registered=0
+unsetenv_calls_registered=1
+registry_after=PUB_KEY,
+
+===== S-3：注册表未按 service 分区（跨服务误清）
+registry_has_XSVC_KEY=yes
+rc_delete_other_service=0
+unsetenv_calls_cross_service=1
+registry_has_XSVC_KEY_after=no
+default_service_entry_still_present_rc=0
+
+===== S-4：D-2 门禁 + 注入器整表重写 ⇒ 丢失登记后永不清环境（漏清）
+registry_has_GHOST_before=yes
+registry_has_GHOST_after=no
+rc_delete_ghost=0
+unsetenv_calls_for_ghost=0
+store_entry_remaining_rc=1  (1=已从库里删掉)

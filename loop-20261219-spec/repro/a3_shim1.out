@@ -1,0 +1,4 @@
+stdout_frames=0 (期望 1 条 id=7 的 -32000 错误帧)
+stderr: aio-mcp 连接失败：/tmp/aio-spec-a3-nonexistent.sock（保持常驻等待重连） | aio-mcp shim: delivery failed, keep running
+terminal_frame_for_id7=False
+VERDICT: BUG PRESENT (带 id 请求在 hub 不可达时无终帧)

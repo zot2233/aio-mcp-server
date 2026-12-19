@@ -1,0 +1,6 @@
+stdout_frames=2
+  frame: {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "connection lost: server connection closed"}}
+  frame: {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "connection lost: server connection closed"}}
+stderr_tail: ['aio-mcp shim: dropped stale terminal frame for already-failed id']
+retry_result_delivered=False
+VERDICT: BUG PRESENT (同 id 重试的终答被 failed 表丢弃)

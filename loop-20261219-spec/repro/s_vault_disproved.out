@@ -1,0 +1,37 @@
+===== 与基线脚本的差异（应只有绝对路径替换）
+34c34
+< SZ=$(stat -f%z "$LOG" 2>/dev/null || echo 0)
+---
+> SZ=$(stat -c%s "$LOG" 2>/dev/null || echo 0)
+45c45
+<   /usr/bin/brctl download "$SRC" 2>/dev/null || true
+---
+>   true download "$SRC" 2>/dev/null || true
+58c58
+< SUM=$(/usr/bin/shasum -a 256 "$SRC" | /usr/bin/awk '{print $1}')
+---
+> SUM=$(sha256sum "$SRC" | awk '{print $1}')
+66c66
+<   CUR=$(/usr/bin/shasum -a 256 "$DST" | /usr/bin/awk '{print $1}')
+---
+>   CUR=$(sha256sum "$DST" | awk '{print $1}')
+88c88
+< TMP_SUM=$(/usr/bin/shasum -a 256 "$TMP" | /usr/bin/awk '{print $1}')
+---
+> TMP_SUM=$(sha256sum "$TMP" | awk '{print $1}')
+---
+===== 第 1 轮（镜像不存在）
+已同步：9e5b561b509d184c4a315514c1122eb2bb30fb408b0c12ff2ea9f2c609b45424
+rc1=0  dst_exists=yes
+===== 第 2 轮（镜像已存在、主库未变）
+主库未变，无需同步
+rc2=0  dst_exists=yes
+===== 第 3 轮（人工删除镜像，模拟误删/清理工具/恢复出厂）
+dst_exists_before=no
+已同步：9e5b561b509d184c4a315514c1122eb2bb30fb408b0c12ff2ea9f2c609b45424
+rc3=0
+dst_exists_after=yes   <-- 期望 yes
+===== 日志尾部
+2026-12-19 13:40:14 已同步 9e5b561b509d184c4a315514c1122eb2bb30fb408b0c12ff2ea9f2c609b45424
+2026-12-19 13:40:14 已同步 9e5b561b509d184c4a315514c1122eb2bb30fb408b0c12ff2ea9f2c609b45424
+VERDICT: fixed

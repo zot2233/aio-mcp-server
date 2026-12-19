@@ -1,0 +1,15 @@
+reason=UPSTREAM_DISABLED
+  state_after_cancel='UPSTREAM_DISABLED' result_kept=True
+  submit_enqueued=False state_after_submit='cancelled'
+  _cancel_outcome=None (None ⇒ 调用方回落通用「已取消」)
+reason=TOOL_DISABLED
+  state_after_cancel='TOOL_DISABLED' result_kept=True
+  submit_enqueued=False state_after_submit='cancelled'
+  _cancel_outcome=None (None ⇒ 调用方回落通用「已取消」)
+reason=KILL_SWITCH
+  state_after_cancel='KILL_SWITCH' result_kept=True
+  submit_enqueued=False state_after_submit='cancelled'
+  _cancel_outcome=None (None ⇒ 调用方回落通用「已取消」)
+
+SUMMARY [('cancelled', None), ('cancelled', None), ('cancelled', None)]
+VERDICT: BUG PRESENT (submit 把具体原因抹成 cancelled，终答退化为 CANCELLED)

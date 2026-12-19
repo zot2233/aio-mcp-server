@@ -1,0 +1,18 @@
+===== S-6：两个不同 ERRTAG id 归一化到同一键名
+TOTAL=2 INJECTED=0
+rc6=0
+stderr_counts:
+归一化条目 ID：A.B → A_B
+归一化条目 ID：A-B → A_B
+（TOTAL 期望 3；若为 2 说明 A.B / A-B 碰撞导致一条被静默丢弃）
+TOTAL=2 INJECTED=2 ADDED=2 UPDATED=0 SKIPPED=0 FAILED=0
+已注入键：A_B,C_3,
+
+===== S-7：purge 删除范围＝该服务全部键（含非本工具管理的手工条目）
+before_purge=A_B,C_3,MANUAL_NOTE,
+归一化条目 ID：A.B → A_B
+归一化条目 ID：A-B → A_B
+PURGED=3 INJECTED=0
+rc7=0
+after_purge=
+（MANUAL_NOTE 若消失 ⇒ purge 越界，且带 --no-backup 不可恢复）
