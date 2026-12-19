@@ -19,6 +19,7 @@ import json
 import os
 import queue
 import re
+import secrets as _secrets
 import select
 import shlex
 import shutil
@@ -546,10 +547,18 @@ class Job:
 
 
 def new_ticket():
-    global TICKET
+    """随机不可枚举 ticket（2026-12-19 A-5 修复）。
+
+    旧实现自增（1,2,3…），同机任意客户端可按序枚举并读到别人的完整工具结果。
+    单用户本机可信边界下不做连接归属绑定（conn_ctx 方案评审否决），改为
+    53 位密码学随机正整数（落在 JS Number 安全整数内，前端不丢精度），
+    并保证不与现存票据碰撞：枚举成本不可行。
+    """
     with TICKET_LOCK:
-        TICKET += 1
-        return TICKET
+        while True:
+            tk = _secrets.randbits(53)
+            if tk and tk not in TASKS:
+                return tk
 
 
 def _pending_ticket_for(since, client_name=None):

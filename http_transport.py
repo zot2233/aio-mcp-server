@@ -471,11 +471,16 @@ class _Handler(BaseHTTPRequestHandler):
 
                 events = Outbox(_write_event, name="post-sse", maxsize=256,
                                 on_drop=make_drop_logger(self.hub, "post-sse"))
-                resp = self.hub.dispatch_sync(
-                    req, on_notification=events.put, conn_ctx=conn_ctx)
-                if resp is not None:
-                    events.put(resp, block=True, timeout=5.0)
-                events.wait_empty(timeout=5.0)
+                try:
+                    resp = self.hub.dispatch_sync(
+                        req, on_notification=events.put, conn_ctx=conn_ctx)
+                    if resp is not None:
+                        events.put(resp, block=True, timeout=5.0)
+                    events.wait_empty(timeout=5.0)
+                finally:
+                    # 2026-12-19 A-6 修复：POST-SSE 分支原先只 wait_empty 不 close，
+                    # 每个请求泄漏一个 outbox-post-sse 写线程与 handler 引用。
+                    events.close()
                 self.close_connection = True
                 return
             resp = self.hub.dispatch_sync(req, conn_ctx=conn_ctx)
