@@ -626,10 +626,10 @@ enum Brand {
     }()
 
     /// 选中底色统一中性灰（2026-12-14 用户令「不要蓝色的选择框，保留原来的灰色」）：
-    /// 侧栏行、调用表选中行、工具列表选中行三处共用一把尺子，深浅外观都读作灰，
+    /// 调用表选中行、工具列表选中行共用一把尺子，深浅外观都读作灰，
     /// 不跟系统强调色（蓝）走。数值沿用 2026-12-12 之前侧栏的 0.09。
     static let selectionFill = Color.primary.opacity(0.09)
-    /// 选中描边：只有工具列表用（侧栏与调用表是纯填充、无边框），同样中性灰。
+    /// 选中描边：只有工具列表用（侧栏改液态玻璃、调用表为纯填充无边框），同样中性灰。
     static let selectionStroke = Color.primary.opacity(0.12)
 }
 
@@ -702,6 +702,10 @@ private enum SidebarGrid {
     static let dotSlot: CGFloat = 16                    // 绿点槽（居中放 8pt 点）
     static let iconSlot: CGFloat = 40                   // 图标槽（放大一倍：32pt 图标）
     static let textGap: CGFloat = 8                     // 图标槽→文字固定间距
+    // 2026-12-19：上游行固定 48pt 高、行距 6pt（AX 实测 48 / 步进 54），
+    // 侧栏选中玻璃滑块按此算纵向位置，只平移不改尺寸。
+    static let rowHeight: CGFloat = 48
+    static let rowSpacing: CGFloat = 6
 
     /// 下游卡片几何（x 相对卡片左缘；卡片与上方 MCP 列表行同宽）。
     /// 2026-12-07 用户令「左下块对齐」：下游图标行第 1 格的中心与上方每行的图标槽中心同 x。
@@ -713,7 +717,7 @@ private enum SidebarGrid {
 
 /// 侧栏底色：macOS 27 SDK 的系统侧栏材质（NSVisualEffectView .sidebar + behindWindow）。
 /// 与「备忘录」侧栏同源——同一材质、同一混合方式，颜色随桌面自动一致，不写死任何色值。
-/// 选中底色不在这里，见 Brand.selectionFill（中性灰，不跟系统强调色走）。
+/// 选中态不在这里，见 sidebarUpstreamRow 的官方液态玻璃（liquidGlassCard(8)）。
 private struct SidebarGlassBackground: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
@@ -1597,8 +1601,8 @@ struct ContentView: View {
     /// 结算后行锁**不清**，后续尾巴全部绑定在这一行上被忽略；只有静默 ≥120ms 才解锁。
     /// 这样既不会把尾巴算到相邻行（级联），也不会因为"判尾巴"丢掉真实新手势的起始帧。
     @State private var swipeSpent = false
-    /// 侧栏上游选中高亮的滑动锚点：切换上游时高亮块与模式分段按钮同样做平滑位移。
-    @Namespace private var sidebarSelection
+    // 2026-12-19：侧栏选中高亮改由列表底层单块玻璃按行号平移定位，
+    // 不再用 matchedGeometryEffect（玻璃逐帧重算几何会掉帧）。
     // 导航历史：返回键按用户实际访问来源回退（首页/上游详情/日志页），不做固定跳转。
     @State private var navHistory: [String] = []
     @State private var logs: [LogEvent] = []
@@ -2074,10 +2078,24 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             }
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
+                let rows = sortedUpstreams(status?.upstreams ?? [])
+                VStack(alignment: .leading, spacing: SidebarGrid.rowSpacing) {
                     // 置顶项按置顶顺序在前，其余按显示名升序（中文按系统本地化顺序）。
-                    ForEach(sortedUpstreams(status?.upstreams ?? [])) { up in
+                    ForEach(rows) { up in
                         sidebarUpstreamRow(up)
+                    }
+                }
+                // 2026-12-19 用户反馈「MCP 间滑块很卡」：原来选中行各自挂
+                // matchedGeometryEffect + 液态玻璃，切换时玻璃几何逐帧变化、每帧重采样，
+                // 弹簧动画一路掉帧。改成列表底层只放**一块**定尺玻璃，按选中行号算纵向
+                // 位置，切换时只平移 offset（尺寸不变，玻璃不用每帧重建）。
+                .background(alignment: .topLeading) {
+                    if let idx = rows.firstIndex(where: { $0.name == selected }) {
+                        Color.clear
+                            .liquidGlassCard(8)
+                            .frame(height: SidebarGrid.rowHeight)
+                            .offset(y: CGFloat(idx) * (SidebarGrid.rowHeight + SidebarGrid.rowSpacing))
+                            .allowsHitTesting(false)
                     }
                 }
                 // 2026-12-12 用户令：置顶时列表换位要连续动画（跳上去），不能瞬移。
@@ -2579,15 +2597,15 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 VStack(alignment: .leading, spacing: 4) {
                     Text(up.displayLabel).font(.system(size: 13, weight: .medium))
                     HStack(spacing: 4) {
-                        sideTag(T("upstream.tools", up.tools), width: 54)
-                        sideTag(T("policy." + up.mode), width: 54)
+                        sideTag(T("upstream.tools", up.tools), width: 54, selected: isSelected)
+                        sideTag(T("policy." + up.mode), width: 54, selected: isSelected)
                     }
                 }
                 Spacer(minLength: 0)
                 if pinned {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isSelected ? Color.primary.opacity(0.82) : Color.secondary)
                         .padding(.trailing, 4)
                 }
                 if up.qlen + up.active > 0 {
@@ -2596,21 +2614,13 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                     Text("\(up.qlen + up.active)")
                         .font(.system(size: 11))
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isSelected ? Color.primary.opacity(0.82) : Color.secondary)
                 }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background {
-                // 2026-12-07 用户令：去掉每一行的圆角底板（没有实际作用），恢复为只有选中行高亮。
-                // 选中行用纯色高亮，不再叠玻璃模糊：侧栏每秒随状态重算，模糊太贵。
-                // 2026-12-14 用户令：不要蓝色选择框，回到原来的中性灰；聚焦、失焦仍是同一块颜色。
-                if isSelected {
-                    shape.fill(Brand.selectionFill)
-                        .matchedGeometryEffect(id: "sidebar-selection", in: sidebarSelection)
-                }
-            }
-            // 2026-12-12：去掉选中行的 0.5pt 描边——「备忘录」的选中胶囊是纯填充，没有边框。
+            // 2026-12-19：选中态玻璃改由列表底层单块滑块绘制（见 ScrollView 的 background），
+            // 行内不再各自挂玻璃与 matchedGeometryEffect。
             .contentShape(shape)
             .onTapGesture { navigate(to: up.name) }
         // 2026-12-12 用户令：去掉侧栏行的「查看 X 详情」提示气泡（悬停会挡行）。
@@ -2707,16 +2717,17 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         return parts.joined(separator: " · ")
     }
 
-    private func sideTag(_ s: String, width: CGFloat) -> some View {
+    private func sideTag(_ s: String, width: CGFloat, selected: Bool) -> some View {
         Text(s)
             // 2026-12-13 复审 R4：侧栏模式/工具数标签从 9pt 提到 11pt。
             .font(.system(size: 11))
-            .foregroundStyle(.secondary)
+            // 2026-12-19：选中行改玻璃表面后，标签用近主文字色保证玻璃上清晰可读。
+            .foregroundStyle(selected ? Color.primary.opacity(0.82) : Color.secondary)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .frame(width: width, height: 16)
             // 2026-12-12 用户令：胶囊不是矩形，保持 Capsule 原形。
-            .background(Color.primary.opacity(0.07), in: Capsule())
+            .background(Color.primary.opacity(selected ? 0.10 : 0.07), in: Capsule())
     }
 
     private func langButton(_ l: AppLang) -> some View {
