@@ -1,0 +1,174 @@
+From 9bc8219f2cf62ea398fb5125e1260a2c56c8054c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?AIOMCP=20=E5=8D=8F=E8=AE=AE=E4=BC=A0=E8=BE=93=E5=B7=A5?=
+ =?UTF-8?q?=E7=A8=8B=E5=B8=88?= <agent+transport@aisandbox.local>
+Date: Sun, 20 Dec 2026 11:35:19 +0800
+Subject: [PATCH 3/3] =?UTF-8?q?fix(http-transport):=20A-6=20POST-SSE=20?=
+ =?UTF-8?q?=E5=88=86=E6=94=AF=E5=85=B3=E9=97=AD=20Outbox=EF=BC=8C=E5=9B=9E?=
+ =?UTF-8?q?=E6=94=B6=E5=86=99=E7=BA=BF=E7=A8=8B?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+do_POST 的 use_sse 分支创建 Outbox 后只 wait_empty()，写线程永久阻塞在
+Condition.wait()：每请求泄漏 1 个线程，transport.stop() 也回收不了；
+do_GET 的 SSE 分支早在 finally 里 close()，两边不对称。
+
+改为 events 收尾包 try/finally，finally 里 close()；wait_empty 超时补一条
+落地审计（终审非阻断项：close() 清队列且不计 _dropped，避免新的静默丢帧）。
+
+验收：repro_v2/a6_http_outbox_leak.py 20 请求 leaked 20→0、
+after_transport_stop 20→0，SSE 帧数不变；tests/test_fix_transport_a6.py 通过。
+---
+ http_transport.py              |  26 +++++++--
+ tests/test_fix_transport_a6.py | 102 +++++++++++++++++++++++++++++++++
+ 2 files changed, 123 insertions(+), 5 deletions(-)
+ create mode 100644 tests/test_fix_transport_a6.py
+
+diff --git a/http_transport.py b/http_transport.py
+index 829eeaa..8021d64 100644
+--- a/http_transport.py
++++ b/http_transport.py
+@@ -471,11 +471,27 @@ class _Handler(BaseHTTPRequestHandler):
+ 
+                 events = Outbox(_write_event, name="post-sse", maxsize=256,
+                                 on_drop=make_drop_logger(self.hub, "post-sse"))
+-                resp = self.hub.dispatch_sync(
+-                    req, on_notification=events.put, conn_ctx=conn_ctx)
+-                if resp is not None:
+-                    events.put(resp, block=True, timeout=5.0)
+-                events.wait_empty(timeout=5.0)
++                # 2026-12-20 修复 A-6：do_GET 的 SSE 分支在 finally 里 close()，
++                # POST+progressToken 的 use_sse 分支原先把 events 交给 Outbox 后
++                # 只 wait_empty()，写线程永久阻塞在 Condition.wait()，每请求泄漏
++                # 1 个线程且 transport.stop() 也回收不了。这里对称收尾。
++                try:
++                    resp = self.hub.dispatch_sync(
++                        req, on_notification=events.put, conn_ctx=conn_ctx)
++                    if resp is not None:
++                        events.put(resp, block=True, timeout=5.0)
++                    if not events.wait_empty(timeout=5.0):
++                        # 终审非阻断项：close() 会清队列且不计入 _dropped，
++                        # 超时收尾须留一条落地审计，避免「关连接」变成静默丢帧。
++                        logger = getattr(self.hub, "logger", None)
++                        if logger is not None:
++                            try:
++                                logger.log("outbox post-sse closed with "
++                                           "undelivered frames")
++                            except Exception:
++                                pass
++                finally:
++                    events.close()
+                 self.close_connection = True
+                 return
+             resp = self.hub.dispatch_sync(req, conn_ctx=conn_ctx)
+diff --git a/tests/test_fix_transport_a6.py b/tests/test_fix_transport_a6.py
+new file mode 100644
+index 0000000..e73eb53
+--- /dev/null
++++ b/tests/test_fix_transport_a6.py
+@@ -0,0 +1,102 @@
++#!/usr/bin/env python3
++"""A-6 回归：HTTP POST + progressToken 的 SSE 分支不得每请求泄漏 Outbox 写线程。
++
++修前：do_POST 的 use_sse 分支只 wait_empty()，从不 close()，写线程永久阻塞在
++Condition.wait()；do_GET 的 SSE 分支在 finally 里 close()，两边不对称。
++修后：use_sse 分支 try/finally 内 close()，20 请求后线程数不增长，
++transport.stop() 后归零，且 SSE 帧（进度 + 终答）仍完整送达。
++"""
++import json
++import pathlib
++import sys
++import threading
++import time
++import unittest
++import urllib.request
++
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++import http_transport  # noqa: E402
++
++TOKEN = "spec-token"
++NAME = "outbox-post-sse"
++
++
++class FakeHub:
++    http_token_provider = staticmethod(lambda: TOKEN)
++    http_stopping = False
++    sse_sessions = {}
++    settings = {}
++    max_inflight_calls = 4
++
++    def dispatch_sync(self, req, on_notification=None, conn_ctx=None):
++        if on_notification is not None:
++            on_notification({"jsonrpc": "2.0",
++                             "method": "notifications/progress",
++                             "params": {"progressToken": 1, "progress": 1}})
++        return {"jsonrpc": "2.0", "id": req.get("id"), "result": {"ok": True}}
++
++    def register_client_sender(self, *_a, **_k):
++        pass
++
++    def unregister_client_sender(self, *_a, **_k):
++        pass
++
++    def _unregister_active_client(self, *_a, **_k):
++        pass
++
++    def get_call_slots(self, _k):
++        return None
++
++
++def count_post_sse_threads():
++    return sum(1 for t in threading.enumerate() if t.name == NAME)
++
++
++def post(url, rid):
++    body = json.dumps({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
++                       "params": {"name": "t", "arguments": {},
++                                  "_meta": {"progressToken": rid}}}).encode()
++    req = urllib.request.Request(url, data=body, method="POST", headers={
++        "Content-Type": "application/json",
++        "Accept": "text/event-stream",
++        "Authorization": "Bearer " + TOKEN,
++    })
++    with urllib.request.urlopen(req, timeout=10) as resp:
++        return resp.read().decode("utf-8", "replace")
++
++
++class PostSseOutboxTest(unittest.TestCase):
++    def test_no_thread_leak_and_frames_delivered(self):
++        hub = FakeHub()
++        tr = http_transport.HttpTransport(hub, "127.0.0.1", 0,
++                                          hub.http_token_provider)
++        host, port = tr.start()
++        url = f"http://{host}:{port}/mcp"
++        try:
++            base = count_post_sse_threads()
++            n = 20
++            bodies = []
++            for i in range(n):
++                bodies.append(post(url, i + 1))
++                time.sleep(0.02)
++            time.sleep(0.8)
++            after = count_post_sse_threads()
++            leaked = after - base
++            self.assertLessEqual(leaked, 2,
++                                 "POST-SSE 分支泄漏 Outbox 写线程 leaked=%d" % leaked)
++
++            # SSE 帧未回归：每次请求都应含进度帧与终答帧。
++            for body in bodies:
++                self.assertIn("event: message", body)
++                self.assertIn("notifications/progress", body)
++                self.assertIn('"ok": true', body)
++        finally:
++            tr.stop()
++        time.sleep(0.5)
++        self.assertLessEqual(count_post_sse_threads(), base,
++                             "transport.stop() 后仍有 Outbox 写线程存活")
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.47.3
+

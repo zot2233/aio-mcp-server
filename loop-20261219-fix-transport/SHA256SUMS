@@ -1,0 +1,6 @@
+e2a68accd3f27a7e268873bfd5f753a5232e959d409242b120546f09f1a0ead9  transport-fix.bundle
+030ff03646320a11d61e36cbb852c90fb60e5285535168364652398f11b22e38  patches/0001-fix-shim-A-3-hub-id-32000.patch
+ddce86eb652170c91812dcf8e6da82bbf661708c9a37ad43fdc349c575441c74  patches/0002-fix-shim-A-4-failed-id-id.patch
+6d9aa6d334956ba3e052b4681eb92bce3a5784baa94d4eaf5d36e501fe4c0193  patches/0003-fix-http-transport-A-6-POST-SSE-Outbox.patch
+dce9111457514dc3c7dc651afec7a87bc51c2f4e6d0b3f4b39e157b5ed2336ba  diffstat.txt
+1d6239e380fd95433a8a792bed9dea31ea74a898ca8f59318475c4271a23c44c  test.log

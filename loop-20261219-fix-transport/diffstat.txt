@@ -1,0 +1,27 @@
+# diffstat: cc112be..HEAD (A-3 / A-4 / A-6)
+# base cc112befae2fc5a52c5c056c3bb06c5c47213e94
+# head 9bc8219f2cf62ea398fb5125e1260a2c56c8054c
+
+ http_transport.py              |  26 +++++--
+ shim.py                        |  32 ++++++++-
+ tests/test_fix_transport_a3.py |  65 +++++++++++++++++
+ tests/test_fix_transport_a4.py | 160 +++++++++++++++++++++++++++++++++++++++++
+ tests/test_fix_transport_a6.py | 102 ++++++++++++++++++++++++++
+ 5 files changed, 378 insertions(+), 7 deletions(-)
+
+# numstat (added\tdeleted\tpath)
+21	5	http_transport.py
+30	2	shim.py
+65	0	tests/test_fix_transport_a3.py
+160	0	tests/test_fix_transport_a4.py
+102	0	tests/test_fix_transport_a6.py
+
+# name-status
+M	http_transport.py
+M	shim.py
+A	tests/test_fix_transport_a3.py
+A	tests/test_fix_transport_a4.py
+A	tests/test_fix_transport_a6.py
+
+# 边界复核：server.py / gui/ / *.swift / build_gui.sh 命中数
+0
