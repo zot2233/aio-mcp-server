@@ -1,0 +1,348 @@
+From a517d46ea6b8fdfa68bff7d1dcdfa40a582e757a Mon Sep 17 00:00:00 2001
+From: AIOMCP Backend Fix <backend-fix@local>
+Date: Sun, 20 Dec 2026 11:33:28 +0800
+Subject: [PATCH 2/5] =?UTF-8?q?test(backend):=20A-1/A-2/A-5=20=E5=9B=9E?=
+ =?UTF-8?q?=E5=BD=92=E7=94=A8=E4=BE=8B=EF=BC=8816=20=E6=9D=A1=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- A-1：三种具体原因经 stop(reason) 到 job.state/_cancel_outcome，默认值仍
+  UPSTREAM_DOWN，互斥组随停机释放，三处管理入口调用点直传原因且不再二次
+  cancel_pool（源码级防回归）。
+- A-2：reserve→cancel→submit 窗口保留 UPSTREAM_DISABLED/TOOL_DISABLED/
+  KILL_SWITCH，_cancel_outcome 非 None；显式撤单仍走通用文案。
+- A-5：1000 次采样非常连号、跨度 ≥2^40、无重复、53 位内、仍是 int；
+  1..200 连号扫描零命中；跨连接/裸 POST/SSE 读取仍 ok；20 次不存在 ticket
+  产生 20 条 ticket_miss；aio_task_status 轮询不产生审计噪声。
+---
+ tests/test_fix_backend_20261220.py | 317 +++++++++++++++++++++++++++++
+ 1 file changed, 317 insertions(+)
+ create mode 100644 tests/test_fix_backend_20261220.py
+
+diff --git a/tests/test_fix_backend_20261220.py b/tests/test_fix_backend_20261220.py
+new file mode 100644
+index 0000000..71d42fe
+--- /dev/null
++++ b/tests/test_fix_backend_20261220.py
+@@ -0,0 +1,317 @@
++# -*- coding: utf-8 -*-
++"""2026-12-20 后端修复回归：A-1 / A-2 / A-5（spec v2 §2.1 / §3.1 / §2.3）。
++
++本文件只覆盖本轮三条改动，不重复既有用例：
++- A-1  Upstream.stop(reason) 把具体停机原因透传到排队任务；
++- A-2  取消落在 reserve→submit 窗口时保留原原因，不抹成 cancelled；
++- A-5  ticket 随机不可枚举（仍是 int），并补 ticket_miss 审计。
++
++只读：不启动上游进程、不写盘、不依赖 GUI。
++"""
++import pathlib
++import sys
++import threading
++import unittest
++
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++import server  # noqa: E402
++
++
++class _Logger:
++    def __init__(self):
++        self.events = []
++
++    def log(self, _msg):
++        pass
++
++    def emit(self, event, **_kw):
++        self.events.append((event, _kw))
++        return len(self.events)
++
++    # handle_call 的日志旁路会用到（_error/log_call），桩里保持最小实现。
++    def _path(self):
++        return "/dev/null"
++
++    def summarize_args(self, _args):
++        return {}
++
++    def summarize_result(self, _result, redact_all=False):
++        return {}
++
++    def summarize_error(self, _text):
++        return {}
++
++
++class _Limits:
++    global_max = 4
++
++    def upstream_limit(self, _up):
++        return 1
++
++    def tool_limit(self, _tool, _up_limit):
++        return 1
++
++    def group_for(self, _tool):
++        return None
++
++
++class _Pool:
++    def __init__(self, name="gh"):
++        self.name = name
++
++
++def _sched():
++    return server.Scheduler(None, _Limits(), [], _Logger())
++
++
++def _job(pool=None):
++    job = server.Job(server.new_ticket(), "upstream", "gh_pr", "pr", {}, None)
++    job.pool = pool or _Pool()
++    job.mode = "fifo"
++    return job
++
++
++def _upstream(name="gh"):
++    up = server.Upstream({"name": name, "command": "/bin/echo"}, {}, _Logger())
++    up.ready = True
++    up.ever_ready = True
++    up.limits = _Limits()
++    up._kill_proc = lambda *a, **k: None
++    sched = server.Scheduler(None, _Limits(), [up], _Logger())
++    up.scheduler = sched
++    return up, sched
++
++
++# ---------------- A-1：停机原因透传 ----------------
++
++class UpstreamStopReasonTest(unittest.TestCase):
++    def _queued_job(self, up, sched):
++        job = _job(up)
++        job.upstream = up
++        job.mode = up.queue_mode
++        sched.reserve(job)
++        sched.submit(job, 1, 1, None)
++        self.assertEqual(job.state, "queued")
++        return job
++
++    def test_stop_propagates_disable_reason(self):
++        up, sched = _upstream()
++        job = self._queued_job(up, sched)
++        up.stop("UPSTREAM_DISABLED")
++        self.assertEqual(job.state, "UPSTREAM_DISABLED")
++        outcome = server.AioServer._cancel_outcome(None, job)
++        self.assertIsNotNone(outcome)
++        self.assertEqual(outcome["code"], "UPSTREAM_DISABLED")
++
++    def test_stop_propagates_kill_switch_reason(self):
++        up, sched = _upstream()
++        job = self._queued_job(up, sched)
++        up.stop("KILL_SWITCH")
++        self.assertEqual(job.state, "KILL_SWITCH")
++        self.assertEqual(server.AioServer._cancel_outcome(None, job)["code"],
++                         "KILL_SWITCH")
++
++    def test_stop_propagates_oauth_revoked_reason(self):
++        up, sched = _upstream()
++        job = self._queued_job(up, sched)
++        up.stop("OAUTH_REVOKED")
++        self.assertEqual(job.state, "OAUTH_REVOKED")
++        self.assertEqual(server.AioServer._cancel_outcome(None, job)["code"],
++                         "OAUTH_REVOKED")
++
++    def test_stop_default_reason_unchanged(self):
++        up, sched = _upstream()
++        job = self._queued_job(up, sched)
++        up.stop()
++        self.assertEqual(job.state, "UPSTREAM_DOWN")
++
++    def test_stop_releases_mutex_group(self):
++        up, sched = _upstream()
++        job = _job(up)
++        job.upstream = up
++        job.mode = up.queue_mode
++        sched.reserve(job)
++        sched.submit(job, 1, 1, "g1")
++        self.assertIs(sched.group_owner.get("g1"), job)
++        up.stop("UPSTREAM_DISABLED")
++        self.assertNotIn("g1", sched.group_owner)
++
++    def test_admin_call_sites_pass_reason(self):
++        """三处管理入口必须把原因交给 stop，且不再二次 cancel_pool。"""
++        src = (ROOT / "server.py").read_text(encoding="utf-8")
++        for reason in ("UPSTREAM_DISABLED", "KILL_SWITCH", "OAUTH_REVOKED"):
++            self.assertIn(f'.stop("{reason}")', src)
++            self.assertNotIn(f'cancel_pool(up.name, "{reason}")', src)
++            self.assertNotIn(f'cancel_pool(u.name, "{reason}")', src)
++
++
++# ---------------- A-2：取消窗口内原因不被覆盖 ----------------
++
++class SubmitAfterCancelTest(unittest.TestCase):
++    def _race(self, reason):
++        sched = _sched()
++        job = _job()
++        # 1) 调用方刚 reserve，尚未 submit
++        sched.reserve(job)
++        # 2) 取消先到
++        sched.cancel_pool("gh", reason)
++        self.assertEqual(job.state, reason)
++        # 3) submit 才拿到 cv
++        enqueued = sched.submit(job, 1, 1, None)
++        self.assertFalse(enqueued)
++        return job, server.AioServer._cancel_outcome(None, job)
++
++    def test_window_keeps_reason(self):
++        for reason in ("UPSTREAM_DISABLED", "TOOL_DISABLED", "KILL_SWITCH"):
++            with self.subTest(reason=reason):
++                job, outcome = self._race(reason)
++                self.assertEqual(job.state, reason)
++                self.assertIsNotNone(outcome)
++                self.assertEqual(outcome["code"], reason)
++
++    def test_window_does_not_requeue(self):
++        job, _ = self._race("UPSTREAM_DISABLED")
++        self.assertTrue(job.cancelled)
++        self.assertIsNotNone(job.finished_at)
++        self.assertTrue(job.event.is_set())
++
++    def test_explicit_cancel_still_generic(self):
++        """显式撤单（state=cancelled）仍走通用文案：_cancel_outcome 为 None。"""
++        sched = _sched()
++        job = _job()
++        sched.reserve(job)
++        sched.submit(job, 1, 1, None)
++        self.assertTrue(sched.cancel(job.ticket))
++        self.assertEqual(job.state, "cancelled")
++        self.assertIsNone(server.AioServer._cancel_outcome(None, job))
++
++
++# ---------------- A-5：ticket 随机不可枚举 + 审计 ----------------
++
++def _server_stub(logger):
++    srv = object.__new__(server.AioServer)
++    srv.logger = logger
++    srv.proc_routes = {}
++    srv.upstreams = []
++    srv.tool_aliases = {}
++    srv.scheduler = None
++    srv.disabled_tools = {}
++    srv.cfg = {}
++    srv.health_lock = threading.Lock()
++    srv.tool_health = {}
++    return srv
++
++
++def _read_ticket(srv, ticket, label, conn_ctx=None):
++    out = []
++    req = {"jsonrpc": "2.0", "id": label, "method": "tools/call",
++           "params": {"name": "aio_task_result", "arguments": {"ticket": ticket}}}
++    srv.handle_call(req, out.append, conn_ctx)
++    for m in out:
++        sc = ((m.get("result") or {}).get("structuredContent") or {})
++        if "state" in sc:
++            return bool(sc.get("ok")), sc.get("state"), sc.get("total_chars")
++    return False, "no-structured-content", None
++
++
++class RandomTicketTest(unittest.TestCase):
++    SAMPLE = 1000
++
++    def test_ticket_is_int_and_in_53_bits(self):
++        for _ in range(self.SAMPLE):
++            tk = server.new_ticket()
++            self.assertIsInstance(tk, int)
++            self.assertGreaterEqual(tk, 1)
++            self.assertLess(tk, 1 << 53)
++
++    def test_ticket_not_consecutive_and_wide_span(self):
++        samples = [server.new_ticket() for _ in range(self.SAMPLE)]
++        self.assertFalse(all(b == a + 1 for a, b in zip(samples, samples[1:])))
++        self.assertGreaterEqual(max(samples) - min(samples), 1 << 40)
++        self.assertEqual(len(samples), len(set(samples)))
++
++    def test_sequential_scan_misses_victim(self):
++        logger = _Logger()
++        srv = _server_stub(logger)
++        victim = server.new_ticket()
++        job = server.Job(victim, "upstream", "fs_read", "read", {}, None)
++        job.state = "done"
++        job.result = {"content": [{"type": "text", "text": "secret-payload"}],
++                      "isError": False}
++        with server.TASKS_LOCK:
++            server.TASKS[victim] = job
++        try:
++            _, _, chars = _read_ticket(srv, victim, "victim")
++            self.assertIsNotNone(chars)
++            hits = 0
++            for t in range(1, 201):
++                ok, _st, c = _read_ticket(srv, t, "scan-%d" % t)
++                if ok and c == chars:
++                    hits += 1
++            self.assertEqual(hits, 0)
++        finally:
++            with server.TASKS_LOCK:
++                server.TASKS.pop(victim, None)
++
++    def test_cross_connection_read_kept(self):
++        """随机化不得打断跨连接/重连读取（GUI 依赖的既有语义）。"""
++        logger = _Logger()
++        srv = _server_stub(logger)
++        victim = server.new_ticket()
++        job = server.Job(victim, "upstream", "fs_read", "read", {}, None)
++        job.state = "done"
++        job.result = {"content": [{"type": "text", "text": "x"}], "isError": False}
++        with server.TASKS_LOCK:
++            server.TASKS[victim] = job
++        try:
++            ok_a, state_a, _ = _read_ticket(
++                srv, victim, "conn-A",
++                {"transport": "unix", "connection_id": "conn-A"})
++            ok_b, state_b, _ = _read_ticket(
++                srv, victim, "conn-B",
++                {"transport": "unix", "connection_id": "conn-B"})
++            ok_post, state_post, _ = _read_ticket(
++                srv, victim, "bare-post",
++                {"transport": "http", "session_id": None,
++                 "connection_id": None, "client_name": "bare-post"})
++            ok_sse, state_sse, _ = _read_ticket(
++                srv, victim, "sse",
++                {"transport": "sse", "session_id": "sess-fix",
++                 "connection_id": "sse-1", "client_name": "sse"})
++            self.assertTrue(ok_a and ok_b and ok_post and ok_sse)
++            self.assertEqual({state_a, state_b, state_post, state_sse}, {"done"})
++        finally:
++            with server.TASKS_LOCK:
++                server.TASKS.pop(victim, None)
++
++    def test_ticket_miss_audited(self):
++        logger = _Logger()
++        srv = _server_stub(logger)
++        base = sum(1 for e, _ in logger.events if e == "ticket_miss")
++        for i in range(20):
++            ok, state, _ = _read_ticket(srv, 900000001 + i, "miss-%d" % i)
++            self.assertFalse(ok)
++            self.assertEqual(state, "missing")
++        misses = [kw for e, kw in logger.events if e == "ticket_miss"]
++        self.assertEqual(len(misses) - base, 20)
++        self.assertTrue(all(isinstance(kw.get("ticket"), int) for kw in misses))
++
++    def test_task_status_polling_not_audited(self):
++        """aio_task_status 是正常轮询入口，不得产生 ticket_miss 噪声。"""
++        logger = _Logger()
++        srv = _server_stub(logger)
++        out = []
++        srv.handle_call({"jsonrpc": "2.0", "id": "st", "method": "tools/call",
++                         "params": {"name": "aio_task_status",
++                                    "arguments": {"ticket": 424242}}}, out.append)
++        self.assertEqual([e for e, _ in logger.events if e == "ticket_miss"], [])
++
++    def test_tasks_keys_stay_int(self):
++        with server.TASKS_LOCK:
++            self.assertTrue(all(isinstance(k, int) for k in server.TASKS))
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+-- 
+2.47.3
+

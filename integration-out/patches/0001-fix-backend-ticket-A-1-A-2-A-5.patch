@@ -1,0 +1,150 @@
+From dd6b4d5585daee1613abe63db3d6528729d1fcbf Mon Sep 17 00:00:00 2001
+From: AIOMCP Backend Fix <backend-fix@local>
+Date: Sun, 20 Dec 2026 11:33:23 +0800
+Subject: [PATCH 1/5] =?UTF-8?q?fix(backend):=20=E5=81=9C=E6=9C=BA/?=
+ =?UTF-8?q?=E5=8F=96=E6=B6=88=E5=8E=9F=E5=9B=A0=E4=B8=8D=E5=86=8D=E8=A2=AB?=
+ =?UTF-8?q?=E8=A6=86=E7=9B=96=EF=BC=8Cticket=20=E6=94=B9=E9=9A=8F=E6=9C=BA?=
+ =?UTF-8?q?=E4=B8=8D=E5=8F=AF=E6=9E=9A=E4=B8=BE=EF=BC=88A-1/A-2/A-5?=
+ =?UTF-8?q?=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A-1 Upstream.stop(reason="UPSTREAM_DOWN")：把具体停机原因透传给
+    sched.cancel_pool；手工停用 / kill switch / OAuth 吊销三处调用点直传
+    UPSTREAM_DISABLED / KILL_SWITCH / OAUTH_REVOKED，并删除其后重复的
+    cancel_pool。其余 4 处调用保持默认，退出语义仍是 UPSTREAM_DOWN。
+A-2 Scheduler.submit：仅在 job.state == "queued" 时写 cancelled，取消
+    落在 reserve→submit 窗口时保留取消方写入的原因，_cancel_outcome 不再
+    返回 None，终答不退化为通用「已取消」。显式 aio_cancel 语义不变。
+A-5 new_ticket() 改为 secrets.randbelow(2**53) 随机 int（仍唯一、仍 int），
+    连号枚举不再命中他人结果；_task_result 的 missing 分支补 ticket_miss
+    审计。TASKS 键类型、aio_cancel、GUI/日志解析零改动。补 import secrets。
+
+新增 tests/test_fix_backend_20261220.py（16 条），未改 GUI/Swift/动画，未改
+shim.py 与 http_transport.py。
+---
+ server.py | 44 ++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 34 insertions(+), 10 deletions(-)
+
+diff --git a/server.py b/server.py
+index 4b82310..5719d06 100755
+--- a/server.py
++++ b/server.py
+@@ -19,6 +19,7 @@ import json
+ import os
+ import queue
+ import re
++import secrets
+ import select
+ import shlex
+ import shutil
+@@ -546,9 +547,18 @@ class Job:
+ 
+ 
+ def new_ticket():
++    """分配任务票据（2026-12-20 修复 A-5：随机不可枚举）。
++
++    原实现自增，任一客户端把 ticket 从 1 连号扫一遍就能读走他人完整工具
++    结果。改为 53 位随机值：仍是 int（TASKS 键、aio_cancel、GUI 的
++    `fetchTaskResult(_ ticket: Int)` 与 `bootID#ticket` 日志解析零改动），
++    但暴力枚举成本抬到 2^53 量级。票据本身仍是 bearer 能力凭证——拿到
++    ticket 就能读，跨连接/重连语义保持不变；扫描行为由 ticket_miss 审计。
++    """
+     global TICKET
+     with TICKET_LOCK:
+-        TICKET += 1
++        # 53 位上限：JSON number 与 Swift NSNumber 都能精确表示。
++        TICKET = secrets.randbelow((1 << 53) - 1) + 1
+         return TICKET
+ 
+ 
+@@ -777,8 +787,13 @@ class Scheduler:
+                 pass
+             # 取消发生在 reserve 之后、入队之前：不得再进 waiting。
+             # event 已由取消方 set，调用方的 wait 会立刻拿回 cancelled 状态。
++            # 2026-12-20 修复 A-2：只有还没被指定原因时才回落到 cancelled。
++            # 取消方（停用/kill switch/工具关闭/超龄）已把具体原因写进 state，
++            # 这里无条件覆盖会让 _cancel_outcome 拿到 None，终答退化成通用
++            # 「已取消」，调用方看不出该重开上游、重开工具还是该重试。
+             if job.cancelled:
+-                job.state = "cancelled"
++                if job.state == "queued":
++                    job.state = "cancelled"
+                 job.finished_at = job.finished_at or time.time()
+                 self._recompute_locked()
+                 self.cv.notify_all()
+@@ -1962,9 +1977,14 @@ class Upstream:
+             self.restart_async(err[:120])
+         return ran
+ 
+-    def stop(self):
++    def stop(self, reason="UPSTREAM_DOWN"):
+         # 2026-12-04：停机时必须同时清 ready；否则 kill switch 关闭后
+         # 仍被当作"已就绪"而跳过重启。lifecycle_gen 作废正在进行的启动尝试。
++        #
++        # 2026-12-20 修复 A-1：stop 的调用方知道具体停机原因（手工停用 /
++        # kill switch / 令牌吊销），必须原样透传给排队任务；固定在内部写
++        # UPSTREAM_DOWN 会让 _cancel_outcome 永远回不到真实原因，调用方只能
++        # 看到「上游不可用」，不知道该重开上游、关吊销还是重试。
+         with self.life_lock:
+             self.stopping = True
+             self.ready = False
+@@ -1978,7 +1998,7 @@ class Upstream:
+         sched = getattr(self, "scheduler", None)
+         if sched is not None:
+             try:
+-                sched.cancel_pool(self.name, "UPSTREAM_DOWN")
++                sched.cancel_pool(self.name, reason)
+             except Exception:
+                 pass
+ 
+@@ -3634,6 +3654,10 @@ class AioServer:
+         if not j:
+             # 2026-12-13 审查 L4：缺失 ticket 走结构化错误语义，
+             # 与 success/pending 的 structuredContent.state 对齐。
++            # 2026-12-20 修复 A-5：携带 ticket 但未命中即审计，用来发现
++            # 连号/大范围扫描（正常客户端只会读自己手里的 ticket）。
++            # aio_task_status 是轮询入口，不加，避免正常轮询噪声。
++            self.logger.emit("ticket_miss", ticket=tk)
+             send({"jsonrpc": "2.0", "id": mid,
+                   "result": {"content": [{"type": "text",
+                                           "text": f"ticket {tk} 不存在"}],
+@@ -4921,9 +4945,9 @@ class AioServer:
+             elif not enabled and up.enabled:
+                 up.enabled = False
+                 up.spec["enabled"] = False
+-                up.stop()
+                 # 2026-12-13 审查 H3：手工停用同样要结清该池排队任务。
+-                self.scheduler.cancel_pool(up.name, "UPSTREAM_DISABLED")
++                # 2026-12-20 修复 A-1：原因由 stop 直传，不再在其后二次撤单。
++                up.stop("UPSTREAM_DISABLED")
+                 self.auth_intent.pop(up.raw_name, None)
+                 self.logger.log(f"admin disable up={up.name}")
+             # 2026-12-16 修复 F3：启停上游会增删可见工具，通知客户端刷新。
+@@ -5017,9 +5041,9 @@ class AioServer:
+                 ks_cfg["snapshot"] = dict(self.kill_switch_snapshot)
+                 for u in self.upstreams:
+                     u.enabled = False
+-                    u.stop()
+                     # 2026-12-13 审查 H3：停用后池内排队任务永远等不到执行，先结清。
+-                    self.scheduler.cancel_pool(u.name, "KILL_SWITCH")
++                    # 2026-12-20 修复 A-1：原因由 stop 直传，不再在其后二次撤单。
++                    u.stop("KILL_SWITCH")
+             else:
+                 # 无快照就不擅自改 enabled（可能是重启后接管的中枢）。
+                 snapshot = self.kill_switch_snapshot or (ks_cfg.get("snapshot") or {})
+@@ -5093,8 +5117,8 @@ class AioServer:
+             if up.enabled:
+                 up.enabled = False
+                 up.spec["enabled"] = False
+-                up.stop()
+-                self.scheduler.cancel_pool(up.name, "OAUTH_REVOKED")
++                # 2026-12-20 修复 A-1：吊销原因由 stop 直传（排队任务一并结清）。
++                up.stop("OAUTH_REVOKED")
+                 stopped = True
+             self.auth_failures.pop(up.raw_name, None)
+             self.logger.log(f"admin oauth_revoke provider={up.raw_name} "
+-- 
+2.47.3
+

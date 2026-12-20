@@ -1,0 +1,34 @@
+# diffstat: cc112be..HEAD (backend A-1/A-2/A-5 + transport A-3/A-4/A-6)
+# base cc112befae2fc5a52c5c056c3bb06c5c47213e94
+# head 08f2855194b2a2a6cf5b8f153a2bb7a01e52739c
+# branch trae/agent-ba17578-be-closure-20261217
+
+ http_transport.py                  |  26 ++-
+ server.py                          |  44 +++--
+ shim.py                            |  32 +++-
+ tests/test_fix_backend_20261220.py | 317 +++++++++++++++++++++++++++++++++++++
+ tests/test_fix_transport_a3.py     |  65 ++++++++
+ tests/test_fix_transport_a4.py     | 160 +++++++++++++++++++
+ tests/test_fix_transport_a6.py     | 102 ++++++++++++
+ 7 files changed, 729 insertions(+), 17 deletions(-)
+
+# numstat (added<TAB>deleted<TAB>path)
+21	5	http_transport.py
+34	10	server.py
+30	2	shim.py
+317	0	tests/test_fix_backend_20261220.py
+65	0	tests/test_fix_transport_a3.py
+160	0	tests/test_fix_transport_a4.py
+102	0	tests/test_fix_transport_a6.py
+
+# name-status
+M	http_transport.py
+M	server.py
+M	shim.py
+A	tests/test_fix_backend_20261220.py
+A	tests/test_fix_transport_a3.py
+A	tests/test_fix_transport_a4.py
+A	tests/test_fix_transport_a6.py
+
+# GUI/Swift boundary hits (gui/, build_gui.sh, *.swift)
+0

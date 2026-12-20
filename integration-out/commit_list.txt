@@ -1,0 +1,5 @@
+dd6b4d5585daee1613abe63db3d6528729d1fcbf AIOMCP Backend Fix <backend-fix@local> 2026-12-20T11:33:23+08:00 fix(backend): 停机/取消原因不再被覆盖，ticket 改随机不可枚举（A-1/A-2/A-5）
+a517d46ea6b8fdfa68bff7d1dcdfa40a582e757a AIOMCP Backend Fix <backend-fix@local> 2026-12-20T11:33:28+08:00 test(backend): A-1/A-2/A-5 回归用例（16 条）
+d7fc7cee301661bede4c632e5ba1c737c34ddd37 AIOMCP 协议传输工程师 <agent+transport@aisandbox.local> 2026-12-20T11:34:57+08:00 fix(shim): A-3 hub 不可达时给带 id 请求补 -32000 终帧
+a10056d55992ab97591ac70965bd4da96cceec01 AIOMCP 协议传输工程师 <agent+transport@aisandbox.local> 2026-12-20T11:35:13+08:00 fix(shim): A-4 failed 改按「连接 + id」键控，放行同 id 重试终答
+08f2855194b2a2a6cf5b8f153a2bb7a01e52739c AIOMCP 协议传输工程师 <agent+transport@aisandbox.local> 2026-12-20T11:35:19+08:00 fix(http-transport): A-6 POST-SSE 分支关闭 Outbox，回收写线程

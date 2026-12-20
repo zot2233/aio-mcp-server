@@ -1,0 +1,9 @@
+c729a5d9314738749f95fb9ffeb74ff15a6eceb66eee1b1a59d14378f2c14dad  aiomcp-integration.bundle
+157ae408daa1b5854fb4e913efd1cadd7f001bc7326c73d3d0cda7e62a540874  patches/0001-fix-backend-ticket-A-1-A-2-A-5.patch
+7261875005b158f236f5cb60c2cdc3d4c81445f9f461c523488f406143d2018c  patches/0002-test-backend-A-1-A-2-A-5-16.patch
+fbe66244ec244842a1ac27f8c5b7b4317731d13ec865f3aa03a06b3b4bef506a  patches/0003-fix-shim-A-3-hub-id-32000.patch
+0a26b4eb42f768c09b71b1864aa76f0b53086482bcada152829e820554d1e023  patches/0004-fix-shim-A-4-failed-id-id.patch
+53a9f64fdc75db075f8d9a65a59b789ca7c641cb1e2cdb22be1f5583dee90c49  patches/0005-fix-http-transport-A-6-POST-SSE-Outbox.patch
+d6430af1a10cba7c1358d837bab37736d1ffa87ba12e5e715191b9912d792ff8  commit_list.txt
+55199dcf6c291a3357742d815622394f4535a2f5048a82371abf2f3a94289d99  diffstat.txt
+348e8d1c9429a605e91732aa1297ccc4d080be5dc5971eda1862b379ecb48f3f  test.log
