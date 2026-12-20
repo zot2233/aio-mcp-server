@@ -471,11 +471,18 @@ class _Handler(BaseHTTPRequestHandler):
 
                 events = Outbox(_write_event, name="post-sse", maxsize=256,
                                 on_drop=make_drop_logger(self.hub, "post-sse"))
-                resp = self.hub.dispatch_sync(
-                    req, on_notification=events.put, conn_ctx=conn_ctx)
-                if resp is not None:
-                    events.put(resp, block=True, timeout=5.0)
-                events.wait_empty(timeout=5.0)
+                try:
+                    resp = self.hub.dispatch_sync(
+                        req, on_notification=events.put, conn_ctx=conn_ctx)
+                    if resp is not None:
+                        events.put(resp, block=True, timeout=5.0)
+                    events.wait_empty(timeout=5.0)
+                finally:
+                    # 2026-12-20 返工 RW-02（C-09）：每个 POST+SSE 请求都新建一个
+                    # Outbox，原先只 wait_empty 不 close，写线程停在 cv.wait 上永久
+                    # 存活（实测 5 次请求泄漏 5 条线程，10s 不回落）。终答发完后必须
+                    # 显式关闭，写线程才会退出。
+                    events.close()
                 self.close_connection = True
                 return
             resp = self.hub.dispatch_sync(req, conn_ctx=conn_ctx)

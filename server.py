@@ -19,6 +19,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -59,8 +60,29 @@ TOOL_MANIFEST_VERSION = 1
 
 TASKS = {}
 TASKS_LOCK = threading.Lock()
-TICKET = 0
-TICKET_LOCK = threading.Lock()
+# 2026-12-20 返工 RW-01（C-08）：ticket 曾是进程内单调自增（1000 次相邻差恒为 1、
+# 前 5 个恒为 1..5），任何人都能按顺序猜出别人的票据。改为 52 位随机数，
+# 不可枚举；同时 TASKS 里记录归属（owner），取回/取消按归属校验。
+TICKET_BITS = 52
+TICKET_MAX = 1 << TICKET_BITS
+# RW-03（C-13／K-04）：admin/* 对 HTTP 只开放只读白名单。HTTP 只有共享 Bearer、
+# 拿不到内核 peer uid，写方法与密钥读取一律仅限 unix socket（同 UID 校验）。
+# 本表之外的一切 admin 方法（含未来新增）默认按写方法处理。
+ADMIN_HTTP_READONLY = frozenset({
+    "admin/status", "admin/tools", "admin/tool_switches", "admin/schema_stats",
+    "admin/upstream_status", "admin/auth_status", "admin/tool_limit",
+    "admin/client_stats", "admin/error_policy", "admin/aliases", "admin/logs",
+    "admin/info", "admin/oauth_status",
+})
+
+
+def admin_transport_allowed(method, conn_ctx):
+    """HTTP 上下文只允许只读白名单；conn_ctx 缺失＝进程内调用（放行）。"""
+    if conn_ctx is None:
+        return True
+    if (conn_ctx or {}).get("transport") != "http":
+        return True
+    return method in ADMIN_HTTP_READONLY
 
 
 def expand(p):
@@ -510,6 +532,9 @@ class Job:
         # 才允许作为可信身份透传：Unix socket 同 UID 连接为 True，HTTP 为 False。
         self.client_name = None
         self.client_verified = False
+        # RW-01（C-08）：任务归属（见 _conn_owner）。aio_task_status / aio_task_result /
+        # aio_cancel 只对归属方开放，跨主体命中记 ticket_miss 审计。
+        self.owner = None
         # 2026-12-04 交叉审查 R1：硬超时后任务转"挂起待取"而非直接判死；
         # 迟到结果由读线程暂存，aio_task_result 补取成功后回填 result/state。
         self.timed_out_rid = None
@@ -546,10 +571,50 @@ class Job:
 
 
 def new_ticket():
-    global TICKET
-    with TICKET_LOCK:
-        TICKET += 1
-        return TICKET
+    """生成不可枚举的 ticket（RW-01／C-08）。
+
+    secrets.randbelow(2**52) 取自系统 CSPRNG；0 与已存在的 ticket 重抽，
+    保证「ticket=0」永远表示未提供票据，且同一进程内不会撞号。
+    """
+    while True:
+        tk = secrets.randbelow(TICKET_MAX)
+        if tk <= 0:
+            continue
+        with TASKS_LOCK:
+            if tk in TASKS:
+                continue
+        return tk
+
+
+def _conn_owner(conn_ctx):
+    """任务归属：只取传输层已认证事实，不取 params 或 clientInfo 自报值。
+
+    Unix socket 的 peer_uid 来自内核 getpeereid；HTTP 只有共享 Bearer，
+    uid 记 None（同令牌即同租户），transport 记 http。
+    """
+    ctx = conn_ctx or {}
+    uid = ctx.get("peer_uid")
+    if not isinstance(uid, int) or isinstance(uid, bool):
+        uid = None
+    return {"uid": uid,
+            "transport": ctx.get("transport") or "unix",
+            "connection_id": ctx.get("connection_id"),
+            "session_id": ctx.get("session_id")}
+
+
+def _ticket_owner_mismatch(owner, conn_ctx):
+    """owner 是任务创建方，conn_ctx 是当前调用方。
+
+    规则：任务记录了 uid 时，调用方 uid 必须相同（HTTP 无 uid ⇒ 拒绝）；
+    任务由 HTTP 创建（uid=None）时按同租户放行——共享 Bearer 下无法再细分，
+    而 Unix 本机用户读同机任务不构成越权。owner 缺失（旧任务/进程内调用）放行。
+    """
+    if not isinstance(owner, dict) or conn_ctx is None:
+        return False
+    owner_uid = owner.get("uid")
+    if owner_uid is None:
+        return False
+    return _conn_owner(conn_ctx).get("uid") != owner_uid
 
 
 def _pending_ticket_for(since, client_name=None):
@@ -1832,7 +1897,8 @@ class Upstream:
         return vals[idx], False
 
     def submit(self, exposed, native, params, notify, client_name=None,
-               client_verified=False, request_id=None, connection_id=None):
+               client_verified=False, request_id=None, connection_id=None,
+               owner=None):
         if not self.enabled:
             raise UpstreamDown(f"upstream {self.name} disabled")
         if not self.ready and not self.ever_ready:
@@ -1841,6 +1907,7 @@ class Upstream:
         job = Job(tk, "upstream", exposed, native, params, notify)
         job.client_name = client_name
         job.client_verified = bool(client_verified)
+        job.owner = owner
         job.request_id = request_id
         job.connection_id = connection_id
         job.mode = self.queue_mode
@@ -3208,18 +3275,19 @@ class AioServer:
                         client_name=client_name, client_version=client_version)
             return
 
+        owner = _conn_owner(conn_ctx)
         try:
             if name == "aio_task_status":
-                self._task_status(send_logged, mid, args)
+                self._task_status(send_logged, mid, args, conn_ctx)
                 return
             if name == "aio_cancel":
-                self._cancel(send_logged, mid, args)
+                self._cancel(send_logged, mid, args, conn_ctx)
                 return
             if name == "aio_queue_stats":
                 self._queue_stats(send_logged, mid)
                 return
             if name == "aio_task_result":
-                self._task_result(send_logged, mid, args)
+                self._task_result(send_logged, mid, args, conn_ctx)
                 return
             kind, route = self.find_route(name)
             if kind == "process":
@@ -3229,6 +3297,7 @@ class AioServer:
                                    client_name=client_name,
                                    client_version=client_version,
                                    job_sink=ctx,
+                                   owner=owner,
                                    connection_id=self._job_connection_id(conn_ctx))
                 return
             if kind == "upstream":
@@ -3240,6 +3309,7 @@ class AioServer:
                                     client_verified=bool(
                                         (conn_ctx or {}).get("peer_uid") is not None),
                                     job_sink=ctx,
+                                    owner=owner,
                                     connection_id=self._job_connection_id(conn_ctx))
                 return
             self._error(send_logged, mid, f"未知工具：{name}",
@@ -3261,14 +3331,15 @@ class AioServer:
 
     def _upstream_call(self, req, mid, name, route, args, notify, send,
                        client_name=None, client_version=None,
-                       client_verified=False, job_sink=None, connection_id=None):
+                       client_verified=False, job_sink=None, connection_id=None,
+                       owner=None):
         up, native = route
         auth_generation = self.auth_recovery_generations.get(up.raw_name, 0)
         try:
             job = up.submit(
                 name, native, args, notify, client_name=client_name,
                 client_verified=client_verified, request_id=mid,
-                connection_id=connection_id)
+                connection_id=connection_id, owner=owner)
             # 2026-12-04 审查 Q2：把 ticket 回填给 handle_call 的 ctx，让终答那条 tool_call
             # 日志行也带上 ticket（响应体本身不带）。真实日志实测：24337 条 tool_call 有 0 条
             # 带 ticket、全部带 call_id，而 call_id 是「每连接自增」会跨连接重号，ticket 又会随
@@ -3459,7 +3530,7 @@ class AioServer:
 
     def _process_call(self, req, mid, name, spec, args, notify, send,
                       client_name=None, client_version=None, job_sink=None,
-                      connection_id=None):
+                      connection_id=None, owner=None):
         tk = new_ticket()
         # 2026-12-04 审查 Q2：同 _upstream_call——ticket 生成即回填 ctx，
         # 使 process_wait / process_done / 终答 tool_call 三类行共享同一 join 键。
@@ -3468,6 +3539,7 @@ class AioServer:
         job = Job(tk, "process", name, spec.get("id") or name, args, notify)
         job.request_id = mid
         job.connection_id = connection_id
+        job.owner = owner
         job.spec = spec
         job.pool = self.process_pool
         job.mode = self.process_pool.queue_mode
@@ -3584,7 +3656,33 @@ class AioServer:
             },
         })
 
-    def _task_status(self, send, mid, args):
+    def _audit_ticket_miss(self, tool, tk, job, conn_ctx, reason):
+        """ticket 未命中或跨归属时落一行审计（RW-01／C-08）。
+
+        只记计数级主体标识（uid 或 none）与传输名，不记参数与结果。
+        """
+        owner = getattr(job, "owner", None) if job is not None else None
+        owner_uid = owner.get("uid") if isinstance(owner, dict) else None
+        cur = _conn_owner(conn_ctx)
+
+        def _fmt(uid):
+            return "none" if uid is None else f"uid:{uid}"
+
+        try:
+            self.logger.log(f"ticket_miss tool={tool} ticket={tk} reason={reason} "
+                            f"owner={_fmt(owner_uid)} caller={_fmt(cur.get('uid'))} "
+                            f"transport={cur.get('transport')}")
+        except Exception:
+            pass
+
+    def _ticket_denied(self, tool, tk, job, conn_ctx):
+        """命中他人任务：记 ticket_miss 并返回 True，调用方据此拒绝。"""
+        if not _ticket_owner_mismatch(getattr(job, "owner", None), conn_ctx):
+            return False
+        self._audit_ticket_miss(tool, tk, job, conn_ctx, "owner_mismatch")
+        return True
+
+    def _task_status(self, send, mid, args, conn_ctx=None):
         try:
             tk = int((args or {}).get("ticket", 0))
         except Exception:
@@ -3592,6 +3690,7 @@ class AioServer:
         with TASKS_LOCK:
             j = TASKS.get(tk)
         if not j:
+            self._audit_ticket_miss("aio_task_status", tk, None, conn_ctx, "not_found")
             # 2026-12-16 修复 L4：与 aio_task_result 对齐，缺失 ticket 是错误语义。
             # 原先只回普通文本，Agent 的 ok() 判据会把「ticket 不存在」当成功。
             send({"jsonrpc": "2.0", "id": mid,
@@ -3599,6 +3698,14 @@ class AioServer:
                                           "text": f"ticket {tk} 不存在"}],
                              "isError": True,
                              "structuredContent": {"ok": False, "state": "missing",
+                                                   "ticket": tk}}})
+            return
+        if self._ticket_denied("aio_task_status", tk, j, conn_ctx):
+            send({"jsonrpc": "2.0", "id": mid,
+                  "result": {"content": [{"type": "text",
+                                          "text": f"ticket {tk} 不属于当前调用方，已拒绝"}],
+                             "isError": True,
+                             "structuredContent": {"ok": False, "state": "forbidden",
                                                    "ticket": tk}}})
             return
         else:
@@ -3619,7 +3726,7 @@ class AioServer:
         send({"jsonrpc": "2.0", "id": mid,
               "result": {"content": [{"type": "text", "text": text}]}})
 
-    def _task_result(self, send, mid, args):
+    def _task_result(self, send, mid, args, conn_ctx=None):
         """2026-12-04 交叉审查 R1：凭 ticket 取完整结果（不截断）。
 
         超时挂起的任务先补取读线程暂存的迟到响应；补到即回填 job 转 done。
@@ -3640,6 +3747,7 @@ class AioServer:
         with TASKS_LOCK:
             j = TASKS.get(tk)
         if not j:
+            self._audit_ticket_miss("aio_task_result", tk, None, conn_ctx, "not_found")
             # 2026-12-13 审查 L4：缺失 ticket 走结构化错误语义，
             # 与 success/pending 的 structuredContent.state 对齐。
             send({"jsonrpc": "2.0", "id": mid,
@@ -3647,6 +3755,14 @@ class AioServer:
                                           "text": f"ticket {tk} 不存在"}],
                              "isError": True,
                              "structuredContent": {"ok": False, "state": "missing",
+                                                   "ticket": tk}}})
+            return
+        if self._ticket_denied("aio_task_result", tk, j, conn_ctx):
+            send({"jsonrpc": "2.0", "id": mid,
+                  "result": {"content": [{"type": "text",
+                                          "text": f"ticket {tk} 不属于当前调用方，已拒绝"}],
+                             "isError": True,
+                             "structuredContent": {"ok": False, "state": "forbidden",
                                                    "ticket": tk}}})
             return
         if j.state == "timeout_pending" and j.timed_out_upstream is not None:
@@ -3710,14 +3826,23 @@ class AioServer:
                                                "next_offset": offset + len(chunk)
                                                if more else None}}})
 
-    def _cancel(self, send, mid, args):
+    def _cancel(self, send, mid, args, conn_ctx=None):
         try:
             tk = int((args or {}).get("ticket", 0))
         except Exception:
             tk = 0
         with TASKS_LOCK:
             j = TASKS.get(tk)
+        if j is not None and self._ticket_denied("aio_cancel", tk, j, conn_ctx):
+            send({"jsonrpc": "2.0", "id": mid,
+                  "result": {"content": [{"type": "text",
+                                          "text": f"ticket {tk} 不属于当前调用方，已拒绝"}],
+                             "isError": True,
+                             "structuredContent": {"ok": False, "state": "forbidden",
+                                                   "ticket": tk}}})
+            return
         if not j:
+            self._audit_ticket_miss("aio_cancel", tk, None, conn_ctx, "not_found")
             text = f"ticket {tk} 不存在"
         elif j.pool is None:
             text = f"ticket {tk} 不是排队任务，无法取消"
@@ -4733,6 +4858,13 @@ class AioServer:
     # ---------- GUI 管理接口 ----------
     def _admin(self, method, params, conn_ctx=None):
         actor = AioServer._admin_actor(conn_ctx)
+        if not admin_transport_allowed(method, conn_ctx):
+            # RW-03（C-13／K-04）：HTTP 只有共享 Bearer，没有 peer uid，写方法与
+            # 密钥读取无法归因到具体本机用户，只允许 unix socket。
+            self.logger.log(f"admin_denied method={method} actor={actor} "
+                            f"reason=http_readonly")
+            raise PermissionError(f"{method} 仅允许本机 unix socket 调用"
+                                  f"（HTTP 上下文只有共享 Bearer，无 peer uid）")
         if method == "admin/status":
             ups = []
             for u in self.upstreams:

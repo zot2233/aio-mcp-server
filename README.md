@@ -155,9 +155,9 @@ The default GitHub example uses the official `github-mcp-server` stdio binary an
 ## Trust boundary and lifecycle decisions
 
 - The Unix management socket is mode `0600` and the server checks `getpeereid`. Only processes running as the same macOS user can connect. This is a local same-user trust boundary, not per-user roles. Any same-user process that can open the socket can still call `admin/*`; a separate admin token or consent prompt is not implemented.
-- Audit logs record `actor=uid:<peer uid>` for Unix-socket admin writes and `actor=bearer-token` for HTTP admin writes. Request parameters such as `actor` and the MCP `clientInfo.name` field are labels, not authentication.
+- Audit logs record `actor=uid:<peer uid>` for Unix-socket `admin/*` calls. `admin/*` write methods (and `admin/http_token_copy`) are Unix-socket only: over HTTP only a read-only whitelist (`admin/status`, `admin/tools`, `admin/logs`, `admin/info`, `admin/oauth_status`, …) is reachable, because HTTP has no peer uid and a shared Bearer cannot attribute an operator. Request parameters such as `actor` and the MCP `clientInfo.name` field are labels, not authentication.
 - HTTP uses one shared Bearer token. It does not identify individual callers. HTTP client labels are not forwarded upstream as verified identity. Unix-socket client labels can be forwarded only when `forward_client_identity` is enabled for that upstream. The current configuration enables it only for `session-hub`.
-- Per-caller tool authorization and per-ticket ownership are not implemented. Any client allowed to call the hub can use a ticket if it knows the ticket number. Do not expose the HTTP listener beyond loopback without adding a real multi-caller authorization model.
+- Per-caller tool authorization is not implemented. Ticket ownership is coarse: a ticket is bound to its creating transport owner (Unix peer uid, or the HTTP bearer tenant), and `aio_task_status` / `aio_task_result` / `aio_cancel` reject a ticket created by another uid and audit the rejection as `ticket_miss`. Tickets are 52-bit random values, so they cannot be enumerated. Do not expose the HTTP listener beyond loopback without adding a real multi-caller authorization model.
 - `start_once()` never clears `stopping`. Only `resume()` clears it. Start attempts for one upstream are serialized and carry a lifecycle generation. `stop()` or `resume()` during startup invalidates the old attempt and kills the process it started.
 - A late upstream error received around a timeout finishes the job as `error`. A late successful response finishes it as `done`. If no late response has arrived, the job remains `timeout_pending` and can be fetched later with `aio_task_result`.
 
@@ -197,7 +197,12 @@ machine. They are expanded at read time, so `~` and `$VAR` both work:
 
 - `upstreams.json` → `settings.log_dir`, and every upstream `command` / `args` entry
 - `process_tools.json` → every tool's `executablePath`
-- `clients.json` → each client's `path` (`~`-relative)
+
+`clients.json` is **not** part of the shipped configuration and is **not read by any code**
+(`server.py`, `shim.py` and the GUI never open it). It is kept only as a human reference list of
+where desktop MCP clients store their config; the code-side source of truth for client identity is
+`gui/ClientCatalog.swift`. Editing `clients.json` changes no behavior — do not expect a path there
+to be applied.
 
 The defaults assume Homebrew under `/opt/homebrew` and self-installed CLIs under `~/.local/bin`,
 `~/.local/node/bin` and `~/.zcode/preinstalled-tools`. If a binary lives elsewhere, point
