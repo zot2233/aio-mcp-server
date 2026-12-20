@@ -39,6 +39,9 @@ import http_transport
 HOME = os.path.expanduser("~")
 BASE = os.path.dirname(os.path.abspath(__file__))
 VERSION = "0.1.3"
+# 2026-12-20 复修 K-07：HTTP 传输层的版本串（Server 头与上游 clientInfo）由这里注入，
+# http_transport.py 不再各自写死一份；升版只改本行。
+http_transport.set_version(VERSION)
 # 2026-12-04 审查 A2：initialize 曾原样回显客户端上报的 protocolVersion——中枢实际只
 # 实现了到 2025-06-18 的 result._meta 语义，且不支持 roots/elicitation
 # （tools.listChanged 自 2026-12-16 起为 true，见 initialize 分支）。
@@ -50,7 +53,17 @@ SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 # MAX_BODY_BYTES 16MB）对齐。原实现 `for line in f` 无上限，超长行可打爆内存。
 MAX_REQUEST_LINE_CHARS = 16 * 1024 * 1024
 DEFAULT_CONFIG = os.path.join(BASE, "upstreams.json")
-DEFAULT_SOCK = os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock")
+DEFAULT_SOCK_PATH = os.path.join(HOME, ".config/aisandbox/aio-mcp/server.sock")
+# 2026-12-20 复修 K-03（裁定 4A）：socket 端点单一读数。
+# 下游（shim.py／aio_tools.py／probe.py／GUI／accept.py）一律读 AIO_MCP_SOCK，
+# 中枢此前不读任何变量、只认内置默认路径，于是「下游指到哪、server 就听哪」不成立。
+# 现在中枢也读同一变量作为 --socket 的默认值；AIO_SOCK 是旧别名，仅保留兼容并告警，
+# 新配置一律写 AIO_MCP_SOCK（消费侧 5 个点的既有契约不变）。
+DEFAULT_SOCK = os.environ.get("AIO_MCP_SOCK") or ""
+if not DEFAULT_SOCK and os.environ.get("AIO_SOCK"):
+    DEFAULT_SOCK = os.environ.get("AIO_SOCK", "")
+    sys.stderr.write("aio-mcp: AIO_SOCK 是旧别名，请改用 AIO_MCP_SOCK（K-03）\n")
+DEFAULT_SOCK = os.path.expanduser(DEFAULT_SOCK or DEFAULT_SOCK_PATH)
 FALLBACK_LOG_DIR = os.path.join(HOME, ".config/aisandbox/aio-mcp/logs")
 FALLBACK_PROC = os.path.join(BASE, "process_tools.json")
 # 2026-12-11：工具清单快照文件名。落盘在配置文件同目录（生产即

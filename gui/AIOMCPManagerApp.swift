@@ -348,8 +348,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ?? (w.screen ?? NSScreen.main)?.visibleFrame ?? .zero
         let chrome = CGSize(width: max(0, w.frame.width - w.contentLayoutRect.width),
                             height: max(0, w.frame.height - w.contentLayoutRect.height))
+        // 2026-12-20 复修 C-02：开窗尺寸与最小约束共用 WindowLayout.windowSizing，
+        // 位置与夹取仍由 presentedFrame 负责（尺寸作为入参传入，不再二次计算）。
+        let content = WindowLayout.windowSizing(visibleFrame: primaryVisible,
+                                                chrome: chrome).target
         let targetFrame = WindowLayout.presentedFrame(frame: w.frame,
                                                       primaryVisible: primaryVisible,
+                                                      content: content,
                                                       chrome: chrome)
         configureWindow(w, targetFrame: targetFrame)
         // 显示前先摘一次侧栏开关钮，避免窗口弹出来时它先闪一下。

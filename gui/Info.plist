@@ -16,10 +16,13 @@
     <string>AIOMCP</string>
     <key>CFBundleIconFile</key>
     <string>AIOMCP</string>
+    <!-- 版本不是手写值：本文件只是模板，build_gui.sh 在构建期从 server.py 的
+         VERSION 注入下面两个键（C-16a／K-07）。占位符未替换的 plist 不得直接当产物用；
+         升版只改 server.py，不要在这里手改版本。 -->
     <key>CFBundleShortVersionString</key>
-    <string>0.1.2</string>
+    <string>__AIO_SERVER_VERSION__</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>__AIO_SERVER_BUILD__</string>
     <key>LSMinimumSystemVersion</key>
     <string>27.0</string>
     <key>NSPrincipalClass</key>

@@ -34,6 +34,21 @@ WRITE_TIMEOUT = 10
 # 2026-12-13 审查 M5：上游 SSE 读空闲阈值（秒）。建连仍 30s，读侧放宽到 10 分钟。
 SSE_IDLE_TIMEOUT = 600
 
+# 2026-12-20 复修 K-07：版本串不在本模块另立一份。
+# 真源是 server.py 的 VERSION；server.py 在 import 后调用 set_version() 注入，本模块的
+# HTTP `Server:` 头与向上游上报的 clientInfo.version 都从这两个变量取值。
+# 单独使用本模块（测试/探针）且未注入时，保持占位值，不再写死某个真实版本。
+SERVER_VERSION = "aio-mcp/0.0.0"
+CLIENT_VERSION = "0.0.0"
+
+
+def set_version(version):
+    """由 server.py 注入产品版本（K-07：单一源＋生成物）。"""
+    global SERVER_VERSION, CLIENT_VERSION
+    CLIENT_VERSION = str(version)
+    SERVER_VERSION = "aio-mcp/" + CLIENT_VERSION
+    _Handler.server_version = SERVER_VERSION
+
 
 class BodyTooLarge(Exception):
     def __init__(self, size):
@@ -261,7 +276,7 @@ def _check_bearer(handler, token_provider):
 
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "aio-mcp/0.1"
+    server_version = SERVER_VERSION
 
     def log_message(self, fmt, *args):
         pass
@@ -797,7 +812,7 @@ class HttpUpstreamRpc:
     def _handshake(self, timeout):
         self._rpc("initialize", {
             "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "aio-mcp", "version": "0.1.0"}})
+            "clientInfo": {"name": "aio-mcp", "version": CLIENT_VERSION}})
         self._notify("notifications/initialized", {})
 
     def _rpc(self, method, params, timeout=None):

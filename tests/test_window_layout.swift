@@ -249,8 +249,12 @@ enum WindowLayoutTestMain {
         // 2026-12-13 复审 P3：先落随航副屏、再搬主屏时，尺寸必须按主屏口径复算。
         // 副屏可见区 1164×802 会把内容压成 1100×约 760；搬到主屏后必须是 1100×820。
         let sidecarSized = CGRect(x: 1428, y: -811, width: 1100, height: 760)
+        // 2026-12-20 复修 C-02：尺寸只有一个源（windowSizing），presentedFrame 只负责位置与夹取。
+        let primaryContent = WindowLayout.windowSizing(
+            visibleFrame: primary, chrome: .zero).target
         let presented = WindowLayout.presentedFrame(frame: sidecarSized,
                                                     primaryVisible: primary,
+                                                    content: primaryContent,
                                                     chrome: .zero)
         check(presented.size == WindowLayout.minimumContentSize,
               "sidecar window is resized to the primary screen spec (1100x820)")
@@ -262,7 +266,7 @@ enum WindowLayoutTestMain {
         // 已在主屏：位置保持不动，尺寸归一到 1100×820。
         let kept = WindowLayout.presentedFrame(
             frame: CGRect(x: 200, y: 300, width: 1000, height: 700),
-            primaryVisible: primary, chrome: .zero)
+            primaryVisible: primary, content: primaryContent, chrome: .zero)
         check(kept.origin == CGPoint(x: 200, y: 300),
               "primary window keeps its origin")
         check(kept.size == WindowLayout.minimumContentSize,

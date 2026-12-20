@@ -168,6 +168,11 @@ The default GitHub example uses the official `github-mcp-server` stdio binary an
 open build/AIOMCPManager.app
 ```
 
+Bundle version is generated, not hand-written: `build_gui.sh` reads `VERSION` from `server.py` and injects
+`CFBundleShortVersionString` (same string) and `CFBundleVersion` (`major*10000+minor*100+patch`) into the built
+`Info.plist`; `gui/Info.plist` is only a template with placeholders and is asserted at build time. Bump `server.py`
+only — `pyproject.toml` mirrors that version and a test asserts the two stay equal.
+
 The GUI uses the official `glassEffect` API from the macOS 27 SDK. Features: upstream list and status, grouped tool inventory, queue mode/concurrency editor, enable/disable, log viewer, connection address and token copy (token goes to the clipboard without being rendered), OAuth authorize/re-authorize/revoke.
 
 The GUI talks to the same Unix socket as the stdio shim and uses the `admin/*` JSON-RPC methods:
@@ -178,7 +183,7 @@ The GUI talks to the same Unix socket as the stdio shim and uses the `admin/*` J
 - `admin/oauth_status`, `admin/oauth_begin`, `admin/oauth_revoke`
 - `admin/http_token_copy` (same-uid socket only; never logged or displayed)
 
-Close the GUI at any time; the launchd service keeps running. `AIO_MCP_SOCK` overrides the socket path for both the shim and the GUI.
+Close the GUI at any time; the launchd service keeps running. `AIO_MCP_SOCK` overrides the socket path for the hub, the shim and the GUI.
 
 ## Verified behavior
 
@@ -212,7 +217,8 @@ were in use when this repo was published; delete the ones you do not run, or set
 Optional environment variables:
 
 ```
-AIO_MCP_SOCK             downstream Unix socket path (shim and GUI)
+AIO_MCP_SOCK             Unix socket path for the hub and every consumer (server.py, shim and GUI)
+AIO_SOCK                 legacy alias of AIO_MCP_SOCK (server.py only, deprecated: use AIO_MCP_SOCK)
 AIO_MCP_TOKEN            ephemeral HTTP bearer token, used with token_ref: env:AIO_MCP_TOKEN
 AIO_MCP_HTTP_TOKEN_REF   override the credential ref for the HTTP transport token
 AIO_MCP_LOG_DIR          log directory for the acceptance harness (accept.py) and the GUI

@@ -107,16 +107,17 @@ enum WindowLayout {
     /// 原实现先 `configureWindow` 再搬屏：窗口在随航副屏时，`windowSizing` 读到副屏
     /// 1164×802，把内容压成 1100×约 760；搬到主屏后没有复算，于是「第一次打开是矮窗、
     /// 第二次才 820」。这里把「先定屏、再定尺寸、最后夹进可见区」收成一条纯函数：
-    /// 1. 尺寸：按主屏可见区算（与最小约束同源，chrome 之外再加回来）；
+    /// 1. 尺寸：由调用方从 `windowSizing` 取同一口径的 content（C-02：尺寸只有这一个源，
+    ///    这里不再二次计算，避免开窗与最小约束各算一套）；
     /// 2. 位置：窗口主体已在主屏就保持原位，否则搬到主屏居中；
     /// 3. 夹取：标题栏与左缘必须留在主屏可见区内。
     static func presentedFrame(frame: CGRect,
                                primaryVisible: CGRect,
+                               content: CGSize,
                                chrome: CGSize,
                                minimumCoverage: CGFloat = 0.5) -> CGRect {
         guard primaryVisible.width > 0, primaryVisible.height > 0,
               frame.width > 0, frame.height > 0 else { return frame }
-        let content = windowSizing(visibleFrame: primaryVisible, chrome: chrome).target
         let size = CGSize(width: content.width + max(0, chrome.width),
                           height: content.height + max(0, chrome.height))
         var result = CGRect(origin: frame.origin, size: size)
