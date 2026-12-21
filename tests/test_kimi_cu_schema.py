@@ -37,8 +37,8 @@ BROWSER_WORDINGS = {
         "`tab.click({ ref })` performs a real pointer click on a visible target; "
         "`tab.domClick({ ref })` is an explicit fallback for hidden targets."
     ),
-    # Wording shape reported by the 2026-12-20 Mac rerun: compact braces and
-    # full-width punctuation, with "the explicit DOM fallback".
+    # Formatting variant consistent with the 2026-12-20 Mac failure shape
+    # (compact braces, full-width punctuation, "the explicit DOM fallback").
     "installed-runtime": (
         "`tab.click({ref})` performs a real pointer click；"
         "`tab.domClick({ref})` is the explicit DOM fallback."
