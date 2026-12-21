@@ -6,6 +6,9 @@ checks intentionally do not require KimiCU to be installed or a running GUI.
 """
 import importlib.util
 from pathlib import Path
+import plistlib
+import re
+import unicodedata
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +17,50 @@ SPEC = importlib.util.spec_from_file_location("kimi_cu_mcp_wrapper", WRAPPER_PAT
 assert SPEC is not None and SPEC.loader is not None
 WRAPPER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(WRAPPER)
+
+RUNTIME_PLIST = WRAPPER.APP_RUNTIME.parents[1] / "Info.plist"
+
+# Capability signatures, not arbitrary prose: each pattern pins the exact tab.*
+# call name and a bounded clause.  Formatting differences are folded away by
+# compact_description() so both the repository wording and the wording shipped
+# by the installed runtime are accepted.
+BROWSER_CLICK_POINTER = re.compile(
+    r"tab\.click\(\{ref\}\)[^.;]{0,80}?performsarealpointerclick"
+)
+BROWSER_DOM_FALLBACK = re.compile(
+    r"tab\.domClick\(\{ref\}\)[^.;]{0,80}?explicit[^.;]{0,40}?fallback"
+)
+
+BROWSER_WORDINGS = {
+    # Wording used by the repository anchors (backticks, spaced braces, "an").
+    "repository": (
+        "`tab.click({ ref })` performs a real pointer click on a visible target; "
+        "`tab.domClick({ ref })` is an explicit fallback for hidden targets."
+    ),
+    # Wording shape reported by the 2026-12-20 Mac rerun: compact braces and
+    # full-width punctuation, with "the explicit DOM fallback".
+    "installed-runtime": (
+        "`tab.click({ref})` performs a real pointer click；"
+        "`tab.domClick({ref})` is the explicit DOM fallback."
+    ),
+}
+
+
+def compact_description(text):
+    """Fold formatting-only differences: markdown ticks, full-width punctuation, spacing."""
+    folded = unicodedata.normalize("NFKC", text).replace("`", "")
+    return "".join(folded.split())
+
+
+def runtime_version():
+    """Best-effort read of the installed KimiCU version, for evidence in messages."""
+    try:
+        with RUNTIME_PLIST.open("rb") as handle:
+            info = plistlib.load(handle)
+    except (OSError, plistlib.InvalidFileException):
+        return "unknown"
+    value = info.get("CFBundleShortVersionString")
+    return str(value) if value else "unknown"
 
 
 class KimiCUSchemaDescriptionTest(unittest.TestCase):
@@ -120,15 +167,16 @@ class KimiCUSchemaDescriptionTest(unittest.TestCase):
         native_index = (domains / "computer-use" / "index.mjs").read_text(
             encoding="utf-8"
         )
-        browser_description = (domains / "browser-use" / "description.txt").read_text(
-            encoding="utf-8"
-        )
+        browser_description_path = domains / "browser-use" / "description.txt"
+        browser_description = browser_description_path.read_text(encoding="utf-8")
         browser_sdk = (domains / "browser-use" / "client" / "sdk.mjs").read_text(
             encoding="utf-8"
         )
         browser_index = (domains / "browser-use" / "index.mjs").read_text(
             encoding="utf-8"
         )
+        version = runtime_version()
+        print(f"\nKimiCU runtime version: {version} ({RUNTIME_PLIST})")
 
         for anchor in (
             "Does not move the real pointer",
@@ -141,12 +189,19 @@ class KimiCUSchemaDescriptionTest(unittest.TestCase):
                 self.assertIn(anchor, native_help)
         self.assertIn("KIMICU_RUNTIME_SOCKET", native_index)
 
-        for anchor in (
-            "`tab.click({ ref })` performs a real pointer click",
-            "`tab.domClick({ ref })` is an explicit fallback",
-        ):
-            with self.subTest(browser_anchor=anchor):
-                self.assertIn(anchor, browser_description)
+        compact_browser_description = compact_description(browser_description)
+        self.assertRegex(
+            compact_browser_description,
+            BROWSER_CLICK_POINTER,
+            f"KimiCU runtime {version}: {browser_description_path} must describe "
+            "`tab.click({ ref })` as performing a real pointer click",
+        )
+        self.assertRegex(
+            compact_browser_description,
+            BROWSER_DOM_FALLBACK,
+            f"KimiCU runtime {version}: {browser_description_path} must describe "
+            "`tab.domClick({ ref })` as an explicit fallback",
+        )
         self.assertIn("click: onElement('mouse_click'", browser_sdk)
         self.assertIn("domClick: onElement('click'", browser_sdk)
         self.assertIn("Diagnose & Connect", browser_index)
@@ -175,6 +230,42 @@ class KimiCUSchemaDescriptionTest(unittest.TestCase):
         for text in forbidden:
             with self.subTest(forbidden=text):
                 self.assertNotIn(text, WRAPPER.ADDENDUM)
+
+
+class BrowserCapabilityAnchorTest(unittest.TestCase):
+    """Guard the tolerant matcher: known wordings pass, missing capability fails."""
+
+    def assertCapabilityPresent(self, description):
+        compact = compact_description(description)
+        self.assertRegex(compact, BROWSER_CLICK_POINTER)
+        self.assertRegex(compact, BROWSER_DOM_FALLBACK)
+
+    def test_known_wordings_pass(self):
+        for label, description in BROWSER_WORDINGS.items():
+            with self.subTest(wording=label):
+                self.assertCapabilityPresent(description)
+
+    def test_missing_capability_fails(self):
+        mutations = {
+            "click-loses-pointer-semantics": (
+                "`tab.click({ ref })` performs a DOM activation; "
+                "`tab.domClick({ ref })` is an explicit fallback."
+            ),
+            "domClick-loses-fallback-semantics": (
+                "`tab.click({ ref })` performs a real pointer click; "
+                "`tab.domClick({ ref })` moves the mouse pointer."
+            ),
+            "both-clauses-absent": (
+                "`tab.click({ ref })` clicks; `tab.domClick({ ref })` clicks."
+            ),
+        }
+        for label, description in mutations.items():
+            with self.subTest(mutation=label):
+                compact = compact_description(description)
+                matched = bool(BROWSER_CLICK_POINTER.search(compact)) and bool(
+                    BROWSER_DOM_FALLBACK.search(compact)
+                )
+                self.assertFalse(matched, f"mutant was wrongly accepted: {label}")
 
 
 if __name__ == "__main__":
