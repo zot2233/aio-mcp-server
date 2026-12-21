@@ -75,6 +75,19 @@ else
   cp -p "$SRC/upstreams.json" "$DST/upstreams.json"
 fi
 
+# C-19：合并锁只覆盖 merge-config 的临界区，正常退出（含异常）都会删除。
+#   这里再兜一道：目标目录若仍有 *.merge.lock（旧版脚本残留或删除失败），
+#   就地清理并明说；清不掉就判失败——不用「产物清单排除」掩盖残留。
+for lk in "$DST"/*.merge.lock; do
+  [ -e "$lk" ] || continue
+  if rm -f "$lk" 2>/dev/null && [ ! -e "$lk" ]; then
+    echo "warn: 部署目录存在残留合并锁，已清理 file=$(basename "$lk")" >&2
+  else
+    echo "deploy_failed: 部署目录存在无法清理的合并锁 file=$lk" >&2
+    exit 1
+  fi
+done
+
 cp -p "$SRC/server.py" "$SRC/shim.py" "$SRC/auth.py" "$SRC/http_transport.py" \
   "$SRC/probe.py" "$SRC/aio_tools.py" "$SRC/process_tools.json" "$DST/"
 cp -p "$SRC/vendor/kimi_cu_mcp_wrapper.py" "$DST/kimi_cu_mcp_wrapper.py"

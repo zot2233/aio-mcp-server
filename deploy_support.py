@@ -241,6 +241,106 @@ def _write_merged(out_path, text):
             return 2, "failed"
 
 
+def _clear_stale_lock(lock_path):
+    """合并前清理上次遗留的锁文件（C-19：旧实现只加锁不删，留下 0B 残留）。
+
+    判据是「能否立刻拿到排他锁」：拿到即当前无持有者 → 判为陈旧并删除；
+    拿不到说明另有 merge 正在跑 → 只记录，随后由 _acquire_lock 阻塞排队。
+    两种情况都写 stderr，不静默。
+    """
+    if not os.path.exists(lock_path):
+        return
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+    except FileNotFoundError:
+        # 探测与打开之间被另一个 merge 删掉了：本次无需清理
+        return
+    except OSError as e:
+        sys.stderr.write("cfg_merge: 陈旧锁探测失败 path=%s err=%s\n" % (lock_path, e))
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.stderr.write("cfg_merge: 锁被其他进程持有，排队等待 path=%s\n" % lock_path)
+            return
+        try:
+            size = os.fstat(fd).st_size
+            os.unlink(lock_path)
+            sys.stderr.write(
+                "cfg_merge: 已清理陈旧锁 path=%s size=%d（无持有者，上次运行残留）\n"
+                % (lock_path, size))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            sys.stderr.write("cfg_merge: 陈旧锁清理失败 path=%s err=%s\n" % (lock_path, e))
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _acquire_lock(lock_path):
+    """阻塞加锁并返回持有排他锁的 fd。
+
+    采用「open → flock → 校验路径 inode 仍是刚才那个」的写法：锁文件可能在
+    等待期间被前一持有者删除（本模块现在总在释放前删除锁），若不校验就会
+    拿到已脱链的旧 inode，与后来者各持一把「同名不同物」的锁。
+    """
+    while True:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            os.close(fd)
+            raise
+        try:
+            st_fd = os.fstat(fd)
+            try:
+                st_path = os.stat(lock_path)
+            except OSError:
+                st_path = None
+            if (st_path is not None
+                    and (st_path.st_dev, st_path.st_ino) == (st_fd.st_dev, st_fd.st_ino)):
+                return fd
+            sys.stderr.write("cfg_merge: 锁文件在等待期间被替换，重开重试 path=%s\n" % lock_path)
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _release_lock(lock_path, fd):
+    """释放并在释放前删除锁文件；删除失败必须明说，不静默留残留。"""
+    if fd is None:
+        return
+    try:
+        os.unlink(lock_path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        sys.stderr.write("cfg_merge: 锁文件删除失败 path=%s err=%s（目标目录可能残留 0B 锁）\n"
+                         % (lock_path, e))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def cmd_merge_config(args):
     try:
         with open(args.repo, encoding="utf-8") as f:
@@ -249,12 +349,15 @@ def cmd_merge_config(args):
         sys.stderr.write("repo 配置读取失败: %s: %s\n" % (type(e).__name__, e))
         return 2
     lock = None
+    lock_path = None
     if args.out:
         lock_path = args.out + ".merge.lock"
         try:
-            lock = open(lock_path, "a+")
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        except OSError:
+            _clear_stale_lock(lock_path)
+            lock = _acquire_lock(lock_path)
+        except OSError as e:
+            # 加锁不可用（如目录只读）：不阻断合并，但必须明说本次无锁
+            sys.stderr.write("cfg_merge: 加锁失败，本次无锁合并 path=%s err=%s\n" % (lock_path, e))
             lock = None
     try:
         live = {}
@@ -276,13 +379,10 @@ def cmd_merge_config(args):
             sys.stdout.write(text)
             how = "stdout"
     finally:
-        if lock is not None:
-            try:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-                lock.close()
-                # 固定锁文件保留在原 inode，避免等待者与新建锁的后来者拿到不同锁。
-            except OSError:
-                pass
+        # C-19：锁必须在离开前删除（含异常/提前 return 路径），否则 0B 的
+        # `<out>.merge.lock` 会留在部署目录，把部署产物清单撑出多余一项。
+        # 等待者侧的竞态由 _acquire_lock 的 inode 校验兜住。
+        _release_lock(lock_path, lock)
     for path, lv, rv, note, mv in diffs:
         print("cfg_diff path=%s live=%s repo=%s chosen=%s merged=%s" % (path, lv, rv, note, mv))
     print("cfg_merge diffs=%d write=%s" % (len(diffs), how))
