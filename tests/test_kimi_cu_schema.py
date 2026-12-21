@@ -25,7 +25,9 @@ RUNTIME_PLIST = WRAPPER.APP_RUNTIME.parents[1] / "Info.plist"
 # compact_description() so both the repository wording and the wording shipped
 # by the installed runtime are accepted.
 BROWSER_CLICK_POINTER = re.compile(
-    r"tab\.click\(\{ref\}\)[^.;]{0,80}?performsarealpointerclick"
+    r"tab\.click\(\{ref\}\)"
+    r"(?:(?!never|doesnot|donot|cannot|willnot|shouldnot)[^.;]){0,80}?"
+    r"(?:performs|performing)arealpointerclick"
 )
 BROWSER_DOM_FALLBACK = re.compile(
     r"tab\.domClick\(\{ref\}\)[^.;]{0,80}?explicit[^.;]{0,40}?fallback"
@@ -50,6 +52,22 @@ def compact_description(text):
     """Fold formatting-only differences: markdown ticks, full-width punctuation, spacing."""
     folded = unicodedata.normalize("NFKC", text).replace("`", "")
     return "".join(folded.split())
+
+
+def text_excerpt(text, needle, limit=240):
+    """Return the half-sentence around a capability clause, bounded."""
+    for line in text.splitlines():
+        start = line.find(needle)
+        if start >= 0:
+            if start > 0 and line[start - 1] == "`":
+                start -= 1
+            segment = line[start:].strip()
+            for separator in ("；", ";"):
+                if separator in segment:
+                    segment = segment.split(separator, 1)[0].strip()
+                    break
+            return segment if len(segment) <= limit else segment[:limit] + "..."
+    return "<line not found>"
 
 
 def runtime_version():
@@ -190,18 +208,22 @@ class KimiCUSchemaDescriptionTest(unittest.TestCase):
         self.assertIn("KIMICU_RUNTIME_SOCKET", native_index)
 
         compact_browser_description = compact_description(browser_description)
-        self.assertRegex(
-            compact_browser_description,
-            BROWSER_CLICK_POINTER,
-            f"KimiCU runtime {version}: {browser_description_path} must describe "
-            "`tab.click({ ref })` as performing a real pointer click",
-        )
-        self.assertRegex(
-            compact_browser_description,
-            BROWSER_DOM_FALLBACK,
-            f"KimiCU runtime {version}: {browser_description_path} must describe "
-            "`tab.domClick({ ref })` as an explicit fallback",
-        )
+        with self.subTest(browser_anchor="click"):
+            self.assertRegex(
+                compact_browser_description,
+                BROWSER_CLICK_POINTER,
+                f"KimiCU runtime {version}: {browser_description_path} must describe "
+                "`tab.click({ ref })` as performing a real pointer click; actual: "
+                f"{text_excerpt(browser_description, 'tab.click')!r}",
+            )
+        with self.subTest(browser_anchor="domClick"):
+            self.assertRegex(
+                compact_browser_description,
+                BROWSER_DOM_FALLBACK,
+                f"KimiCU runtime {version}: {browser_description_path} must describe "
+                "`tab.domClick({ ref })` as an explicit fallback; actual: "
+                f"{text_excerpt(browser_description, 'tab.domClick')!r}",
+            )
         self.assertIn("click: onElement('mouse_click'", browser_sdk)
         self.assertIn("domClick: onElement('click'", browser_sdk)
         self.assertIn("Diagnose & Connect", browser_index)
@@ -244,28 +266,55 @@ class BrowserCapabilityAnchorTest(unittest.TestCase):
         for label, description in BROWSER_WORDINGS.items():
             with self.subTest(wording=label):
                 self.assertCapabilityPresent(description)
-
-    def test_missing_capability_fails(self):
-        mutations = {
-            "click-loses-pointer-semantics": (
-                "`tab.click({ ref })` performs a DOM activation; "
-                "`tab.domClick({ ref })` is an explicit fallback."
-            ),
-            "domClick-loses-fallback-semantics": (
-                "`tab.click({ ref })` performs a real pointer click; "
-                "`tab.domClick({ ref })` moves the mouse pointer."
-            ),
-            "both-clauses-absent": (
-                "`tab.click({ ref })` clicks; `tab.domClick({ ref })` clicks."
+        click_variants = {
+            "performs": "`tab.click({ ref })` performs a real pointer click.",
+            "as-performing": (
+                "`tab.click({ ref })` is documented as performing a real pointer click."
             ),
         }
-        for label, description in mutations.items():
-            with self.subTest(mutation=label):
-                compact = compact_description(description)
-                matched = bool(BROWSER_CLICK_POINTER.search(compact)) and bool(
-                    BROWSER_DOM_FALLBACK.search(compact)
+        for label, description in click_variants.items():
+            with self.subTest(wording=label):
+                self.assertRegex(
+                    compact_description(description), BROWSER_CLICK_POINTER
                 )
-                self.assertFalse(matched, f"mutant was wrongly accepted: {label}")
+
+    def test_missing_capability_fails(self):
+        click_mutations = {
+            "click-loses-pointer-semantics": (
+                "`tab.click({ ref })` performs a DOM activation."
+            ),
+            "click-never-performs": (
+                "`tab.click({ ref })` never performs a real pointer click."
+            ),
+            "click-does-not-perform": (
+                "`tab.click({ ref })` does not perform a real pointer click."
+            ),
+            "click-clicks-only": "`tab.click({ ref })` clicks.",
+        }
+        for label, description in click_mutations.items():
+            with self.subTest(mutation=label):
+                self.assertIsNone(
+                    BROWSER_CLICK_POINTER.search(compact_description(description)),
+                    f"click mutant was wrongly accepted: {label}",
+                )
+        dom_mutations = {
+            "domClick-loses-fallback-semantics": (
+                "`tab.domClick({ ref })` moves the mouse pointer."
+            ),
+            "domClick-clicks-only": "`tab.domClick({ ref })` clicks.",
+        }
+        for label, description in dom_mutations.items():
+            with self.subTest(mutation=label):
+                self.assertIsNone(
+                    BROWSER_DOM_FALLBACK.search(compact_description(description)),
+                    f"domClick mutant was wrongly accepted: {label}",
+                )
+        both = "`tab.click({ ref })` clicks; `tab.domClick({ ref })` clicks."
+        compact = compact_description(both)
+        matched = bool(BROWSER_CLICK_POINTER.search(compact)) and bool(
+            BROWSER_DOM_FALLBACK.search(compact)
+        )
+        self.assertFalse(matched, "mutant was wrongly accepted: both-clauses-absent")
 
 
 if __name__ == "__main__":
