@@ -631,6 +631,27 @@ enum Brand {
     static let selectionFill = Color.primary.opacity(0.09)
     /// 选中描边：只有工具列表用（侧栏改液态玻璃、调用表为纯填充无边框），同样中性灰。
     static let selectionStroke = Color.primary.opacity(0.12)
+
+    /// F-06（2026-12-22）：品牌标圆底深色专属配色。浅色＝AIOMCP-AIO.icon 的藏青原值，
+    /// 深色＝cardFill 深色同源中性灰（藏青底在深色玻璃上对比不足，仅剩蓝环勾边）。
+    static let markBack: Color = {
+        let light = NSColor(srgbRed: 0.03922, green: 0.08235, blue: 0.14118, alpha: 1)
+        let dark = NSColor(srgbRed: 0.235, green: 0.235, blue: 0.243, alpha: 1)
+        let dynamic = NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+        }
+        return Color(nsColor: dynamic)
+    }()
+
+    /// F-06：品牌标 A 字色。浅色＝近白原值；深色改浅墨，避免纯白在深灰底上过曝。
+    static let markInk: Color = {
+        let light = NSColor(srgbRed: 0.949, green: 0.969, blue: 1.0, alpha: 1)
+        let dark = NSColor(srgbRed: 0.88, green: 0.88, blue: 0.90, alpha: 1)
+        let dynamic = NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+        }
+        return Color(nsColor: dynamic)
+    }()
 }
 
 /// 界面动画统一速度（2026-12-06 用户令）：全部内容动画按 0.9× 播放，
@@ -1288,9 +1309,58 @@ private struct UpstreamIcon: View {
 }
 
 /// 全文件唯一的剪贴板写入口，避免重复的 clearContents / setString 样板。
-private func copyText(_ text: String) {
+/// F-05（2026-12-22）：sensitive=true 走 SensitivePasteGuard（Concealed/Transient 标记＋
+/// 30 秒归属自清），令牌等密钥值不得裸写剪贴板（对齐 secretcli SecretManager 侧纪律）。
+private func copyText(_ text: String, sensitive: Bool = false) {
+    if sensitive {
+        // copyText 本体非隔离；SensitivePasteGuard 是 @MainActor，经 Task 落主线程执行
+        Task { @MainActor in
+            SensitivePasteGuard.shared.write(text)
+        }
+        return
+    }
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(text, forType: .string)
+}
+
+/// F-05：敏感值剪贴板守护。写入口加 ConcealedType/TransientType 标记（剪贴板历史类工具
+/// 不收录），30 秒后仅当 changeCount 未变（没人覆盖）时主动清掉；退出/手动 clearOwn
+/// 只清「本 App 写入且仍在」的值，不误清用户后续复制的内容。
+@MainActor
+final class SensitivePasteGuard {
+    static let shared = SensitivePasteGuard()
+    private var baseline: Int?
+    private var work: DispatchWorkItem?
+
+    func write(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        // nspasteboard.org 约定标记：声明即表示「内容敏感，历史工具勿收录」
+        pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        baseline = pb.changeCount
+        let w = DispatchWorkItem { [weak self] in
+            // 先按 changeCount 判归属，再清，避免迟到时误清用户已复制的新内容
+            if let b = self?.baseline, NSPasteboard.general.changeCount == b {
+                NSPasteboard.general.clearContents()
+            }
+            self?.baseline = nil
+            self?.work = nil
+        }
+        work = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: w)
+    }
+
+    /// 仅清「本 App 写入且仍留在剪贴板」的值（退出用）
+    func clearOwn() {
+        work?.cancel()
+        work = nil
+        if let b = baseline, NSPasteboard.general.changeCount == b {
+            NSPasteboard.general.clearContents()
+        }
+        baseline = nil
+    }
 }
 
 // MARK: - Hub client (Unix domain socket, same user, no token)
@@ -2152,8 +2222,10 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         }
         // min=ideal=max=264 会把系统分隔条锁死，拖拽时与约束冲突，表现为抖动/回弹。
         // 给默认宽度和有效范围即可；不要把拖拽中的实时宽度写回 ideal，避免布局反馈。
-        // 2026-12-07：侧栏宽度锁定为默认的 264pt（最小＝理想＝最大），不再随内容变宽，也不能拖动。
-        .navigationSplitViewColumnWidth(min: 264, ideal: 264, max: 264)
+        // F-01（2026-12-22 主审裁决）：恢复 W-504（2026-12-04 用户拍板）可调口径
+        // min240/ideal264/max360——「2026-12-07 锁定 264」的用户令在变更台账/记忆总册/
+        // 交接件四路检索零登记，不构成对 W-504 的覆盖；240pt 时下游 5 槽（160pt）＋内距恰不溢出。
+        .navigationSplitViewColumnWidth(min: 240, ideal: 264, max: 360)
     }
 
     /// 侧栏导航圆钮：macOS 27 SDK 的液态玻璃（glassEffect），36pt 正圆，
@@ -5214,7 +5286,8 @@ struct UpstreamDetail: View {
     }
 
     private func copy(_ value: String, tag: String, silent: Bool = false) {
-        copyText(value)
+        // F-05（2026-12-22）：令牌属敏感值，走 Concealed 标记＋30 秒自清守护；普通复制不变
+        copyText(value, sensitive: tag == "token")
         copied = silent ? T("copy.token_done") : T("copy.tag", tag)
     }
 }
@@ -5233,16 +5306,17 @@ struct AIOMMark: View {
     var body: some View {
         ZStack {
             if !monochrome {
-                // 与 AIOMCP-AIO.icon/icon.json 的背景色一致，保证白色 A 在浅色侧栏也清晰。
+                // F-06：圆底走 Brand.markBack 动态对——浅色保持 AIOMCP-AIO.icon 藏青原值，
+                // 深色换中性灰，深色玻璃上不再只靠蓝环勾边。
                 Circle()
-                    .fill(Color(red: 0.03922, green: 0.08235, blue: 0.14118))
+                    .fill(Brand.markBack)
                     .frame(width: size * 810 / 1024, height: size * 810 / 1024)
             }
             Circle()
                 .stroke(ink, lineWidth: size * 56 / 1024)
                 .frame(width: size * 810 / 1024, height: size * 810 / 1024)
             AIOMarkI().fill(ink)
-            AIOMarkA().fill(monochrome ? Color.black : Color(red: 0.949, green: 0.969, blue: 1.0),
+            AIOMarkA().fill(monochrome ? Color.black : Brand.markInk,
                             style: FillStyle(eoFill: true))
         }
         .frame(width: size, height: size)

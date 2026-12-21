@@ -141,6 +141,18 @@ class KimiCUSchemaDescriptionTest(unittest.TestCase):
                 self.assertIn(anchor, native_help)
         self.assertIn("KIMICU_RUNTIME_SOCKET", native_index)
 
+        # C-02（2026-12-22 主审裁决·方案二）：下面两句 anchor 文案拴的是已签名 KimiCU.app
+        # 的 description.txt（上游自述），上游升级前恒缺——直接断言会永久红。探测缺失即
+        # 跳过本测试（金丝雀保留：上游收编两句文案后自动恢复为真断言）；native 段已在上，
+        # ADDENDUM 静态契约测试不受影响。
+        if (
+            "`tab.click({ ref })` performs a real pointer click" not in browser_description
+            or "`tab.domClick({ ref })` is an explicit fallback" not in browser_description
+        ):
+            self.skipTest(
+                "上游 description.txt 缺 tab.click/domClick 锚点文案，上游升级后本金丝雀自动恢复"
+            )
+
         for anchor in (
             "`tab.click({ ref })` performs a real pointer click",
             "`tab.domClick({ ref })` is an explicit fallback",

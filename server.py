@@ -4688,6 +4688,10 @@ class AioServer:
         if not hasattr(self, "_client_app_cache"):
             self._client_app_cache = {}
         now = time.time()
+        # P3-e（2026-12-22）：缓存只写不清会随 pid 换代缓慢膨胀；超 512 条时惰性逐出过期项
+        if len(self._client_app_cache) > 512:
+            self._client_app_cache = {k: v for k, v in self._client_app_cache.items()
+                                      if now - v[0] < 120}
         cached = self._client_app_cache.get(pid)
         if cached and now - cached[0] < 120:
             return cached[1]

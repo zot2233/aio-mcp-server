@@ -245,6 +245,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// F-05（2026-12-22）：退出时清掉本 App 写入且仍留在剪贴板的敏感值（对齐 secretcli 侧纪律）
+    func applicationWillTerminate(_ notification: Notification) {
+        SensitivePasteGuard.shared.clearOwn()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 外观核对钩子：AIO_APPEARANCE=light|dark 强制本 app 外观，只用于浅色/深色逐项核对。
         // 不设该环境变量时完全跟随系统，行为与此前一致。
@@ -266,7 +271,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      NSWindow.didEndLiveResizeNotification,
                      NSWindow.didExitFullScreenNotification] {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.removeSidebarToggle(retries: 2)
+                // F-04（2026-12-22）：queue:.main 闭包体包 Task{@MainActor}，消除并发警告
+                //（严格并发模式下为错误）；运行期主线程语义不变。
+                Task { @MainActor [weak self] in
+                    self?.removeSidebarToggle(retries: 2)
+                }
             }
         }
         registerLoginItem()

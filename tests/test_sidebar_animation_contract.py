@@ -139,8 +139,11 @@ class SidebarContractTests(unittest.TestCase):
         self.assertNotIn(".sharedBackgroundVisibility(.hidden)", self.text)
 
     def test_sidebar_width_is_locked_at_default(self):
-        # 2026-12-07 用户令：侧栏宽度锁定为默认宽度 264，不再可拖拽。
-        self.assertIn(".navigationSplitViewColumnWidth(min: 264, ideal: 264, max: 264)", self.text)
+        # F-01（2026-12-22 主审裁决）：恢复 W-504（2026-12-04 用户拍板）可调口径
+        # min240/ideal264/max360——原「2026-12-07 锁定 264」的用户令在变更台账/记忆总册/
+        # 交接件四路检索零登记，不成立；本测试改为守护可调区间（禁再钉死三等号）。
+        self.assertIn(".navigationSplitViewColumnWidth(min: 240, ideal: 264, max: 360)", self.text)
+        self.assertNotIn("min: 264, ideal: 264, max: 264", self.text)
 
     def test_window_min_width_is_not_counted_twice_by_split_view(self):
         # 真机实测：根 frame(minWidth:1100) 会被当成详情列下限。

@@ -23,7 +23,7 @@ class AuthError(Exception):
     pass
 
 
-# 2026-13-13 审查 M3：请求体/会话的上限常量。HTTP 面当前 enabled=false，
+# 2026-12-13 审查 M3：请求体/会话的上限常量。HTTP 面当前 enabled=false，
 # 但上限必须随启用一起生效。
 MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_SSE_SESSIONS = 64
@@ -256,7 +256,13 @@ def _check_bearer(handler, token_provider):
     got = handler.headers.get("Authorization", "")
     if not got.startswith("Bearer ") or not expected:
         return False
-    return hmac.compare_digest(got[7:].strip(), str(expected))
+    # NEW-4（2026-12-22）：http.server 按 latin-1 解码头域，客户端送非 ASCII Bearer 时
+    # 两侧 str 含非 ASCII，compare_digest 会抛 TypeError 穿透成 traceback＋裸断连；
+    # 先编码成字节再比较，非 ASCII 一律按不匹配回 401。
+    return hmac.compare_digest(
+        got[7:].strip().encode("utf-8", "replace"),
+        str(expected).encode("utf-8"),
+    )
 
 
 class _Handler(BaseHTTPRequestHandler):

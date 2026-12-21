@@ -6,6 +6,11 @@ SDK=$(xcrun --sdk macosx --show-sdk-path)
 OUT=build/AIOMCPManager.app
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 cp gui/Info.plist "$OUT/Contents/Info.plist"
+# F-02（2026-12-22）：CFBundleShortVersionString 从 server.py VERSION 单源注入构建产物，
+# 防 gui/Info.plist 手改漂移；CFBundleVersion（build 号）保持手维，不在本脚本注入。
+VER=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' server.py | head -1)
+[ -n "$VER" ] || { echo "无法从 server.py 读到 VERSION" >&2; exit 1; }
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VER" "$OUT/Contents/Info.plist"
 cp artwork/app-icon/AIOMCP.icns "$OUT/Contents/Resources/AIOMCP.icns"
 cp artwork/app-icon/Assets.car "$OUT/Contents/Resources/Assets.car"
 # GUI 通过 Bundle.main.url(..., subdirectory: "Resources") 加载这些 PNG，
@@ -30,5 +35,8 @@ swiftc -sdk "$SDK" -target arm64-apple-macos27.0 -O -disable-sandbox \
     gui/AIOMCPManagerApp.swift gui/AIOMCPManager.swift gui/L10n.swift \
     gui/ClientCatalog.swift gui/WindowLayout.swift gui/IDEIconStyle.swift \
     -o "$OUT/Contents/MacOS/AIOMCPManager"
-codesign --force --deep --sign - "$OUT" >/dev/null 2>&1 || true
+# F-03（2026-12-22）：签名失败不再吞错（坏签名禁止出货）；去掉已弃用的 --deep
+#（包内无嵌套代码）；构建尾 verify --strict fail-fast，对齐 build_secretmgr.sh 做法。
+codesign --force --sign - "$OUT"
+codesign --verify --strict "$OUT" || { echo "签名校验失败：$OUT" >&2; exit 1; }
 echo "built $OUT"

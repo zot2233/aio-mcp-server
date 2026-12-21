@@ -474,10 +474,19 @@ class FrontendReworkContractTest(unittest.TestCase):
         self.assertGreaterEqual(146 - 88, 54.5 + 1)
 
     def test_window_sizing_single_source(self):
-        """R7：开窗两处 + 最小约束一处都走 WindowLayout.windowSizing。"""
+        """R7：窗口尺寸决策单源走 WindowLayout.windowSizing。
+
+        2026-12-22 契约更新：4a670bd（开窗先定屏再配尺寸，随航副屏首开不压矮窗）之后，
+        主开窗尺寸由 `WindowLayout.presentedFrame`（内部调 windowSizing）一次算定，
+        `configureWindow` 只做 frame→content 的坐标转换（减实测 chrome），不再直接调
+        windowSizing——原「App 内 count==2」断言自该重构起失真。本测试守护：决策函数
+        只有 WindowLayout 一处定义，App 侧单点走 presentedFrame、fallback 开窗直调
+        windowSizing，swift 侧最小约束直调 windowSizing，且无第二套手算口径残留。
+        """
         self.assertIn("static func windowSizing(", self.layout)
-        self.assertEqual(self.app.count("WindowLayout.windowSizing("), 2)
+        self.assertEqual(self.app.count("WindowLayout.windowSizing("), 1)
         self.assertEqual(self.swift.count("WindowLayout.windowSizing("), 1)
+        self.assertIn("WindowLayout.presentedFrame(", self.app)
         self.assertNotIn("availableContentSize", self.swift)
 
     def test_metadata_font_floor(self):

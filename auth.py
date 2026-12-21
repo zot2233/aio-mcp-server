@@ -140,7 +140,12 @@ class CredentialStore:
             raise CredentialError(f"keychain read failed: {type(e).__name__}")
         if cp.returncode != 0:
             raise CredentialError("keychain item not found")
-        return cp.stdout.rstrip("\n")
+        # P3-b（2026-12-22）：security -w 输出的尾换行是协议信封，只剥恰好一个；
+        # rstrip 会把以 \n 结尾的合法密钥值削掉真实内容。
+        v = cp.stdout
+        if v.endswith("\n"):
+            v = v[:-1]
+        return v
 
     def keychain_set(self, service, account, value):
         # 明文只走 Security.framework，绝不作为 argv 传给 security CLI。
