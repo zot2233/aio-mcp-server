@@ -22,6 +22,8 @@ case_deps() {
         test_client_catalog) echo "gui/ClientCatalog.swift gui/IDEIconStyle.swift" ;;
         test_ide_icon_style) echo "gui/IDEIconStyle.swift gui/ClientCatalog.swift" ;;
         test_icon_assets) echo "gui/IDEIconStyle.swift gui/ClientCatalog.swift" ;;
+        test_main_window_visibility) echo "gui/MainWindowVisibility.swift" ;;
+        test_help_hover) echo "gui/HelpHover.swift gui/RuntimeDiag.swift" ;;
         *) echo "" ;;
     esac
 }
