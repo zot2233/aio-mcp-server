@@ -68,6 +68,109 @@ def expand(p):
     return os.path.expanduser(os.path.expandvars(str(p)))
 
 
+# 2026-12-22：子进程环境脱敏（secretcli 登录注入键不得被 process/上游子进程继承）。
+# launchd 的 env-inject 会把密钥库键名按原名写进登录环境；中枢由 launchd 拉起时
+# os.environ 会带上它们（含 GITHUB）。旧 _env_for_process 只摘 AIO 令牌与含 _SECRET
+# 的键，GITHUB 等其余注入键会随 os.environ.copy() 传给所有 process 工具子进程。
+# 现在统一按「注入清单（仅键名）+ 敏感键名兜底」剔除；确实需要令牌的 process 工具
+# 在调用点用 secretcli_get() 现取，不在继承环境里留值、不写日志、不落盘。
+_SECRET_ENV_EXACT = frozenset((
+    "AIO_MCP_TOKEN", "AIO_MCP_HTTP_TOKEN_REF", "MACREMOTE_TOKEN",
+    "GITHUB", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN", "GH_ENTERPRISE_TOKEN",
+))
+_SECRET_ENV_NAME_RE = re.compile(
+    r"(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|API_KEY|APIKEY|"
+    r"ACCESS_KEY|PRIVATE_KEY|MASTER)(?:$|_)",
+    re.IGNORECASE,
+)
+INJECTED_KEYS_PATH = "~/.config/aisandbox/.injected_keys"
+SECRETCLI_BIN = "~/.local/bin/secretcli"
+_STARTUP_ENV_KEEP = ("AIO_MCP_TOKEN", "AIO_MCP_HTTP_TOKEN_REF")
+_ENV_SCRUB_MARK = "AIO_MCP_ENV_SCRUBBED"
+
+
+def _read_injected_secret_keys(path=None):
+    """读取 secretcli 登录注入清单的键名（该文件只存键名，不含值）。"""
+    keys = set()
+    try:
+        with open(expand(path or INJECTED_KEYS_PATH), encoding="utf-8") as f:
+            for line in f:
+                k = line.strip()
+                if re.fullmatch(r"[A-Za-z0-9_]{1,64}", k):
+                    keys.add(k.upper())
+    except Exception:
+        pass
+    return keys
+
+
+def _strip_secret_env(env, injected_path=None, keep=()):
+    """摘掉 env 里的密钥类变量（原地修改并返回；只处理键名，不读值不写日志）。"""
+    keep_u = {str(k).upper() for k in keep}
+    hidden = {k.upper() for k in _SECRET_ENV_EXACT}
+    hidden |= _read_injected_secret_keys(injected_path)
+    for key in list(env):
+        ku = str(key).upper()
+        if ku in keep_u:
+            continue
+        if ku in hidden or "_SECRET" in ku or _SECRET_ENV_NAME_RE.search(ku):
+            env.pop(key, None)
+    return env
+
+
+def _scrub_inherited_env():
+    """启动时脱敏自身继承环境：必要时用 os.execve 原地重拉进程（PID 不变）。
+
+    launchd env-inject 会把 secretcli 登录键注入用户域环境，LaunchAgent 直接拉起
+    时会全部继承（含 GITHUB）。进程内 unsetenv 不改变内核保留的初始环境块（ps eww
+    仍可见），所以用脱敏后的 env 重新 exec 同一脚本；只保留 HTTP 令牌所需的
+    AIO_MCP_TOKEN / AIO_MCP_HTTP_TOKEN_REF（若在环境里）。重复进入由标记短路。
+    """
+    if os.environ.get(_ENV_SCRUB_MARK) == "1":
+        return
+    cleaned = _strip_secret_env(os.environ.copy(), keep=_STARTUP_ENV_KEEP)
+    if len(cleaned) == len(os.environ):
+        return
+    cleaned[_ENV_SCRUB_MARK] = "1"
+    try:
+        os.execve(sys.executable, [sys.executable] + list(sys.argv), cleaned)
+    except OSError:
+        # 退化：re-exec 失败时至少清掉本进程内的密钥环境，服务继续启动。
+        os.environ.clear()
+        os.environ.update(cleaned)
+
+
+def secretcli_get(name, timeout=10):
+    """调用点运行时从 secretcli 取单个密钥；失败返回 None。
+
+    值只从 stdout 进内存，不写日志、不落盘；取值的子进程自身也用脱敏环境。
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", str(name or "")):
+        return None
+    exe = expand(SECRETCLI_BIN)
+    if not os.path.isfile(exe):
+        return None
+    env = _strip_secret_env(os.environ.copy())
+    path = env.get("PATH", "")
+    for p in ("~/.local/bin", "~/.local/node/bin", "/opt/homebrew/bin",
+              "/usr/local/bin", "/usr/bin", "/bin"):
+        q = expand(p)
+        if q not in path.split(":"):
+            path = q + ":" + path
+    env["PATH"] = path
+    try:
+        cp = subprocess.run([exe, "get", name], capture_output=True,
+                            text=True, env=env, timeout=timeout)
+    except Exception:
+        return None
+    if cp.returncode != 0:
+        return None
+    value = cp.stdout
+    if value.endswith("\n"):
+        value = value[:-1]
+    return value or None
+
+
 def public_name(name):
     """对外暴露名：连字符统一转为下划线，其余字符保持不变。"""
     return str(name or "").replace("-", "_")
@@ -1334,7 +1437,9 @@ class Upstream:
 
     # ---------- 进程 ----------
     def _env(self):
-        env = os.environ.copy()
+        # 2026-12-22：上游子进程同样不继承 secretcli 登录注入键（显式 env_spec
+        # 与 oauth token_env 在下面按需补回）。
+        env = _strip_secret_env(os.environ.copy())
         path = env.get("PATH", "")
         for p in ("~/.local/bin", "~/.local/node/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
             q = expand(p)
@@ -2467,7 +2572,7 @@ class AioServer:
                     stdin=(stdin_file if stdin_file is not None
                            else subprocess.DEVNULL),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    cwd=HOME, env=self._env_for_process(), start_new_session=True)
+                    cwd=HOME, env=self._env_for_process_spec(spec), start_new_session=True)
             finally:
                 if stdin_file is not None:
                     try:
@@ -2548,14 +2653,23 @@ class AioServer:
                     redact_all=_is_plaintext_secret_read(job.tool, job.params)))
             self.logger.emit("process_done", **info)
 
+    def _env_for_process_spec(self, spec):
+        """process 工具子进程最终环境：脱敏基础环境＋manifest 显式声明的调用点密钥。"""
+        env = self._env_for_process()
+        secret_env = spec.get("secret_env") if isinstance(spec, dict) else None
+        if isinstance(secret_env, dict):
+            for env_key, secret_name in secret_env.items():
+                if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", str(env_key or "")):
+                    continue
+                val = secretcli_get(secret_name)
+                if val:
+                    env[env_key] = val
+        return env
+
     def _env_for_process(self):
-        env = os.environ.copy()
-        # 2026-12-13 审查 L7：不要让中枢自己的 HTTP 令牌随 env 泄漏给每个
-        # process 工具子进程（这些子进程通常是第三方 CLI）。
-        for key in list(env):
-            if key in ("AIO_MCP_TOKEN", "AIO_MCP_HTTP_TOKEN_REF") \
-                    or "_SECRET" in key.upper():
-                env.pop(key, None)
+        # 2026-12-22：原 L7 只摘 AIO 令牌与 *_SECRET；现统一摘掉 secretcli
+        # 登录注入键与常见令牌键（含 GITHUB），需要时由调用点 secretcli_get() 现取。
+        env = _strip_secret_env(os.environ.copy())
         path = env.get("PATH", "")
         for p in ("~/.local/bin", "~/.local/node/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
             q = expand(p)
@@ -4701,7 +4815,8 @@ class AioServer:
             for _ in range(5):
                 proc = subprocess.run(
                     ["/bin/ps", "-p", str(current), "-o", "ppid=,command="],
-                    capture_output=True, text=True, timeout=1)
+                    capture_output=True, text=True, timeout=1,
+                    env=_strip_secret_env(os.environ.copy()))
                 line = proc.stdout.strip()
                 if not line:
                     break
@@ -5847,6 +5962,7 @@ def _persist_result(obj, resp):
 
 
 def main():
+    _scrub_inherited_env()
     argv = sys.argv[1:]
     if argv and argv[0] == "logs":
         logs_main(argv[1:])
