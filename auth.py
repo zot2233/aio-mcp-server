@@ -133,19 +133,22 @@ class CredentialStore:
     # ---------- keychain ----------
     def keychain_get(self, service, account):
         try:
+            # 2026-12-23 F-06：按字节读取，避免 text=True 的 universal newlines 改写 CR/CRLF；
+            # security -w 只追加一个协议 LF，只剥恰好一个，保留值自身的 CR/CRLF。
             cp = subprocess.run(
                 ["security", "find-generic-password", "-a", account, "-s", service, "-w"],
-                capture_output=True, text=True, timeout=10)
+                capture_output=True, timeout=10)
         except Exception as e:
             raise CredentialError(f"keychain read failed: {type(e).__name__}")
         if cp.returncode != 0:
             raise CredentialError("keychain item not found")
-        # P3-b（2026-12-22）：security -w 输出的尾换行是协议信封，只剥恰好一个；
-        # rstrip 会把以 \n 结尾的合法密钥值削掉真实内容。
         v = cp.stdout
-        if v.endswith("\n"):
+        if v.endswith(b"\n"):
             v = v[:-1]
-        return v
+        try:
+            return v.decode("utf-8")
+        except UnicodeDecodeError:
+            raise CredentialError("keychain read failed: UnicodeDecodeError")
 
     def keychain_set(self, service, account, value):
         # 明文只走 Security.framework，绝不作为 argv 传给 security CLI。

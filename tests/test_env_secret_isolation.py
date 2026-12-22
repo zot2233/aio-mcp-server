@@ -12,6 +12,7 @@
 """
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+import auth  # noqa: E402
 
 PROBE = "PROBE-" + "ENV-SENTINEL-DO-NOT-LOG"
 
@@ -138,12 +140,46 @@ class SecretcliGetTest(unittest.TestCase):
                                 clear=False):
             self.assertEqual(server.secretcli_get("GITHUB"), "VALUE-OK")
 
+    def test_preserves_crlf_without_universal_newline_conversion(self):
+        path = self._fake(
+            '[ "$1" = "get" ] && [ "$2" = "GITHUB" ] || exit 2\n'
+            "printf 'LINE1\\r\\nLINE2\\r\\n\\n'\n")
+        with mock.patch.object(server, "SECRETCLI_BIN", path):
+            self.assertEqual(server.secretcli_get("GITHUB"),
+                             "LINE1\r\nLINE2\r\n")
+
+    def test_preserves_trailing_cr_and_strips_exactly_one_protocol_lf(self):
+        path = self._fake(
+            '[ "$1" = "get" ] && [ "$2" = "GITHUB" ] || exit 2\n'
+            "printf 'TRAIL\\r\\n'\n")
+        with mock.patch.object(server, "SECRETCLI_BIN", path):
+            self.assertEqual(server.secretcli_get("GITHUB"), "TRAIL\r")
+
     def test_failure_and_invalid_name_return_none(self):
         path = self._fake('exit 3\n')
         with mock.patch.object(server, "SECRETCLI_BIN", path):
             self.assertIsNone(server.secretcli_get("GITHUB"))
         self.assertIsNone(server.secretcli_get("bad name"))
         self.assertIsNone(server.secretcli_get(""))
+
+
+class KeychainGetBytesTest(unittest.TestCase):
+    def _read(self, stdout_bytes):
+        store = auth.CredentialStore()
+        fake = subprocess.CompletedProcess(
+            ["security"], 0, stdout=stdout_bytes, stderr=b"")
+        with mock.patch.object(auth.subprocess, "run", return_value=fake) as run:
+            value = store.keychain_get("svc", "acct")
+        self.assertFalse(run.call_args.kwargs.get("text", False),
+                         "keychain_get 必须按字节读取，不能开 text=True")
+        return value
+
+    def test_preserves_crlf_and_strips_only_one_protocol_lf(self):
+        self.assertEqual(self._read(b"LINE1\r\nLINE2\r\n\n"),
+                         "LINE1\r\nLINE2\r\n")
+
+    def test_preserves_trailing_cr_and_embedded_newlines(self):
+        self.assertEqual(self._read(b"A\rB\r\nC\n\n"), "A\rB\r\nC\n")
 
 
 class StartupEnvScrubTest(unittest.TestCase):

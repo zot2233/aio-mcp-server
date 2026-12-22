@@ -1333,20 +1333,25 @@ final class SensitivePasteGuard {
     private var work: DispatchWorkItem?
 
     func write(_ text: String) {
+        // F-01（2026-12-23）：新写入先取消旧定时器；闭包捕获本次写入的 changeCount，
+        // 旧定时器到点时只认自己的基线，避免清掉后一次复制的令牌或清空新状态。
+        work?.cancel()
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
         // nspasteboard.org 约定标记：声明即表示「内容敏感，历史工具勿收录」
         pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
         pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-        baseline = pb.changeCount
+        let expected = pb.changeCount
+        baseline = expected
         let w = DispatchWorkItem { [weak self] in
-            // 先按 changeCount 判归属，再清，避免迟到时误清用户已复制的新内容
-            if let b = self?.baseline, NSPasteboard.general.changeCount == b {
+            // 仅当归属仍属本次写入且剪贴板未被后续复制/篡改时才清空。
+            guard let self else { return }
+            if self.baseline == expected, NSPasteboard.general.changeCount == expected {
                 NSPasteboard.general.clearContents()
+                self.baseline = nil
+                self.work = nil
             }
-            self?.baseline = nil
-            self?.work = nil
         }
         work = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: w)
@@ -5757,6 +5762,8 @@ private struct ToolsCard: View, Equatable {
     /// 2026-12-14 AC-7：悬停状态走通道而不是整卡 @State。
     /// @State 只保存这一份引用，指针移动不给整卡发失效；唯一订阅者是下方气泡层。
     @State private var helpHover = HelpHoverRelay()
+    /// F-03：切换上游后重置 helpFrames，下一轮渲染用新 epoch 重建行身份，强制重新登记几何与文案。
+    @State private var helpRowEpoch = 0
 
     /// 2026-12-07：并发弹窗改为列表级单例——只挂一个 .popover 在列表容器上，用被点胶囊
     /// 的几何帧（tools-list 坐标系）做锚点，因此仍能贴着那一行弹出。此前「只给选中行挂
@@ -5806,6 +5813,11 @@ private struct ToolsCard: View, Equatable {
                 // 否则两个上游的同名工具会互相命中，气泡贴出的是上一个上游的说明。
                 helpFrames.reset()
                 helpHover.clear()
+                helpRowEpoch &+= 1
+            }
+            // 边界：工具列表增删/缩减时清理已消失工具的帧与文案，防止旧几何串到新列表。
+            .onChange(of: tools.map(\.name)) { _, names in
+                helpFrames.retain(Set(names))
             }
             .onChange(of: upstreamMode) { _, _ in limitOverrides.removeAll() }
             .onChange(of: upstreamMaxConcurrency) { _, _ in limitOverrides.removeAll() }
@@ -6097,7 +6109,7 @@ private struct ToolsCard: View, Equatable {
         // 2026-12-07：行级 .contentShape + .onTapGesture 会把行内按钮/开关的点击全部截走
         //（最小复现：有行手势时胶囊与开关点击都变成「行被点」）。点选改为只挂在工具名与
         // 描述区域，右侧并发胶囊和开关保留自己的事件。
-        .id(t.name)
+        .id("\(upstreamName)|\(helpRowEpoch)|\(t.name)")
         .accessibilityIdentifier("aio.detail.\(upstreamName).tool.\(t.name)")
         .accessibilityLabel(Text(t.displayName))
         .accessibilityValue(Text([T("tools.limit_label") + " \(limit)",
@@ -6170,6 +6182,10 @@ private struct HelpBubbleLayer: View {
         }
         .onReceive(relay.changes) { incoming in
             snapshot = incoming
+        }
+        .onReceive(box.updates) { _ in
+            let next = box.refreshed(snapshot)
+            if next != snapshot { snapshot = next }
         }
     }
 }

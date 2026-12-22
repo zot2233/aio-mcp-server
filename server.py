@@ -159,16 +159,21 @@ def secretcli_get(name, timeout=10):
             path = q + ":" + path
     env["PATH"] = path
     try:
+        # 2026-12-23 F-05：按字节读，默认 get 只追加 1 个协议 LF；不做 universal newlines，
+        # 只剥恰好一个尾部 LF，保留值自身的 CR/CRLF。
         cp = subprocess.run([exe, "get", name], capture_output=True,
-                            text=True, env=env, timeout=timeout)
+                            env=env, timeout=timeout)
     except Exception:
         return None
     if cp.returncode != 0:
         return None
     value = cp.stdout
-    if value.endswith("\n"):
+    if value.endswith(b"\n"):
         value = value[:-1]
-    return value or None
+    try:
+        return value.decode("utf-8") or None
+    except UnicodeDecodeError:
+        return None
 
 
 def public_name(name):
@@ -2121,6 +2126,8 @@ class Upstream:
 
 
 class AioServer:
+    _client_app_cache_init_lock = threading.Lock()
+
     def __init__(self, cfg_path, proc_path, sock_path, log_dir_override=None):
         self.cfg_path = expand(cfg_path)
         with open(self.cfg_path, encoding="utf-8") as f:
@@ -2201,6 +2208,9 @@ class AioServer:
         self.auth_state_lock = threading.RLock()
         self.active_clients = {}     # connection id -> 已 initialize 的下游
         self.active_clients_lock = threading.RLock()
+        # 2026-12-23 F-04：pid → (ts, app_name) 缓存；多请求线程并发读/写/逐出共用一把锁。
+        self._client_app_cache = {}
+        self._client_app_cache_lock = threading.Lock()
         # 2026-12-16 修复 F3：工具清单变更广播用的发送端登记表。
         # 只登记 Unix 连接（send 已由 Outbox 异步化，入队不阻塞）；
         # HTTP/SSE 无服务端主动推送通道，不在本轮边界内。
@@ -4799,16 +4809,26 @@ class AioServer:
         """从 peer 进程及其父链提取 .app 名；不返回完整命令行。"""
         if not pid:
             return None
-        if not hasattr(self, "_client_app_cache"):
-            self._client_app_cache = {}
+        # 2026-12-23 F-04：读/写/逐出共用一把锁；逐出用新字典一次性替换，
+        # 避免并发修改字典触发 RuntimeError，也防止扫描期间写入落到旧字典。
+        lock = getattr(self, "_client_app_cache_lock", None)
+        if lock is None or not hasattr(self, "_client_app_cache"):
+            with AioServer._client_app_cache_init_lock:
+                if not hasattr(self, "_client_app_cache"):
+                    self._client_app_cache = {}
+                if getattr(self, "_client_app_cache_lock", None) is None:
+                    self._client_app_cache_lock = threading.Lock()
+            lock = self._client_app_cache_lock
         now = time.time()
-        # P3-e（2026-12-22）：缓存只写不清会随 pid 换代缓慢膨胀；超 512 条时惰性逐出过期项
-        if len(self._client_app_cache) > 512:
-            self._client_app_cache = {k: v for k, v in self._client_app_cache.items()
-                                      if now - v[0] < 120}
-        cached = self._client_app_cache.get(pid)
-        if cached and now - cached[0] < 120:
-            return cached[1]
+        with lock:
+            cache = self._client_app_cache
+            # P3-e（2026-12-22）：缓存只写不清会随 pid 换代缓慢膨胀；超 512 条时惰性逐出过期项
+            if len(cache) > 512:
+                cache = {k: v for k, v in cache.items() if now - v[0] < 120}
+                self._client_app_cache = cache
+            cached = cache.get(pid)
+            if cached and now - cached[0] < 120:
+                return cached[1]
         current = pid
         result = None
         try:
@@ -4833,7 +4853,9 @@ class AioServer:
                 current = ppid
         except Exception:
             result = None
-        self._client_app_cache[pid] = (now, result)
+        with lock:
+            # 重新取当前字典：扫描期间别的线程可能已替换逐出快照。
+            self._client_app_cache[pid] = (now, result)
         return result
 
     def _active_client_rows(self):

@@ -11,6 +11,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -195,6 +196,43 @@ class ActiveClientIdentityTest(unittest.TestCase):
         if name is not None:
             self.assertNotIn("/Users/", name)
             self.assertNotIn("python", name.lower())
+
+
+class ClientAppCacheConcurrencyTest(unittest.TestCase):
+    def test_concurrent_eviction_and_writes_over_512(self):
+        hub = object.__new__(server.AioServer)
+        now = time.time()
+        hub._client_app_cache = {i: (now - 1000, "stale") for i in range(600)}
+        fake = types.SimpleNamespace(
+            stdout="123 /Applications/TestApp.app/Contents/MacOS/Test\n")
+        errors = []
+        seen = []
+        barrier = threading.Barrier(16)
+
+        def worker(worker_id):
+            try:
+                barrier.wait(timeout=5)
+                for n in range(8):
+                    pid = (worker_id + 1) * 1000 + n
+                    name = hub._client_app_name(pid)
+                    if name != "TestApp":
+                        errors.append("unexpected app name %r for %r" % (name, pid))
+                    seen.append(pid)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+        with mock.patch.object(server.subprocess, "run", return_value=fake):
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(16)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+        self.assertFalse(any(t.is_alive() for t in threads), "worker thread 未退出")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(seen), 16 * 8)
+        with hub._client_app_cache_lock:
+            cached = set(hub._client_app_cache)
+        self.assertTrue(set(seen).issubset(cached), "并发写入丢失")
 
 
 class LateErrorAndAuditTest(unittest.TestCase):
