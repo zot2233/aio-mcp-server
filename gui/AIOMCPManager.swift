@@ -657,11 +657,18 @@ enum Brand {
 /// 界面动画统一速度（2026-12-06 用户令）：全部内容动画按 0.9× 播放，
 /// 时长 = 原时长 ÷ 0.9；曲线、关键帧、触发条件与相对时间节点保持原样。
 /// 窗口全屏/最小化切换不走这里（另有 150–250ms 的位移自适应规则）。
-/// 侧栏「删除 MCP 条目」：只改在役 upstreams.json（不动上游进程），删前把原文件备份到 ~/.Trash。
+/// 侧栏「删除 MCP 条目」离线兜底：只改在役 upstreams.json（不动上游进程），删前把原文件备份到 ~/.Trash。
+/// 2026-12-25：主路径已改走中枢 admin/remove_upstream（停上游＋移出配置＋备份＋通知下游）；
+/// 此实现保留作离线兜底，并按 raw_name 与对外名（连字符→下划线）双口径匹配。
 enum UpstreamConfigStore {
     static var configURL: URL {
         URL(fileURLWithPath: NSHomeDirectory())
             .appendingPathComponent(".config/aisandbox/aio-mcp/upstreams.json")
+    }
+
+    /// admin/status 的 name 是连字符转下划线的对外名；upstreams.json 里是原始名。
+    static func exposedName(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "-", with: "_")
     }
 
     /// 返回备份文件路径；失败抛出可读错误。
@@ -673,7 +680,12 @@ enum UpstreamConfigStore {
             throw NSError(domain: "aio.config", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: T("error.config_invalid")])
         }
-        let kept = list.filter { ($0["name"] as? String) != name }
+        // 兼容传原始名（tencent-docs）或对外名（tencent_docs）：两种写法都命中同一条目。
+        let wanted = exposedName(name)
+        let kept = list.filter { entry in
+            guard let raw = entry["name"] as? String else { return true }
+            return raw != name && exposedName(raw) != wanted
+        }
         guard kept.count < list.count else {
             throw NSError(domain: "aio.config", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: T("error.config_missing", name)])
@@ -1528,8 +1540,8 @@ final class HubClient: ObservableObject {
     /// 慢档给足预算，其余仍按原 15 秒，不改任何调用语义。
     static func timeout(for method: String) -> TimeInterval {
         switch method {
-        case "admin/set_enabled", "admin/kill_switch", "admin/set_upstream_tools_enabled",
-             "admin/set_tools_enabled":
+        case "admin/set_enabled", "admin/kill_switch", "admin/remove_upstream",
+             "admin/set_upstream_tools_enabled", "admin/set_tools_enabled":
             return 45
         case "tools/call":
             return 75
@@ -1653,10 +1665,13 @@ struct ContentView: View {
     @State private var swipedRow: String?
     @State private var pendingDelete: UpstreamInfo?
     @State private var deleteNotice: String = ""
+    /// 2026-12-25：删除失败走醒目 alert（不再只留 4 秒灰字），原因保留到用户关闭。
+    @State private var deleteError: String?
+    /// 2026-12-25：删除动画用（Notes 同款过渡）——RPC 确认删除成功后先把该行移出视图触发过渡，
+    /// refresh 由服务端真值回填后立即清空本集；不用于掩盖未删成功的条目。
+    @State private var removedNames: Set<String> = []
     /// 2026-12-12 用户令：行偏移做成连续量，拖动过程中实时跟随，松手按速度吸附。
     @State private var rowOffsets: [String: CGFloat] = [:]
-    /// 已删除的 MCP 条目：中枢还持有旧配置，必须本地先隐藏，否则删完行还在。
-    @State private var removedNames: Set<String> = []
     /// 2026-12-12 用户令：妙控鼠标/触控板横向滑动适配。
     @State private var scrollMonitor: Any?
     @State private var rowFrames: [String: CGRect] = [:]
@@ -1898,15 +1913,27 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             refresh()
         }
         .sheet(isPresented: $showAddMCP) { AddMCPSheet() }
-        // 2026-12-12 用户令：删除必须弹确认，确认后真的从 upstreams.json 移除该 MCP 条目。
+        // 2026-12-12 用户令：删除必须弹确认，确认后真的移除该 MCP 条目。
+        // 2026-12-25：用 presenting 把条目值直接交给按钮闭包——原先按钮里再读
+        // pendingDelete，isPresented setter 先置 nil 时会静默 return；删除改走中枢
+        // admin/remove_upstream（停上游＋移出配置＋通知下游），不再由 GUI 直写文件。
         .alert(T("delete.title"), isPresented: Binding(
             get: { pendingDelete != nil },
             set: { if !$0 { pendingDelete = nil } }
-        )) {
-            Button(T("delete.confirm"), role: .destructive) { performDelete() }
+        ), presenting: pendingDelete) { up in
+            Button(T("delete.confirm"), role: .destructive) { performDelete(up) }
             Button(T("cancel"), role: .cancel) { pendingDelete = nil }
+        } message: { up in
+            Text(T("delete.body", up.displayLabel))
+        }
+        // 删除失败必须让用户看到原因：独立 alert，保留到用户关闭。
+        .alert(T("delete.failed_title"), isPresented: Binding(
+            get: { deleteError != nil },
+            set: { if !$0 { deleteError = nil } }
+        )) {
+            Button(T("close"), role: .cancel) { deleteError = nil }
         } message: {
-            Text(T("delete.body", pendingDelete?.displayLabel ?? ""))
+            Text(deleteError ?? "")
         }
     }
 
@@ -2641,11 +2668,27 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         .buttonStyle(.plain)
     }
 
-    private func performDelete() {
-        guard let up = pendingDelete else { return }
+    /// 2026-12-25：删除走中枢 admin/remove_upstream（停上游、移出配置、备份并通知下游），
+    /// 成功后 refresh() 由服务端真值驱动列表；失败弹醒目 alert，不再本地假装删掉。
+    private func performDelete(_ up: UpstreamInfo) {
         pendingDelete = nil
-        do {
-            let backup = try UpstreamConfigStore.deleteEntry(name: up.name)
+        let target = up.raw_name ?? up.name
+        client.call("admin/remove_upstream", ["upstream": target]) { resp in
+            if resp["error"] != nil {
+                deleteError = errorText(resp, fallback: T("delete.failed", ""))
+                return
+            }
+            guard let result = resp["result"] as? [String: Any] else {
+                deleteError = T("delete.failed", T("error.config_invalid"))
+                return
+            }
+            if result["persisted"] as? Bool == false {
+                let why = (result["persist_error"] as? String) ?? ""
+                deleteError = T("delete.failed", why.isEmpty ? T("error.config_invalid") : why)
+                refresh()
+                return
+            }
+            let backup = (result["backup"] as? String) ?? ""
             deleteNotice = T("delete.done", up.displayLabel, backup)
             // 2026-12-25 用户令：删除动画采用 Notes 同款——先收起滑动位，再让行左滑淡出、
             // 其余行用与置顶相同的 spring 收拢（与面板既有侧栏动画同一 Motion 口径）。
@@ -2654,9 +2697,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             withAnimation(Motion.spring(duration: 0.34, bounce: 0.16)) {
                 _ = removedNames.insert(up.name)
             }
-            refresh()
-        } catch {
-            deleteNotice = T("delete.failed", error.localizedDescription)
+            // RPC 已确认服务端移除成功；refresh 回填服务端真值后清掉本地动画隐藏集，
+            // 列表自此完全由服务端真值驱动（不保留本地隐藏）。
+            refresh { removedNames.removeAll() }
         }
     }
 

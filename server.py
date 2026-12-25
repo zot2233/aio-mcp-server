@@ -2393,6 +2393,33 @@ class AioServer:
             self.config_lock = lock
         return lock
 
+    def _backup_config_file(self, reason="remove_upstream"):
+        """管理写操作前备份当前在役配置文件（同目录、0600、不覆盖已有备份）。
+
+        2026-12-25：删除上游改由中枢执行（admin/remove_upstream）；原先 GUI 直删前
+        写 ~/.Trash 的「删除前备份」语义保留在这里，避免删条目时丢配置。备份放
+        配置同目录（不随废纸篓自动清空而丢失），失败抛 ValueError 由调用方中止删除。
+        """
+        try:
+            with open(self.cfg_path, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            raise ValueError(f"config backup failed: {type(e).__name__}: {e}")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        base = f"{self.cfg_path}.bak-{stamp}-{reason}"
+        path = base
+        n = 1
+        while os.path.exists(path):
+            n += 1
+            path = f"{base}-{n}"
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        except OSError as e:
+            raise ValueError(f"config backup failed: {type(e).__name__}: {e}")
+        return path
+
     def save_config(self):
         """落盘配置；返回 (ok, error)。
 
@@ -4300,6 +4327,7 @@ class AioServer:
                     "admin/tool_switches", "admin/set_tool_enabled",
                     "admin/set_tools_enabled", "admin/set_upstream_tools_enabled",
                     "admin/set_tool_limit", "admin/set_error_policy", "admin/kill_switch",
+                    "admin/remove_upstream",
                 }
                 if method in config_write_methods:
                     with self._get_config_lock():
@@ -5270,6 +5298,60 @@ class AioServer:
                 "reason": "用户取消授权", "at": time.time()}
             self.logger.log(f"admin oauth_cancel provider={up.raw_name} pending={was}")
             return self._upstream_status(up)
+        if method == "admin/remove_upstream":
+            raw_arg = params.get("upstream")
+            if raw_arg is None:
+                raw_arg = params.get("name")
+            if not isinstance(raw_arg, str) or not raw_arg.strip():
+                raise ValueError("upstream is required")
+            up = self._find_upstream(raw_arg.strip())
+            raw_name = up.raw_name
+            exposed = up.name
+            # 先备份在役配置（失败即中止，保留删除前备份语义）。
+            backup_path = self._backup_config_file("remove_upstream")
+            # 1) 停上游并结清排队任务：与 admin/set_enabled 的停用分支同语义。
+            up.enabled = False
+            if isinstance(up.spec, dict):
+                up.spec["enabled"] = False
+            up.stop("UPSTREAM_DISABLED")
+            self.auth_intent.pop(raw_name, None)
+            self.kill_switch_snapshot.pop(exposed, None)
+            # 2) 从 self.cfg["upstreams"] 移除同一条目（up.spec 与配置条目是同一 dict）。
+            cfg_list = self.cfg.get("upstreams")
+            removed_cfg = False
+            if isinstance(cfg_list, list):
+                for i, spec in enumerate(list(cfg_list)):
+                    if spec is up.spec or (isinstance(spec, dict)
+                                           and spec.get("name") == raw_name):
+                        cfg_list.pop(i)
+                        removed_cfg = True
+                        break
+            # 3) 从内存上游表与调度池移除：admin/status 与 tools/list 不再返回它。
+            self.upstreams = [u for u in self.upstreams if u is not up]
+            sched = getattr(self, "scheduler", None)
+            if sched is not None:
+                sched.pools = [p for p in sched.pools if p is not up]
+                try:
+                    sched.refresh()
+                except Exception:
+                    pass
+            self.upstream_aliases = {k: v for k, v in self.upstream_aliases.items()
+                                     if v != exposed}
+            # 4) 落盘（此后任何 save_config 整包回写都不会再复活该条目）。
+            resp = {"removed": True, "upstream": exposed, "raw_name": raw_name,
+                    "backup": backup_path, "config_removed": removed_cfg,
+                    "remaining": len(self.upstreams),
+                    "message": f"已移除上游 {exposed}"}
+            resp = _persist_result(self, resp)
+            # 5) 先以本次原因通知下游工具清单已变，再重算对外名/写 tool_manifest
+            #（重算若再改到对外名会由 _rebuild_exposed_tools 内部再广播一次）。
+            self.notify_tools_changed("upstream_removed")
+            self._rebuild_exposed_tools()
+            self.logger.log(f"admin remove_upstream actor={actor} up={exposed} "
+                            f"raw={raw_name} cfg_removed={removed_cfg} "
+                            f"persisted={resp.get('persisted', True)} "
+                            f"backup={backup_path}")
+            return resp
         raise ValueError(f"unknown admin method {method}")
 
     def _find_upstream(self, name):
