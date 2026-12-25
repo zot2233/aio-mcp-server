@@ -8,6 +8,7 @@
       "name": "GitHub CLI",
       "summary": "Run GitHub CLI by passing argv directly. Repository mutations ask for approval on this Mac.",
       "executablePath": "/opt/homebrew/bin/gh",
+      "github_proxy": true,
       "argumentPattern": [
         "{args}"
       ],
@@ -781,6 +782,7 @@
       "name": "GitHub Repo View",
       "summary": "Return selected GitHub repository metadata as JSON.",
       "executablePath": "/opt/homebrew/bin/gh",
+      "github_proxy": true,
       "argumentPattern": [
         "repo",
         "view",
