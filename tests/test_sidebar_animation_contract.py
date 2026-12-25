@@ -156,9 +156,9 @@ class SidebarContractTests(unittest.TestCase):
         # 2026-12-13 审查 F-C15：原测试断言 GlassSegmented／matchedGeometryEffect，
         # 但该分段控件已随「模式不让用户改」的 2026-12-12 用户令整块移除，
         # 断言指向死代码。保留仍有效的动画体系契约。
-        # 2026-12-06 用户令：界面动画统一 0.9× 播放（时长 ÷ 0.9），曲线与关键帧不变。
+        # 2026-12-25 用户令：动画提速到 1.8×（时长减半），曲线、关键帧与渐变动效不变。
         self.assertIn("enum Motion", self.text)
-        self.assertIn("static let speed: Double = 0.9", self.text)
+        self.assertIn("static let speed: Double = 1.8", self.text)
         self.assertIn("base / speed", self.text)
         self.assertIn("Motion.smooth(0.22)", self.text)
         # 2026-12-13 审查 F-C15：该曲线只被已删除的 GlassSegmented 使用。

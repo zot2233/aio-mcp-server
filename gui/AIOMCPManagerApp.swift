@@ -210,6 +210,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 2026-12-10：开机自启。SMAppService 主应用登录项，系统设置→通用→登录项可关。
     /// 结果写探针日志 ~/Library/Logs/AIOMCPManager.log，无界面也能排障。
     private func registerLoginItem() {
+        // 自动化核对钩子：AIO_SKIP_LOGIN_ITEM=1 跳过开机自启注册（隔离副本验收用，
+        // 避免临时 bundle id 在系统里新增登录项；默认不设时行为不变）。
+        if ProcessInfo.processInfo.environment["AIO_SKIP_LOGIN_ITEM"] == "1" { return }
         let service = SMAppService.mainApp
         let statusText: String
         switch service.status {
