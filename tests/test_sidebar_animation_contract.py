@@ -186,7 +186,9 @@ class SidebarContractTests(unittest.TestCase):
         self.assertIn('.font(.system(size: 12, weight: .medium, design: .monospaced))', self.text)
 
     def test_tool_description_has_no_arrow_placeholder(self):
-        self.assertIn("// 描述固定在第二行并占满整行", self.text)
+        # 2026-12-25：工具行改为「左列工具名+描述 / 右列并发控件+开关」整行居中布局，
+        # 描述仍在第一行下方独立成行（左列），原注释字面随之更新；无箭头占位的契约不变。
+        self.assertIn("// 描述固定在第二行（左列）", self.text)
         self.assertNotIn("Image(systemName: expandedToolDescriptions.contains(t.name)", self.text)
 
     def test_unidentified_clients_use_app_intent_icon(self):

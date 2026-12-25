@@ -1667,9 +1667,9 @@ struct ContentView: View {
     @State private var deleteNotice: String = ""
     /// 2026-12-25：删除失败走醒目 alert（不再只留 4 秒灰字），原因保留到用户关闭。
     @State private var deleteError: String?
-    /// 2026-12-25：删除动画用（Notes 同款过渡）——RPC 确认删除成功后先把该行移出视图触发过渡，
-    /// refresh 由服务端真值回填后立即清空本集；不用于掩盖未删成功的条目。
-    @State private var removedNames: Set<String> = []
+    /// 2026-12-25：删除动画用（Notes 同款过渡）——RPC 确认删除成功后，把下一次 admin/status
+    /// 真值回填放进 spring 事务应用，让列表按服务端真值移除该行并触发过渡；不做本地隐藏。
+    @State private var animateStatusOnce = false
     /// 2026-12-12 用户令：行偏移做成连续量，拖动过程中实时跟随，松手按速度吸附。
     @State private var rowOffsets: [String: CGFloat] = [:]
     /// 2026-12-12 用户令：妙控鼠标/触控板横向滑动适配。
@@ -2648,7 +2648,6 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
 
     /// 置顶项在前（按置顶顺序），其余按显示名升序。
     private func sortedUpstreams(_ all: [UpstreamInfo]) -> [UpstreamInfo] {
-        let all = all.filter { !removedNames.contains($0.name) }
         let pins = pinnedNames
         let head = pins.compactMap { n in all.first { $0.name == n } }
         let rest = all.filter { !pins.contains($0.name) }
@@ -2692,14 +2691,12 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             deleteNotice = T("delete.done", up.displayLabel, backup)
             // 2026-12-25 用户令：删除动画采用 Notes 同款——先收起滑动位，再让行左滑淡出、
             // 其余行用与置顶相同的 spring 收拢（与面板既有侧栏动画同一 Motion 口径）。
+            // RPC 已确认服务端移除成功；refresh 回填服务端真值时按 spring 事务应用
+            //（列表仍完全由服务端真值驱动，不做本地隐藏）。
             rowOffsets[up.name] = 0
             swipedRow = nil
-            withAnimation(Motion.spring(duration: 0.34, bounce: 0.16)) {
-                _ = removedNames.insert(up.name)
-            }
-            // RPC 已确认服务端移除成功；refresh 回填服务端真值后清掉本地动画隐藏集，
-            // 列表自此完全由服务端真值驱动（不保留本地隐藏）。
-            refresh { removedNames.removeAll() }
+            animateStatusOnce = true
+            refresh()
         }
     }
 
@@ -2957,7 +2954,15 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                     // sortedKeys 保证同内容同字节；内容不变就不触发视图重算。
                     guard data != self.lastStatusData else { return }
                     self.lastStatusData = data
-                    self.status = decoded
+                    if self.animateStatusOnce {
+                        // 删除成功后首次真值回填：在 spring 事务里应用，触发行左滑淡出 + 余行收拢。
+                        self.animateStatusOnce = false
+                        withAnimation(Motion.spring(duration: 0.34, bounce: 0.16)) {
+                            self.status = decoded
+                        }
+                    } else {
+                        self.status = decoded
+                    }
                 }
             }
         }
