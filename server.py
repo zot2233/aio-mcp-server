@@ -140,6 +140,232 @@ def _scrub_inherited_env():
         os.environ.update(cleaned)
 
 
+# 2026-12-25：GitHub 访问统一走本机代理（用户 2026-12-18「GitHub全部代理」）。
+# 只对 GitHub 目标生效：gh_run 等显式声明 github_proxy 的 process 工具、git_run 访问
+# GitHub 远端时、以及 env 显式指向该代理的上游（如 github）。其余上游/进程工具不受影响；
+# 不修改系统代理开关，也不把代理变量写进中枢自身的 os.environ。
+GITHUB_PROXY_URL = "http://127.0.0.1:7897"
+_PROXY_ENV_KEYS = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
+                   "https_proxy", "http_proxy", "all_proxy")
+_GITHUB_PROXY_SUFFIXES = ("github.com", "githubusercontent.com", "githubassets.com")
+_GITHUB_HOST_RE = re.compile(
+    r"(?:^|[/@:.])(?:[a-z0-9-]+\.)*github(?:usercontent)?\.com(?::\d+)?(?:[/:]|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_github_host(value):
+    return bool(_GITHUB_HOST_RE.search(str(value or "").strip()))
+
+
+def _is_github_no_proxy_entry(entry):
+    e = str(entry or "").strip().lower()
+    if not e:
+        return False
+    if e == "*":
+        return True
+    if "://" in e:
+        e = e.split("://", 1)[1]
+    e = e.split("/", 1)[0]
+    if e.startswith("["):
+        host = e.split("]", 1)[0].lstrip("[")
+    else:
+        host = e.split(":", 1)[0]
+    host = host.lstrip("*.").lstrip(".")
+    return any(host == suf or host.endswith("." + suf)
+               for suf in _GITHUB_PROXY_SUFFIXES)
+
+
+def _normalize_github_no_proxy(env):
+    """从 NO_PROXY/no_proxy 里摘掉 GitHub 域名与通配 '*'，避免代理被绕过。"""
+    for key in ("NO_PROXY", "no_proxy"):
+        raw = env.get(key)
+        if not raw:
+            continue
+        parts = [p for p in re.split(r"[\s,]+", str(raw).strip()) if p]
+        kept = [p for p in parts if not _is_github_no_proxy_entry(p)]
+        if len(kept) == len(parts):
+            continue
+        if kept:
+            env[key] = ",".join(kept)
+        else:
+            env.pop(key, None)
+    return env
+
+
+def _apply_github_proxy(env, proxy_url=None):
+    """给单个子进程 env 注入 GitHub 代理变量（只改传入的副本）。"""
+    proxy = proxy_url or GITHUB_PROXY_URL
+    for key in _PROXY_ENV_KEYS:
+        env[key] = proxy
+    return _normalize_github_no_proxy(env)
+
+
+_GIT_NETWORK_SUBCOMMANDS = ("clone", "fetch", "pull", "push", "ls-remote",
+                            "submodule", "remote")
+_GIT_GLOBAL_OPTS_WITH_VALUE = ("-C", "-c", "--git-dir", "--work-tree",
+                               "--namespace", "--config-env", "--super-prefix")
+_GIT_VALUE_OPTS = ("--depth", "--filter", "--shallow-since", "--shallow-exclude",
+                   "--jobs", "-j", "--upload-pack", "--receive-pack", "--exec",
+                   "--repo", "--server-option", "-o", "--push-option")
+
+
+def _git_env_clean():
+    return _strip_secret_env(os.environ.copy())
+
+
+def _git_remote_urls(repo, remote=None):
+    """本地读 git 远端 URL（不联网）；失败返回 []。"""
+    exe = shutil.which("git") or "/usr/bin/git"
+    if remote:
+        cmd = [exe, "-C", repo, "remote", "get-url", remote]
+    else:
+        cmd = [exe, "-C", repo, "remote", "-v"]
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=2,
+                            env=_git_env_clean())
+    except Exception:
+        return []
+    if cp.returncode != 0:
+        return []
+    if remote:
+        url = cp.stdout.strip()
+        return [url] if url else []
+    urls = []
+    for line in cp.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            urls.append(parts[1])
+    return urls
+
+
+def _git_default_remote(repo):
+    exe = shutil.which("git") or "/usr/bin/git"
+    try:
+        cp = subprocess.run([exe, "-C", repo, "symbolic-ref", "--short", "HEAD"],
+                            capture_output=True, text=True, timeout=2,
+                            env=_git_env_clean())
+        branch = cp.stdout.strip() if cp.returncode == 0 else ""
+        if branch:
+            cp2 = subprocess.run([exe, "-C", repo, "config", "--get",
+                                  f"branch.{branch}.remote"],
+                                 capture_output=True, text=True, timeout=2,
+                                 env=_git_env_clean())
+            name = cp2.stdout.strip() if cp2.returncode == 0 else ""
+            if name and name != ".":
+                return name
+    except Exception:
+        pass
+    return "origin"
+
+
+def _git_args_target_github(args, cwd=None):
+    """判断 git_run 的 argv 是否会访问 GitHub 远端（只看网络类子命令）。"""
+    tokens = [str(x) for x in (args or [])]
+    if not tokens:
+        return False
+    repo = cwd or HOME
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t in _GIT_GLOBAL_OPTS_WITH_VALUE:
+            if t in ("-C", "--git-dir", "--work-tree") and i + 1 < len(tokens):
+                val = expand(tokens[i + 1])
+                if t == "-C":
+                    repo = val if os.path.isabs(val) else os.path.join(repo, val)
+            i += 2
+            continue
+        if t.startswith("--git-dir=") or t.startswith("--work-tree="):
+            i += 1
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        break
+    if i >= len(tokens):
+        return False
+    sub = tokens[i]
+    rest = tokens[i + 1:]
+    if sub not in _GIT_NETWORK_SUBCOMMANDS:
+        return False
+    if sub == "clone":
+        return any(_is_github_host(t) for t in rest)
+    if sub == "remote":
+        if not rest or rest[0] not in ("update", "prune"):
+            return False
+        return any(_is_github_host(u) for u in _git_remote_urls(repo))
+    if sub == "submodule":
+        if not rest or rest[0] != "update":
+            return False
+        urls = []
+        try:
+            with open(os.path.join(repo, ".gitmodules"), encoding="utf-8") as f:
+                urls = re.findall(r"^\s*url\s*=\s*(.+?)\s*$", f.read(), re.MULTILINE)
+        except OSError:
+            pass
+        return (any(_is_github_host(u) for u in urls)
+                or any(_is_github_host(t) for t in rest))
+    if any(_is_github_host(t) for t in rest):
+        return True
+    if any(t in ("--all", "--multiple") for t in rest):
+        return any(_is_github_host(u) for u in _git_remote_urls(repo))
+    candidates = []
+    skip_next = False
+    for t in rest:
+        if skip_next:
+            skip_next = False
+            continue
+        if t in _GIT_VALUE_OPTS:
+            skip_next = True
+            continue
+        if t.startswith("-"):
+            continue
+        candidates.append(t)
+    if sub in ("fetch", "pull", "push", "ls-remote"):
+        for cand in candidates:
+            if _is_github_host(cand):
+                return True
+            urls = _git_remote_urls(repo, cand)
+            if urls:
+                return any(_is_github_host(u) for u in urls)
+        default_remote = _git_default_remote(repo) if sub in ("fetch", "pull", "push") else None
+        urls = _git_remote_urls(repo, default_remote) if default_remote else _git_remote_urls(repo)
+        return any(_is_github_host(u) for u in urls)
+    return False
+
+
+def _process_args_list(args):
+    if isinstance(args, dict):
+        args = args.get("args")
+    if args is None:
+        return []
+    if isinstance(args, str):
+        try:
+            return shlex.split(args)
+        except ValueError:
+            return [args]
+    if isinstance(args, (list, tuple)):
+        return [str(x) for x in args]
+    return []
+
+
+def _spec_uses_github_proxy(spec, args=None):
+    if not isinstance(spec, dict):
+        return False
+    flag = spec.get("github_proxy")
+    if flag is False:
+        return False
+    if flag is True:
+        return True
+    sid = str(spec.get("id") or "")
+    exe = os.path.basename(expand(str(spec.get("executablePath") or "")))
+    if sid == "gh_run" or exe == "gh":
+        return True
+    if sid == "git_run" or exe == "git":
+        return _git_args_target_github(_process_args_list(args))
+    return False
+
+
 def secretcli_get(name, timeout=10):
     """调用点运行时从 secretcli 取单个密钥；失败返回 None。
 
@@ -1452,11 +1678,18 @@ class Upstream:
                 path = q + ":" + path
         env["PATH"] = path
         env.setdefault("PYTHONUNBUFFERED", "1")
+        applied_github_proxy = False
         for k, v in self.env_spec.items():
             if isinstance(v, str) and v.startswith("${") and v.endswith("}"):
                 v = os.environ.get(v[2:-1], "")
             if v:
                 env[k] = v
+                if k in _PROXY_ENV_KEYS and v == GITHUB_PROXY_URL:
+                    applied_github_proxy = True
+        if self.spec.get("github_proxy") is True:
+            _apply_github_proxy(env)
+        elif applied_github_proxy:
+            _normalize_github_no_proxy(env)
         token_env = (self.spec.get("oauth") or {}).get("token_env")
         if token_env and self.token_provider:
             env[token_env] = self.token_provider()
@@ -2609,7 +2842,7 @@ class AioServer:
                     stdin=(stdin_file if stdin_file is not None
                            else subprocess.DEVNULL),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    cwd=HOME, env=self._env_for_process_spec(spec), start_new_session=True)
+                    cwd=HOME, env=self._env_for_process_spec(spec, args), start_new_session=True)
             finally:
                 if stdin_file is not None:
                     try:
@@ -2690,9 +2923,11 @@ class AioServer:
                     redact_all=_is_plaintext_secret_read(job.tool, job.params)))
             self.logger.emit("process_done", **info)
 
-    def _env_for_process_spec(self, spec):
+    def _env_for_process_spec(self, spec, args=None):
         """process 工具子进程最终环境：脱敏基础环境＋manifest 显式声明的调用点密钥。"""
         env = self._env_for_process()
+        if _spec_uses_github_proxy(spec, args):
+            _apply_github_proxy(env)
         secret_env = spec.get("secret_env") if isinstance(spec, dict) else None
         if isinstance(secret_env, dict):
             for env_key, secret_name in secret_env.items():
