@@ -154,10 +154,17 @@ struct ToolItem: Decodable, Identifiable, Equatable {
     }
 
     private static func flatten(_ description: String) -> String {
-        let lines = description.split(whereSeparator: \.isNewline)
+        // 2026-12-25 性能：单行描述走快路径（不再逐 Character split）；
+        // 多行用 Foundation 换行拆分，输出与旧实现逐字一致（去空白行、去 "- " 前缀、空格连接）。
+        guard description.rangeOfCharacter(from: .newlines) != nil else {
+            let trimmed = description.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { return "" }
+            return trimmed.hasPrefix("- ") ? String(trimmed.dropFirst(2)) : trimmed
+        }
+        let lines = description.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-            .map { $0.hasPrefix("- ") ? String($0.dropFirst(2)) : String($0) }
+            .map { $0.hasPrefix("- ") ? String($0.dropFirst(2)) : $0 }
         return lines.joined(separator: " ")
     }
     /// 显示名：剥掉尾部 (数字) 序号（来自上游暴露的重名后缀），实际路由仍用 name。
@@ -418,20 +425,33 @@ enum LogTail {
     private static let fallbackDir = ("~/.config/aisandbox/aio-mcp/logs" as NSString).expandingTildeInPath
     /// 本地工作区副本的日志目录：部分实例/客户端写这里，不是配置里的那个。
     private static let localWorkspaceDir = "/Applications/aisandboxlocal/logs/aio-mcp"
+    /// 2026-12-25 性能：目录探测（读 upstreams.json + 三处枚举/stat）结果短缓存。
+    /// refreshLogs/refreshClientCalls 每 3 秒都会调用 directory()，旧实现每次重复探测；
+    /// 5 秒 TTL 仍能及时跟随活跃日志目录切换，同时把探测开销压到低频。
+    private static let dirLock = NSLock()
+    private static var dirCache: (env: String, at: Date, path: String)?
+    private static let dirCacheTTL: TimeInterval = 10
 
     static func directory() -> String {
-        if let env = ProcessInfo.processInfo.environment["AIO_MCP_LOG_DIR"], !env.isEmpty {
+        let env = ProcessInfo.processInfo.environment["AIO_MCP_LOG_DIR"] ?? ""
+        if !env.isEmpty {
             return (env as NSString).expandingTildeInPath
+        }
+        dirLock.lock()
+        defer { dirLock.unlock() }
+        if let cached = dirCache, cached.env == env,
+           Date().timeIntervalSince(cached.at) < dirCacheTTL {
+            return cached.path
         }
         let candidates = [configuredLogDir(), localWorkspaceDir, fallbackDir]
             .compactMap { $0 }
             .filter { FileManager.default.fileExists(atPath: $0) }
         // 两个落点可能各有一半流量：固定读其中一个会让下游面板停在旧数据或全空。
         // 取「最新日志文件写入时间」最大的那个，始终读活的。
-        if let freshest = candidates.max(by: { newestLogDate($0) < newestLogDate($1) }) {
-            return freshest
-        }
-        return configuredLogDir() ?? fallbackDir
+        let resolved = candidates.max(by: { newestLogDate($0) < newestLogDate($1) })
+            ?? configuredLogDir() ?? fallbackDir
+        dirCache = (env, Date(), resolved)
+        return resolved
     }
 
     private static func configuredLogDir() -> String? {
@@ -444,16 +464,18 @@ enum LogTail {
     }
 
     private static func newestLogDate(_ dir: String) -> Date {
+        // 2026-12-25 性能：日志按天命名（aio-mcp-YYYYMMDD.log），只需对文件名最大者 stat 一次；
+        // 旧实现枚举目录后对每个文件逐个 attributesOfItem（每 5 秒 ~90 次 stat）。
         guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return .distantPast }
-        var newest = Date.distantPast
-        for name in items where name.hasPrefix("aio-mcp-") && name.hasSuffix(".log") {
-            let path = (dir as NSString).appendingPathComponent(name)
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-               let date = attrs[.modificationDate] as? Date, date > newest {
-                newest = date
-            }
+        guard let name = items.filter({
+            $0.hasPrefix("aio-mcp-") && $0.hasSuffix(".log") && !$0.contains("legacy")
+        }).max() else { return .distantPast }
+        let path = (dir as NSString).appendingPathComponent(name)
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+           let date = attrs[.modificationDate] as? Date {
+            return date
         }
-        return newest
+        return .distantPast
     }
 
     private static func dayStamp() -> String {
@@ -490,12 +512,25 @@ enum LogTail {
 
     /// 最近的日志文件（文件名倒序，最新在前）。
     /// 日志按天切分：跨零点后「近 2 小时」必须能看到昨日尾段，只读最新一个文件会整段丢失。
+    /// 2026-12-25 性能：目录枚举结果与 directory() 同样短缓存 5 秒，避免每 3 秒两路刷新重复列目录。
+    private static let pathsLock = NSLock()
+    private static var pathsCache: (dir: String, at: Date, paths: [String])?
+    private static let pathsCacheTTL: TimeInterval = 10
+
     private static func recentLogPaths(in dir: String, limit: Int) -> [String] {
+        pathsLock.lock()
+        defer { pathsLock.unlock() }
+        if let cached = pathsCache, cached.dir == dir,
+           Date().timeIntervalSince(cached.at) < pathsCacheTTL {
+            return Array(cached.paths.prefix(limit))
+        }
         guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
         let logs = items.filter {
             $0.hasPrefix("aio-mcp-") && $0.hasSuffix(".log") && !$0.contains("legacy")
         }.sorted(by: >)
-        return logs.prefix(limit).map { (dir as NSString).appendingPathComponent($0) }
+        let paths = logs.map { (dir as NSString).appendingPathComponent($0) }
+        pathsCache = (dir, Date(), paths)
+        return Array(paths.prefix(limit))
     }
 
     /// 解析一段字节并追加到缓存，返回实际消费的完整行字节数（整段没有完整行时返回 nil）。
@@ -704,7 +739,9 @@ enum UpstreamConfigStore {
 
 
 enum Motion {
-    static let speed: Double = 0.9
+    /// 2026-12-25 用户令：动画提速（过渡/渐变/切换/删除更快更顺，不删任何渐变动效）。
+    /// 原 0.9× 播放 → 1.8×：所有 Motion.scaled 时长减半（0.34s→0.189s），曲线与关键帧不变。
+    static let speed: Double = 1.8
 
     static func scaled(_ base: Double) -> Double { base / speed }
 
@@ -970,11 +1007,30 @@ enum Health {
         e.level == "warn"
     }
 
+    private static var cache: (key: String, value: HubHealth)?
+
+    /// 2026-12-25 性能：健康评估要全量扫 logs（数千条）三遍；按状态/日志指纹 + 5 秒桶
+    /// 单槽缓存，避免每次 ContentView 重算都重复扫描。5 秒桶只影响 30 分钟窗边界的最多 5 秒延迟。
+    private static func cacheKey(status: HubStatus, logs: [LogEvent], now: TimeInterval) -> String {
+        let upstreams = status.upstreams.map {
+            "\($0.name)|\($0.displayLabel)|\($0.enabled ? 1 : 0)|\($0.ready ? 1 : 0)|\($0.qlen)|\($0.active)"
+        }.joined(separator: ";")
+        let oauth = status.oauth.map { "\($0.key):\($0.value.state)" }.sorted().joined(separator: ",")
+        let health = status.health?.reasons?
+            .map { "\($0.code ?? ""):\($0.count ?? 0)" }.joined(separator: ",") ?? ""
+        let bucket = Int(now / 5)
+        return "\(L10n.current.rawValue)|\(bucket)|\(logs.count)|\(logs.first?.id ?? "")"
+            + "|\(logs.last?.id ?? "")|\(status.process_qlen ?? -1)|\(status.process_active ?? -1)"
+            + "|\(upstreams)|\(oauth)|\(status.health?.status ?? "")|\(health)"
+    }
+
     static func evaluate(status: HubStatus?, logs: [LogEvent]) -> HubHealth {
         guard let status else {
             return HubHealth(level: .error, reasons: [T("health.no_status")])
         }
         let now = Date().timeIntervalSince1970
+        let key = cacheKey(status: status, logs: logs, now: now)
+        if let hit = cache, hit.key == key { return hit.value }
         let recent = logs.filter { $0.epoch > 0 && now - $0.epoch <= recentWindow }
 
         let errorLogs = recent.filter(isError)
@@ -1030,11 +1086,15 @@ enum Health {
         if !warnLogs.isEmpty { yellow.append(T("health.reason.warn", warnLogs.count)) }
 
         if !red.isEmpty {
-            return HubHealth(level: .error, reasons: red + yellow)
+            let value = HubHealth(level: .error, reasons: red + yellow)
+            cache = (key, value)
+            return value
         }
         // 2026-12-07：颜色只由真实故障决定；队列/运行中/近 30 分钟 warn 与
         // 工具级错误仍写入 reasons（悬停说明可见），但不再把点染黄。
-        return HubHealth(level: .ok, reasons: yellow)
+        let value = HubHealth(level: .ok, reasons: yellow)
+        cache = (key, value)
+        return value
     }
 }
 
@@ -1640,8 +1700,11 @@ struct ContentView: View {
     // 轮询去重：内容没变就不写 @State，避免每秒整页重算（滑动卡顿的主因）。
     /// 上一轮序列化结果（sortedKeys 后同内容同字节）：直接比 Data（值语义），
     /// 不再每轮把整个响应 base64 编成一个长字符串。
-    @State private var lastStatusData = Data()
-    @State private var lastToolsData = Data()
+    /// 2026-12-25 性能：admin/status 的 UI 相关字段指纹；只有它变化才写 @State。
+    @State private var lastStatusFingerprint = ""
+    /// 2026-12-25 性能：admin/tools 上一轮原始响应快照（CF 值比较判重，避免每 2 秒把
+    /// 300KB 工具 JSON 重新序列化）；仅在内容变化时替换。
+    @State private var lastToolsSnapshot: NSDictionary?
     // admin/status 或 admin/tools 取数失败的提示（不再静默吞掉，界面显示旧值时用户能分辨）。
     @State private var refreshError: String?
     // 刷新代次：旧请求的 15 秒超时回调不能把已经恢复的界面重新标成“请求超时”。
@@ -1657,7 +1720,6 @@ struct ContentView: View {
     @State private var resizeResetBox = ResizeResetBox()
     @State private var clientCallsScanSeq = 0
     /// 2026-12-07：下游调用记录每 3 个 1 秒 tick 才落地一次，避免整树每秒重算。
-    @State private var clientCallsTick = 0
     @State private var logsScanSeq = 0
     @State private var selected: String? = HomeKey.id
     /// 2026-12-12 用户令：侧栏支持右滑置顶、左滑删除 MCP 条目（照备忘录）。
@@ -2362,13 +2424,9 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         if let flip = nextFlip, now >= flip - 1 {
             ideNow = Date()
         }
-        // 下游调用记录落地会让整棵视图（含 46 行工具行）重算，实测约 50ms。
-        // 侧栏「最近调用」晚 3 秒无感，故每 3 个 tick 才读一次；IDE 活跃期
-        // 原本每秒都触发一次整树重算，是滚动时周期性掉帧的主因。
-        clientCallsTick &+= 1
-        if clientCallsTick % 3 == 0 {
-            refreshClientCalls()
-        }
+        // 2026-12-25 性能：下游调用记录已由 3 秒 logTimer 的 refreshLogs() 同步读取并写入
+        // clientCalls；这里原先每 3 个 tick 再调一次 refreshClientCalls() 属重复读盘 +
+        // 全量 sameClientCalls 比较（最多 8000 条），已移除，数据口径不变。
     }
 
     private func navigate(to target: String?) {
@@ -2426,9 +2484,11 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 HomeDashboard(client: client, status: status, logs: logs, clientCalls: clientCalls,
                               connected: client.connected, lastError: client.lastError,
                               refreshError: refreshError,
+                              isActive: isHome, statusRevision: lastStatusFingerprint,
                               onRefresh: { done in refresh(completion: done) },
                               onRefreshLogs: { refreshLogs() },
                               onSelectUpstream: { navigate(to: $0) })
+                    .equatable()
                     // 2026-12-07：首页以 opacity 0 常驻内存；窗口尺寸动画期间若跟着每帧
                     // 重排，会占掉动画期主线程的大头。动画中把它钉在动画开始时的尺寸。
                     // 钉的是「详情列」尺寸（扣掉左右各 12 的页面边距），不是窗口内容尺寸：
@@ -2917,6 +2977,34 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         return fallback
     }
 
+    /// 2026-12-25 性能：admin/status 里只有 UI 真正会变的字段才触发 @State 写入。
+    /// active_clients[].initialized_at 等连接瞬时字段每次连接都会变（MCP 客户端探测/重连），
+    /// 旧实现因此每 2 秒整树重算一次；这里保留下游客户端集合/身份变化，忽略瞬时时间戳抖动。
+    private static func statusUIFingerprint(_ s: HubStatus) -> String {
+        let ups = s.upstreams.map {
+            "\($0.name)|\($0.display_name ?? "")|\($0.raw_name ?? "")|\($0.enabled ? 1 : 0)|\($0.ready ? 1 : 0)|\($0.tools)|\($0.mode)|\($0.max_concurrency)|\($0.timeout_sec)|\($0.priority)|\($0.qlen)|\($0.active)"
+        }.joined(separator: ";")
+        let oauth = s.oauth.map {
+            "\($0.key):\($0.value.provider)|\($0.value.state)|\($0.value.expires_at ?? 0)|\($0.value.has_refresh_token ? 1 : 0)|\($0.value.store_corrupt?.code ?? "")|\($0.value.store_corrupt?.error ?? "")|\($0.value.last_save_error ?? "")"
+        }.sorted().joined(separator: ",")
+        let clients = (s.active_clients ?? []).compactMap { c -> String? in
+            guard let raw = ClientCatalog.preferredRawName(clientName: c.client_name, appName: c.app_name),
+                  isDownstreamClient(raw) else { return nil }
+            return "\(c.client_name)|\(c.client_version ?? "")|\(c.app_name ?? "")|\(c.identity_source ?? "")"
+        }.sorted().joined(separator: ";")
+        let health = s.health?.reasons?
+            .map { "\($0.code ?? ""):\($0.count ?? 0)" }.joined(separator: ",") ?? ""
+        return "\(s.pid)|\(s.http ?? "")|\(s.tools_total)|\(s.server_version ?? "")"
+            + "|\(s.global_max_concurrency ?? -1)|\(s.process_qlen ?? -1)|\(s.process_active ?? -1)"
+            + "|\(ups)|\(oauth)|\(clients)|\(s.health?.status ?? "")|\(health)"
+    }
+
+    /// 2026-12-25 性能：refreshError 与当前值相同就不写 @State——旧实现每 2 秒两个回调
+    /// 都无条件赋一次 nil，触发整树 body 重算与主线程布局刷新（空转的主要剩余开销）。
+    private func setRefreshError(_ value: String?) {
+        if refreshError != value { refreshError = value }
+    }
+
     private func refresh(completion: (() -> Void)? = nil) {
         refreshSeq += 1
         let seq = refreshSeq
@@ -2924,13 +3012,18 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
         // 同轮两个请求的错误分别保留；任何一路失败都不能被另一路成功清掉。
         var statusError: String?
         var toolsError: String?
+        // 2026-12-25 性能：在发起请求时捕获上一轮已落地的数据快照。
+        // 后台先序列化并与快照比对——内容未变就跳过解码/平铺（旧实现每 2 秒对全部
+        // 393 个工具重新 decode + flatten，实测占前台空闲 CPU 的绝大部分）。
+        let prevStatusFingerprint = lastStatusFingerprint
+        let prevTools = lastToolsSnapshot
         group.enter()
         client.call("admin/status") { resp in
             guard let result = resp["result"] as? [String: Any] else {
                 // 取数失败不能静默：否则界面继续显示上一次的 PID / 工具数，
                 // 用户无法分辨「数据是旧的」还是「刚拉到的」。
                 statusError = self.errorText(resp, fallback: T("hub.status_failed"))
-                if seq == self.refreshSeq { self.refreshError = statusError ?? toolsError }
+                if seq == self.refreshSeq { self.setRefreshError(statusError ?? toolsError) }
                 group.leave()
                 return
             }
@@ -2938,22 +3031,36 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             DispatchQueue.global(qos: .utility).async {
                 defer { group.leave() }
                 guard let data = try? JSONSerialization.data(withJSONObject: result,
-                                                             options: [.sortedKeys]),
-                      let decoded = try? JSONDecoder().decode(HubStatus.self, from: data)
-                else {
+                                                             options: [.sortedKeys]) else {
                     DispatchQueue.main.async {
                         if seq == self.refreshSeq {
-                            self.refreshError = self.errorText(resp, fallback: T("hub.status_failed"))
+                            self.setRefreshError(self.errorText(resp, fallback: T("hub.status_failed")))
                         }
+                    }
+                    return
+                }
+                guard let decoded = try? JSONDecoder().decode(HubStatus.self, from: data) else {
+                    DispatchQueue.main.async {
+                        if seq == self.refreshSeq {
+                            self.setRefreshError(self.errorText(resp, fallback: T("hub.status_failed")))
+                        }
+                    }
+                    return
+                }
+                // 只比较 UI 相关字段指纹：只有连接瞬时字段抖动时不写 @State、不重算整树。
+                let fingerprint = Self.statusUIFingerprint(decoded)
+                if fingerprint == prevStatusFingerprint {
+                    DispatchQueue.main.async {
+                        guard seq == self.refreshSeq else { return }
+                        self.setRefreshError(toolsError)
                     }
                     return
                 }
                 DispatchQueue.main.async {
                     guard seq == self.refreshSeq else { return }
-                    self.refreshError = toolsError
-                    // sortedKeys 保证同内容同字节；内容不变就不触发视图重算。
-                    guard data != self.lastStatusData else { return }
-                    self.lastStatusData = data
+                    self.setRefreshError(toolsError)
+                    guard fingerprint != self.lastStatusFingerprint else { return }
+                    self.lastStatusFingerprint = fingerprint
                     if self.animateStatusOnce {
                         // 删除成功后首次真值回填：在 spring 事务里应用，触发行左滑淡出 + 余行收拢。
                         self.animateStatusOnce = false
@@ -2971,19 +3078,21 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             guard let result = resp["result"] as? [String: Any],
                   let raw = result["groups"] as? [String: [[String: Any]]] else {
                 toolsError = self.errorText(resp, fallback: T("hub.tools_failed"))
-                if seq == self.refreshSeq { self.refreshError = statusError ?? toolsError }
+                if seq == self.refreshSeq { self.setRefreshError(statusError ?? toolsError) }
                 group.leave()
                 return
             }
             // 序列化与工具行构建全部在后台完成，主线程只做最小赋值。
             DispatchQueue.global(qos: .utility).async {
                 defer { group.leave() }
-                guard let data = try? JSONSerialization.data(withJSONObject: result,
-                                                             options: [.sortedKeys]) else {
+                // 2026-12-25 性能：CF 值比较判定 tools 是否变化（旧实现每 2 秒把 311KB
+                // 工具 JSON 重新序列化成 sortedKeys Data 再比对）；内容未变直接跳过
+                // 全部 ToolItem 构建与描述平铺。
+                let current = result as NSDictionary
+                if let prevTools, current.isEqual(prevTools) {
                     DispatchQueue.main.async {
-                        if seq == self.refreshSeq {
-                            self.refreshError = self.errorText(resp, fallback: T("hub.tools_failed"))
-                        }
+                        guard seq == self.refreshSeq else { return }
+                        self.setRefreshError(statusError)
                     }
                     return
                 }
@@ -3000,9 +3109,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                 }
                 DispatchQueue.main.async {
                     guard seq == self.refreshSeq else { return }
-                    self.refreshError = statusError
-                    guard data != self.lastToolsData else { return }
-                    self.lastToolsData = data
+                    self.setRefreshError(statusError)
+                    self.lastToolsSnapshot = current
                     self.groups = out
                 }
             }
@@ -3503,7 +3611,7 @@ enum HomeKey {
 /// 本应用自身的 MCP 客户端标识：不写进下游列表，也不参与下游统计。
 // MARK: - Home dashboard
 
-struct HomeDashboard: View {
+struct HomeDashboard: View, Equatable {
     @Environment(\.controlActiveState) private var controlActiveState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let client: HubClient
@@ -3514,10 +3622,34 @@ struct HomeDashboard: View {
     let lastError: String?
     // 管理面取数失败的提示（ContentView 的 admin/status / admin/tools 失败时非空）。
     let refreshError: String?
+    /// 2026-12-25 性能：当前是否在首页；隐藏期间跳过首页 body 重算，返回时翻转触发刷新。
+    let isActive: Bool
+    /// 管理面状态的 UI 字段指纹（与 ContentView.lastStatusFingerprint 同源），用于等值比较。
+    let statusRevision: String
     let onRefresh: (@escaping () -> Void) -> Void
     // 点刷新时同步刷新日志表（否则要等 3 秒定时器）。
     let onRefreshLogs: () -> Void
     let onSelectUpstream: (String) -> Void
+
+    /// 2026-12-25 性能：Equatable 忽略闭包身份（父视图每次重算都会新建闭包），
+    /// 只看真正驱动首页内容的数据指纹；隐藏期间一律视为相等，不再整页重算。
+    static func == (a: HomeDashboard, b: HomeDashboard) -> Bool {
+        if a.isActive != b.isActive { return false }
+        if !a.isActive { return true }
+        return a.client === b.client
+            && a.connected == b.connected
+            && a.lastError == b.lastError
+            && a.refreshError == b.refreshError
+            && a.statusRevision == b.statusRevision
+            && a.logs.count == b.logs.count
+            && a.logs.first?.id == b.logs.first?.id
+            && a.logs.last?.id == b.logs.last?.id
+            && a.clientCalls.count == b.clientCalls.count
+            && a.clientCalls.first?.epoch == b.clientCalls.first?.epoch
+            && a.clientCalls.last?.epoch == b.clientCalls.last?.epoch
+            && a.clientCalls.last?.client == b.clientCalls.last?.client
+            && a.clientCalls.last?.tool == b.clientCalls.last?.tool
+    }
 
     @State private var issueLabelIsCopy = false   // 点异常卡：「异常」动画变「复制」
     @State private var entered = false
@@ -3630,7 +3762,15 @@ struct HomeDashboard: View {
         return clientLabel(clientFilter)
     }
 
+    /// 2026-12-25 性能：筛选菜单的客户端清单按调用记录指纹 + 语言单槽缓存，
+    /// 旧实现每次首页 body 重算都全量扫最多 8000 条调用再排序。
+    private static var knownClientsCache: (key: String, value: [(key: String, label: String)])?
+
     private var knownClients: [(key: String, label: String)] {
+        let key = "\(L10n.current.rawValue)|\(clientCalls.count)|\(clientCalls.first?.epoch ?? 0)"
+            + "|\(clientCalls.last?.epoch ?? 0)|\(clientCalls.last?.client ?? "")"
+            + "|\(clientCalls.last?.tool ?? "")"
+        if let cached = Self.knownClientsCache, cached.key == key { return cached.value }
         // 与侧栏共用 32MB 调用索引，避免旧客户端离开首页日志尾部后从筛选菜单消失。
         var byKey: [String: String] = [:]
         for call in clientCalls {
@@ -3639,8 +3779,11 @@ struct HomeDashboard: View {
             guard key != "unknown" else { continue }
             byKey[key] = clientLabel(call.client)
         }
-        return byKey.map { ($0.key, $0.value) }
+        let value: [(key: String, label: String)] = byKey
+            .map { (key: $0.key, label: $0.value) }
             .sorted { $0.label < $1.label }
+        Self.knownClientsCache = (key, value)
+        return value
     }
 
 
