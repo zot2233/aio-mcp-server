@@ -157,8 +157,9 @@ class SidebarContractTests(unittest.TestCase):
         # 但该分段控件已随「模式不让用户改」的 2026-12-12 用户令整块移除，
         # 断言指向死代码。保留仍有效的动画体系契约。
         # 2026-12-25 用户令：动画提速到 1.8×（时长减半），曲线、关键帧与渐变动效不变。
+        # 2026-12-26 19:00 用户反馈切换 MCP 太快：降为 1.8× 的 80% → 1.44×。
         self.assertIn("enum Motion", self.text)
-        self.assertIn("static let speed: Double = 1.8", self.text)
+        self.assertIn("static let speed: Double = 1.44", self.text)
         self.assertIn("base / speed", self.text)
         self.assertIn("Motion.smooth(0.22)", self.text)
         # 2026-12-13 审查 F-C15：该曲线只被已删除的 GlassSegmented 使用。

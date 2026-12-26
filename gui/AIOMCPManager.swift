@@ -741,7 +741,9 @@ enum UpstreamConfigStore {
 enum Motion {
     /// 2026-12-25 用户令：动画提速（过渡/渐变/切换/删除更快更顺，不删任何渐变动效）。
     /// 原 0.9× 播放 → 1.8×：所有 Motion.scaled 时长减半（0.34s→0.189s），曲线与关键帧不变。
-    static let speed: Double = 1.8
+    /// 2026-12-26 19:00 用户反馈切换 MCP 动画太快：降为当前 1.8× 的 80%（1.8×0.8=1.44×，相对 0.9× 基线仍 1.6×）。
+    /// Motion.scaled 时长 = base/1.44（0.34s→0.236s，较 1.8× 时 +25% 时长），曲线与关键帧不变。
+    static let speed: Double = 1.44
 
     static func scaled(_ base: Double) -> Double { base / speed }
 
