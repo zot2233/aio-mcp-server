@@ -2,7 +2,7 @@
 
 **One MCP server for all your MCP servers — local-first, 131 tools, native SwiftUI manager.**
 
-AIO MCP is a local-first MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one Unix-socket endpoint, merges their tools (131 with this repo's default upstream set), and exposes them to Claude, Cursor, Trae, Qoder, WorkBuddy and any other MCP client. Unlike cloud MCP gateways or Go-based all-in-one servers, AIO MCP keeps credentials on-device (macOS Keychain), applies per-upstream queue policies and mutex groups, and ships a native SwiftUI MCP manager with liquid-glass UI, OAuth 2.1 + PKCE, structured JSONL logs, and live tool inventory — all in one place.
+AIO MCP is a local-first MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one Unix-socket endpoint, merges their tools (131 with this repo's default upstream set), and exposes them to Cursor, Trae, Qoder, WorkBuddy and other permitted MCP clients. Unlike cloud MCP gateways or Go-based all-in-one servers, AIO MCP keeps credentials on-device (macOS Keychain), applies per-upstream queue policies and mutex groups, and ships a native SwiftUI MCP manager with liquid-glass UI, OAuth 2.1 + PKCE, structured JSONL logs, and live tool inventory — all in one place.
 
 ## Demo
 
@@ -233,4 +233,4 @@ No credential is ever stored in these files: `upstreams.json` only carries refs 
 
 ## License
 
-MIT-NC (MIT Non-Commercial): non-commercial use only; commercial use requires prior written permission. See [LICENSE](LICENSE).
+MIT-NC (MIT Non-Commercial) with an additional No Claude restriction: non-commercial use only; commercial use requires prior written permission. The Software may not be used with Anthropic Claude, Claude Code, Claude models or related services, and Claude may not be used to run, develop, modify or distribute the Software. This is a modified MIT-style license with additional restrictions; it is not an SPDX-listed or OSI-approved license. See [LICENSE](LICENSE).

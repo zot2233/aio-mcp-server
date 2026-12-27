@@ -1,5 +1,5 @@
-MIT Non-Commercial License (MIT-NC)
-(A modified MIT-style license with a non-commercial restriction; not OSI-approved)
+MIT Non-Commercial License (MIT-NC) with No Claude Restriction
+(A modified MIT-style license with non-commercial and No-Claude restrictions; not an SPDX-listed or OSI-approved license)
 
 Copyright (c) 2026 AIO MCP contributors
 
@@ -10,13 +10,13 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
-1. Non-Commercial Restriction. Notwithstanding the permission granted above,
-   the Software may be used, copied, modified, merged, published, distributed,
-   and sublicensed only for Non-Commercial Purposes. Any Commercial Purpose is
-   prohibited. Without limiting the foregoing, you may not sell, rent, or
-   commercially license or distribute the Software or any derivative work.
-   Any sublicense must be granted under the terms of this License. To the
-   extent of any conflict, this Section 1 controls.
+1. Non-Commercial Restriction. Notwithstanding any other provision of this
+   License, the Software may be used, copied, modified, merged, published,
+   distributed, and sublicensed only for Non-Commercial Purposes. Any
+   Commercial Purpose is prohibited. Without limiting the foregoing, you may
+   not sell, rent, or commercially license or distribute the Software or any
+   derivative work. Any sublicense must be granted under the terms of this
+   License. To the extent of any conflict, this Section 1 controls.
 
    For purposes of this License:
    (a) "Commercial Purpose" means (i) any use by or on behalf of a for-profit
@@ -33,9 +33,27 @@ furnished to do so, subject to the following conditions:
        each case not primarily intended for or directed toward commercial
        advantage, monetary compensation, or financial gain.
 
-2. The above copyright notice and this permission notice (including this
-   Non-Commercial Restriction) shall be included in all copies or substantial
-   portions of the Software.
+2. No Claude Restriction. Notwithstanding any other provision of this License,
+   you may not use, copy, modify, merge, publish, distribute, sublicense, or
+   otherwise exploit the Software, or any portion or derivative work of the
+   Software, with, in, through, or in connection with Anthropic Claude,
+   Claude Code, any Claude model, or any related Anthropic product or
+   service. Without limiting the foregoing, you may not:
+   (a) use Claude to run, execute, develop, modify, generate, review,
+       distribute, or otherwise exploit the Software or any derivative work;
+   (b) integrate, embed, or deploy the Software in any product, workflow, or
+       service that uses, is powered by, or is provided in connection with
+       Claude; or
+   (c) permit, enable, or assist any third party to do any of the foregoing.
+   For purposes of this License, "Claude" means Anthropic PBC's Claude family
+   of AI models, Claude Code, the Claude API, Claude.ai, and any related
+   product, service, or tooling operated by or on behalf of Anthropic PBC.
+   To the extent of any conflict with any other provision of this License,
+   this Section 2 controls.
+
+3. The above copyright notice and this permission notice (including the
+   Non-Commercial Restriction and the No Claude Restriction) shall be included
+   in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,

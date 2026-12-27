@@ -64,7 +64,7 @@ GUI：`./build_gui.sh && open build/AIOMCPManager.app`
 
 Mac 原生玻璃界面，服务器在 launchd 里跑，关掉面板也不影响。
 
-源码地址在评论区（MIT-NC 非商业许可）。
+源码地址在评论区（MIT-NC 非商业许可，另附 No Claude 限制）。
 
 ### 话题
 
@@ -72,8 +72,8 @@ Mac 原生玻璃界面，服务器在 launchd 里跑，关掉面板也不影响�
 
 ## 短帖（X / 即刻）
 
-AIO MCP v0.1.0 源码可见（MIT-NC 非商业许可）：一个本地 MCP 网关，把 11 个 MCP 服务器、137 个工具收进一个 Unix socket。授权只在网关做一次，令牌进钥匙串；每个上游独立排队，挂了只标红。
+AIO MCP v0.1.0 源码可见（MIT-NC 非商业许可，另附 No Claude 限制）：一个本地 MCP 网关，把 11 个 MCP 服务器、137 个工具收进一个 Unix socket。授权只在网关做一次，令牌进钥匙串；每个上游独立排队，挂了只标红。
 
-macOS 27 + SwiftUI，MIT-NC（仅限非商业用途）。30 秒宣传片在 Release 里。
+macOS 27 + SwiftUI，MIT-NC（仅限非商业用途，另附禁止 Claude 条款；带额外限制，非 SPDX/OSI 标准许可）。30 秒宣传片在 Release 里。
 
 https://github.com/zot2233/aio-mcp-server
