@@ -233,4 +233,4 @@ No credential is ever stored in these files: `upstreams.json` only carries refs 
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT-NC (MIT Non-Commercial): non-commercial use only; commercial use requires prior written permission. See [LICENSE](LICENSE).

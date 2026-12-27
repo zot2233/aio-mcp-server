@@ -1,4 +1,5 @@
-MIT License
+MIT Non-Commercial License (MIT-NC)
+(A modified MIT-style license with a non-commercial restriction; not OSI-approved)
 
 Copyright (c) 2026 AIO MCP contributors
 
@@ -9,13 +10,37 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Non-Commercial Restriction. Notwithstanding the permission granted above,
+   the Software may be used, copied, modified, merged, published, distributed,
+   and sublicensed only for Non-Commercial Purposes. Any Commercial Purpose is
+   prohibited. Without limiting the foregoing, you may not sell, rent, or
+   commercially license or distribute the Software or any derivative work.
+   Any sublicense must be granted under the terms of this License. To the
+   extent of any conflict, this Section 1 controls.
+
+   For purposes of this License:
+   (a) "Commercial Purpose" means (i) any use by or on behalf of a for-profit
+       organization in its business operations, or (ii) any use primarily
+       intended for or directed toward commercial advantage, monetary
+       compensation, or financial gain. Examples of Commercial Purposes
+       include selling, renting, or commercially licensing or distributing
+       the Software; incorporating the Software into a product or service
+       offered for a fee or other consideration; and using the Software to
+       generate revenue or provide paid services.
+   (b) "Non-Commercial Purpose" means any purpose that is not a Commercial
+       Purpose, including personal use, academic research and teaching, and
+       use by a non-profit, charitable, or public research organization, in
+       each case not primarily intended for or directed toward commercial
+       advantage, monetary compensation, or financial gain.
+
+2. The above copyright notice and this permission notice (including this
+   Non-Commercial Restriction) shall be included in all copies or substantial
+   portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
