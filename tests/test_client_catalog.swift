@@ -13,7 +13,6 @@ enum ClientCatalogTestMain {
 
     static func main() {
         let visibleCases = [
-            ("claude-code", "claude"),
             ("Grok Build", "grok"),
             ("cursor", "cursor"),
             ("codex", "codex"),
@@ -46,6 +45,8 @@ enum ClientCatalogTestMain {
                       "kimi_cu_js", "Kimi Computer Use", "Kimi 浏览器", "kimi-browser",
                       "aio-mcp-manager", "verify-client",
                       "quest-mcp-adaptor", "mcp-proxy", "claude-code-bridge",
+                      // 许可条款（No Claude）：Claude / Claude Code 不再作为可接入客户端。
+                      "Claude", "Claude Code", "claude-code",
                       "qoder-title-hook", "executor-mcp", "unknown",
                       "Terminal", "iTerm2", "Warp", "wezterm",
                       // 白名单外：脚本名、代理名、未收录产品一律不进下游面板。
@@ -56,6 +57,7 @@ enum ClientCatalogTestMain {
         }
 
         // 白名单只按整词匹配：短品牌词不能命中更长的单词。
+        check(ClientCatalog.match("Claude Code") == nil, "Claude Code is not a recognized client")
         check(ClientCatalog.match("traefik") == nil, "traefik is not Trae")
         check(ClientCatalog.match("publicized") == nil, "publicized is not Zed")
         check(ClientCatalog.match("precursor") == nil, "precursor is not Cursor")

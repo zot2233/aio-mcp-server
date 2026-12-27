@@ -54,7 +54,6 @@ enum IDEIconStyle {
         "xcode": Descriptor(light: "ide-xcode-trim", dark: "ide-xcode-dark-trim", symbol: "hammer.fill"),
         // 暂无官方 PNG 的已知客户端：显式 SF Symbol，不再落回「电脑」通用图标。
         "codebuddy": Descriptor(light: nil, dark: nil, symbol: "sparkles"),
-        "claude": Descriptor(light: nil, dark: nil, symbol: "brain"),
         "grok": Descriptor(light: nil, dark: nil, symbol: "xmark.circle"),
         "cursor": Descriptor(light: nil, dark: nil, symbol: "cursorarrow"),
         "codex": Descriptor(light: nil, dark: nil, symbol: "chevron.left.forwardslash.chevron.right"),

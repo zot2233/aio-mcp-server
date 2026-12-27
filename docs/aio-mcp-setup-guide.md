@@ -1,10 +1,12 @@
-# aio-mcp 接入教程（Claude / WorkBuddy）
+# aio-mcp 接入教程（WorkBuddy）
+
+> 授权提示：本软件采用 MIT-NC 非商业许可并附 No Claude 限制，禁止将本软件用于 Anthropic Claude、Claude Code、Claude 模型及相关服务，也禁止用 Claude 运行、开发、修改或分发本软件。
 
 把本机 aio-mcp 中枢接入 IDE/agent，一次配置即可调用全部 127 个工具（桌面管家 / GitHub / Kimi 浏览器 / 全盘搜索等）。
 
-## 一、Claude Code 添加方式
+## 一、WorkBuddy 添加方式
 
-在项目根目录（或 `~/.claude.json`）建 `.mcp.json`：
+在 `~/.workbuddy/mcp.json` 中写入（若文件已存在，合并进 `mcpServers`，不要覆盖其它条目）：
 
 ```json
 {
@@ -19,15 +21,11 @@
 }
 ```
 
-验证：重启 Claude Code，运行 `/mcp` 应看到 `aio-mcp` 已连接、工具数约 127。
+验证：重启 WorkBuddy，调用 `tools/list` 应看到 `aio-mcp` 已连接、工具数约 127。
 
-## 二、WorkBuddy 添加方式
+## 二、Skill 示例（让 agent 自动用 aio 工具）
 
-`~/.workbuddy/mcp.json` 同样写入上面 `mcpServers.aio-mcp` 一段（若文件已存在，合并进 `mcpServers`，不要覆盖其它条目）。
-
-## 三、Skill 示例（让 agent 自动用 aio 工具）
-
-把下面这段存为 `~/.claude/skills/aio-mcp-router/SKILL.md`（WorkBuddy 放 `~/.workbuddy/skills/`）：
+把下面这段存为 `~/.workbuddy/skills/aio-mcp-router/SKILL.md`：
 
 ```markdown
 ---
@@ -54,7 +52,7 @@ description: 通过 aio-mcp 中枢调用本机上游工具、查日志与排队�
 - 不覆盖 `~/.config/aisandbox/aio-mcp/upstreams.json`，改配置走 admin 接口。
 ```
 
-## 四、常用工具速查
+## 三、常用工具速查
 
 | 目的 | 工具 |
 |---|---|
@@ -78,4 +76,3 @@ description: 通过 aio-mcp 中枢调用本机上游工具、查日志与排队�
 - 这样做的原因：模式与并发上限是强耦合的一对（切 `off` 会把 `max_concurrency` 写成 0，切 `fifo` 写成 1），让用户在界面上来回切容易把已设定的上限冲掉；交给 agent 统一在一次调用里写全，避免这种丢值。
 
 改并发/超时/优先级仍即时写回（`admin/set_queue`），刷新后由 `admin/status` 回填。
-

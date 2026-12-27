@@ -19,7 +19,6 @@ enum ClientCatalog {
         .init(key: "trae", label: "Trae", needles: ["trae"]),
         .init(key: "workbuddy", label: "WorkBuddy", needles: ["workbuddy", "work buddy", "work-buddy", "work_buddy"]),
         .init(key: "codebuddy", label: "CodeBuddy", needles: ["codebuddy", "code buddy", "code-buddy"]),
-        .init(key: "claude", label: "Claude", needles: ["claude"]),
         .init(key: "grok", label: "Grok", needles: ["grok"]),
         .init(key: "cursor", label: "Cursor", needles: ["cursor"]),
         .init(key: "codex", label: "Codex", needles: ["codex"]),

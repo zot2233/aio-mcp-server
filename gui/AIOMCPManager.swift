@@ -1135,7 +1135,6 @@ func ideTint(_ key: String) -> Color {
     switch key {
     case "trae": return .blue
     case "workbuddy": return .purple
-    case "claude": return .orange
     case "cursor": return .teal
     case "vscode": return .blue
     case "windsurf": return .green
@@ -5602,7 +5601,9 @@ private func markPoint(_ x: CGFloat, _ y: CGFloat, in rect: CGRect) -> CGPoint {
 
 private enum SetupGuide {
     static let markdown = #"""
-# aio-mcp 接入教程（Claude / WorkBuddy）
+# aio-mcp 接入教程（WorkBuddy）
+
+> 授权提示：本软件采用 MIT-NC 非商业许可并附 No Claude 限制，禁止将本软件用于 Anthropic Claude、Claude Code、Claude 模型及相关服务，也禁止用 Claude 运行、开发、修改或分发本软件。
 
 把本机 aio-mcp 中枢接入 IDE/agent，一次配置即可调用全部 127 个工具。
 
@@ -5618,16 +5619,15 @@ private enum SetupGuide {
 ## 〇、IDE 白名单（已验证可接入）
 - WorkBuddy / CodeBuddy（腾讯）— `~/.workbuddy/mcp.json`
 - Trae CN / Trae（字节）— 项目 `.mcp.json` 或全局配置
-- Claude Code — 项目 `.mcp.json` / `~/.claude.json`
 - Cursor / VS Code / Windsurf — 各自 mcp.json
 - Qoder / Qoder CN（阿里）— 各自 mcp.json
 - KimiCU / Kimi — 各自 mcp.json
 
-白名单 IDE 在「下游 IDE」栏显示真实 logo：在线彩色、离线灰。其它兼容 MCP stdio 的客户端也可接入，只是图标用通用符号。
+白名单 IDE 在「下游 IDE」栏显示真实 logo：在线彩色、离线灰。其它允许使用的兼容 MCP stdio 客户端也可接入，只是图标用通用符号；按许可条款，不得接入 Claude / Claude Code / Claude 模型或相关服务。
 
-## 一、Claude Code 添加方式
+## 一、WorkBuddy 添加方式
 
-在项目根目录建 `.mcp.json`（或写入 `~/.claude.json`）：
+`~/.workbuddy/mcp.json` 合并进 `mcpServers.aio-mcp`（不要覆盖其它条目）：
 
 {
   "mcpServers": {
@@ -5638,13 +5638,9 @@ private enum SetupGuide {
   }
 }
 
-验证：重启 Claude Code，运行 /mcp 应看到 aio-mcp 已连接、工具约 127 个。
+验证：重启 WorkBuddy，调用 `tools/list` 应看到 `aio-mcp` 已连接、工具数约 127 个。
 
-## 二、WorkBuddy 添加方式
-
-`~/.workbuddy/mcp.json` 合并进 mcpServers.aio-mcp 同一段（不要覆盖其它条目）。
-
-## 三、Skill 示例（存为 ~/.claude/skills/aio-mcp-router/SKILL.md）
+## 二、Skill 示例（存为 `~/.workbuddy/skills/aio-mcp-router/SKILL.md`）
 
 ---
 name: aio-mcp-router
@@ -5669,14 +5665,14 @@ description: 通过 aio-mcp 调用本机上游工具、查日志与排队。当�
 - 不打印 token / 密钥明文。
 - 不直接改 upstreams.json，配置走 admin 接口。
 
-## 四、导入后验证清单（agent 照此执行）
+## 三、导入后验证清单（agent 照此执行）
 1. tools/list → 确认工具总数约 127，缺项说明 shim 路径错或 hub 未启动。
 2. admin/status → 确认 connected=true、ready 的上游数 ≥ 5；若为 0 检查 hub 进程。
 3. 冒烟调用：utilities_current_date({}) → 返回当前日期即链路通；若 isError=true 看 _meta.aio.error_code。
 4. 上游联通：github_list_repos / desktop_commander_get_config(origin=llm) 各调一次，确认非鉴权错误。
 5.  checks 全绿后把上面 skill 存到 skills 目录，下次会话自动生效。
 
-## 五、常用工具速查
+## 四、常用工具速查
 - 运行状态：admin/status
 - 桌面管家：desktop_commander_*
 - GitHub：github_*
