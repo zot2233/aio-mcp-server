@@ -1603,7 +1603,8 @@ final class HubClient: ObservableObject {
     static func timeout(for method: String) -> TimeInterval {
         switch method {
         case "admin/set_enabled", "admin/kill_switch", "admin/remove_upstream",
-             "admin/set_upstream_tools_enabled", "admin/set_tools_enabled":
+             "admin/set_upstream_tools_enabled", "admin/set_tools_enabled",
+             "admin/set_static_token":
             return 45
         case "tools/call":
             return 75
@@ -1762,6 +1763,7 @@ struct ContentView: View {
     @State private var logs: [LogEvent] = []
     @State private var clientCalls: [LogTail.ClientCall] = []
     @State private var showAddMCP = false
+    @State private var showAddAuth = false
     // Downstream 在线判定统一口径：最近一次 tool_call 日志时间戳 + 固定 5 分钟窗口。
     // 整组状态每 1 秒重算一次（活跃排序/亮暗随时更新）；窗口重新激活时立即重算。
     @State private var ideNow = Date()
@@ -1977,6 +1979,13 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
             refresh()
         }
         .sheet(isPresented: $showAddMCP) { AddMCPSheet() }
+        // 2026-12-28：首页「授权」卡「添加授权」表单（选上游 / 自定义名称 + 填凭据）。
+        .sheet(isPresented: $showAddAuth) {
+            AddAuthSheet(client: client,
+                         upstreams: status?.upstreams ?? [],
+                         oauth: status?.oauth ?? [:],
+                         onSaved: { refresh() })
+        }
         // 2026-12-12 用户令：删除必须弹确认，确认后真的移除该 MCP 条目。
         // 2026-12-25：用 presenting 把条目值直接交给按钮闭包——原先按钮里再读
         // pendingDelete，isPresented setter 先置 nil 时会静默 return；删除改走中枢
@@ -2489,7 +2498,8 @@ private static func aggregateDownstreamIDEs(clientCalls: [LogTail.ClientCall],
                               isActive: isHome, statusRevision: lastStatusFingerprint,
                               onRefresh: { done in refresh(completion: done) },
                               onRefreshLogs: { refreshLogs() },
-                              onSelectUpstream: { navigate(to: $0) })
+                              onSelectUpstream: { navigate(to: $0) },
+                              onAddAuth: { showAddAuth = true })
                     .equatable()
                     // 2026-12-07：首页以 opacity 0 常驻内存；窗口尺寸动画期间若跟着每帧
                     // 重排，会占掉动画期主线程的大头。动画中把它钉在动画开始时的尺寸。
@@ -3632,6 +3642,7 @@ struct HomeDashboard: View, Equatable {
     // 点刷新时同步刷新日志表（否则要等 3 秒定时器）。
     let onRefreshLogs: () -> Void
     let onSelectUpstream: (String) -> Void
+    let onAddAuth: () -> Void
 
     /// 2026-12-25 性能：Equatable 忽略闭包身份（父视图每次重算都会新建闭包），
     /// 只看真正驱动首页内容的数据指纹；隐藏期间一律视为相等，不再整页重算。
@@ -4109,7 +4120,16 @@ struct HomeDashboard: View, Equatable {
         let queuedCount = rows.filter { callState($0) == .queued }.count
         let runningCount = rows.filter { callState($0) == .running }.count
         let failedCount = rows.filter { callState($0) == .failed }.count
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3),
+        // 2026-12-28：第四块「授权」卡——已就绪上游数/上游总数与待授权数，
+        // 并带「添加授权」按钮。待授权口径＝未就绪，或 oauth 状态为未授权/需重授权。
+        let upstreams = status?.upstreams ?? []
+        let readyCount = upstreams.filter { $0.ready }.count
+        let authPending = upstreams.filter { up in
+            if !up.ready { return true }
+            let st = status?.oauth[up.name]?.state
+            return st == "unauthorized" || st == "needs_reauth"
+        }.count
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4),
                          spacing: 12) {
             metric(T("metric.queued"), "\(queuedCount)", "hourglass", .orange,
                    id: "aio.home.metric.queued")
@@ -4162,7 +4182,72 @@ struct HomeDashboard: View, Equatable {
                 copyAllIssues()
                 issueLabelIsCopy = false
             }
+            authMetricTile(ready: readyCount, total: upstreams.count, pending: authPending)
         }
+    }
+
+    /// 第四块统计卡「授权」：左半显示（已就绪/上游总数 + 待授权数），右半显示
+    /// 钥匙标签与「添加授权」按钮；沿用其它三卡的液态玻璃与中心对齐。
+    private func authMetricTile(ready: Int, total: Int, pending: Int) -> some View {
+        let tint: Color = pending > 0 ? .orange : .green
+        let ratio = "\(ready)/\(total)"
+        let pendingText = T("auth.pending_n", pending)
+        return HStack(spacing: 0) {
+            VStack(spacing: 2) {
+                Text(ratio)
+                    .font(.system(size: 24, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .contentTransition(.numericText())
+                    .animation(Motion.smooth(0.22), value: ratio)
+                Text(pendingText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(pending > 0 ? Color.orange : Color.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("aio.home.metric.auth")
+            .accessibilityLabel(Text(T("oauth.title")))
+            .accessibilityValue(Text(T("auth.card_a11y", ready, total, pending)))
+            .accessibilityAddTraits(.isStaticText)
+            VStack(spacing: 5) {
+                HStack(spacing: 5) {
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(tint)
+                    Text(T("oauth.title"))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                Button {
+                    onAddAuth()
+                } label: {
+                    Text(T("auth.add"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .contentShape(Capsule())
+                        .glassEffect(.regular.tint(controlActiveState == .key ? Brand.blue : Color.gray).interactive(),
+                                     in: .capsule)
+                }
+                .buttonStyle(.plain)
+                .help(T("auth.add_help"))
+                .accessibilityIdentifier("aio.home.auth.add")
+                .accessibilityLabel(Text(T("auth.add")))
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, minHeight: 74)
+        .glassCard(Radii.statTile)
     }
 
     private func metric(_ title: String, _ value: String,
@@ -5683,6 +5768,254 @@ description: 通过 aio-mcp 调用本机上游工具、查日志与排队。当�
 ---
 生成：aio-mcp 管理端「添加 MCP」内置教程，可直接复制全文。
 """#
+}
+
+/// 首页「授权」卡片的「添加授权」表单：选上游（未就绪的排前面，也可自定义名称），
+/// 填凭据后保存到 AIOMCP 现有凭据机制（钥匙串 aio-mcp/<名称>-access，与 tencent-docs 同一套）。
+/// 保存成功后立即由中枢重查该上游状态，并触发首页刷新。
+private struct AddAuthSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let client: HubClient
+    let upstreams: [UpstreamInfo]
+    let oauth: [String: OAuthState]
+    let onSaved: () -> Void
+
+    private static let customTag = "__custom__"
+
+    @State private var selection = ""
+    @State private var customName = ""
+    @State private var token = ""
+    @State private var message = ""
+    @State private var isError = false
+    @State private var saving = false
+    @State private var didInit = false
+
+    /// 未就绪的排前面，同组保持服务端顺序。
+    private var sortedUpstreams: [UpstreamInfo] {
+        upstreams.filter { !$0.ready } + upstreams.filter { $0.ready }
+    }
+
+    private var targetName: String {
+        selection == Self.customTag
+            ? customName.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selection
+    }
+
+    private var targetLabel: String {
+        if selection == Self.customTag {
+            return targetName.isEmpty ? T("auth.custom_option") : targetName
+        }
+        return upstreams.first(where: { $0.name == selection })?.displayLabel ?? selection
+    }
+
+    private var selectedUpstream: UpstreamInfo? {
+        upstreams.first(where: { $0.name == selection })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Brand.blue)
+                Text(T("auth.add_title"))
+                    .font(.title3.weight(.semibold))
+                    .accessibilityIdentifier("aio.authsheet.title")
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark").font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.glass)
+                .accessibilityIdentifier("aio.authsheet.close")
+                .accessibilityLabel(Text(T("close")))
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(T("auth.upstream_label"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(sortedUpstreams, id: \.name) { up in
+                            optionRow(name: up.name, label: up.displayLabel,
+                                      ready: up.ready, selected: selection == up.name,
+                                      idSuffix: up.name)
+                        }
+                        optionRow(name: Self.customTag, label: T("auth.custom_option"),
+                                  ready: nil, selected: selection == Self.customTag,
+                                  idSuffix: "custom")
+                    }
+                    .padding(4)
+                }
+                .scrollIndicators(.hidden)
+                .frame(height: 172)
+                .background(Color.primary.opacity(0.05),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.6))
+                if selection == Self.customTag {
+                    TextField(T("auth.custom_placeholder"), text: $customName)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(Color.primary.opacity(0.05),
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .accessibilityIdentifier("aio.authsheet.custom")
+                        .accessibilityLabel(Text(T("auth.custom_placeholder")))
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(T("auth.token_label"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                SecureField(T("auth.token_placeholder"), text: $token)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(Color.primary.opacity(0.05),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.6))
+                    .onSubmit { save() }
+                    .accessibilityIdentifier("aio.authsheet.token")
+                    .accessibilityLabel(Text(T("auth.token_label")))
+                Text(T("auth.token_hint", targetName.isEmpty ? "…" : targetName))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !message.isEmpty {
+                Text(message)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(isError ? Color.orange : Color.green)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("aio.authsheet.message")
+            }
+            HStack(spacing: 10) {
+                Spacer()
+                Button(T("cancel")) { dismiss() }
+                    .buttonStyle(.glass)
+                    .accessibilityIdentifier("aio.authsheet.cancel")
+                Button {
+                    save()
+                } label: {
+                    Text(T("auth.save"))
+                }
+                .buttonStyle(.glassProminent)
+                .tint(Brand.blue)
+                .disabled(saving)
+                .accessibilityIdentifier("aio.authsheet.save")
+                .accessibilityLabel(Text(T("auth.save")))
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .onAppear {
+            guard !didInit else { return }
+            didInit = true
+            selection = sortedUpstreams.first?.name ?? Self.customTag
+        }
+    }
+
+    private func optionRow(name: String, label: String, ready: Bool?,
+                           selected: Bool, idSuffix: String) -> some View {
+        Button {
+            selection = name
+            message = ""
+            isError = false
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .font(.system(size: 13))
+                    .foregroundStyle(selected ? Brand.blue : Color.secondary)
+                Text(label)
+                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                if let ready {
+                    Text(ready ? T("state.ready") : T("state.not_ready"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(ready ? Color.green : Color.orange)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? Brand.selectionFill : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("aio.authsheet.upstream.\(idSuffix)")
+        .accessibilityLabel(Text(label))
+        .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
+    }
+
+    private func save() {
+        guard !saving else { return }
+        let name = targetName
+        let secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty {
+            message = selection == Self.customTag ? T("auth.invalid_name") : T("auth.invalid_target")
+            isError = true
+            return
+        }
+        if selection == Self.customTag, !Self.validCustomName(name) {
+            message = T("auth.invalid_name")
+            isError = true
+            return
+        }
+        if secret.isEmpty {
+            message = T("auth.empty_token")
+            isError = true
+            return
+        }
+        saving = true
+        isError = false
+        message = T("auth.saving")
+        let label = targetLabel
+        client.call("admin/set_static_token", ["upstream": name, "token": secret]) { resp in
+            saving = false
+            if let err = resp["error"] {
+                message = T("auth.save_failed", errorMessage(err))
+                isError = true
+                return
+            }
+            guard let result = resp["result"] as? [String: Any] else {
+                message = T("auth.save_failed", T("no_data"))
+                isError = true
+                return
+            }
+            token = ""
+            onSaved()
+            let matched = result["matched"] as? Bool ?? false
+            if matched {
+                let ready = (result["status"] as? [String: Any])?["ready"] as? Bool ?? false
+                message = T(ready ? "auth.saved_ready" : "auth.saved_not_ready", label)
+                isError = !ready
+            } else {
+                message = T("auth.saved_custom", label)
+                isError = false
+            }
+            // 上游重连/重启可能稍后才就绪：1 秒后再拉一次状态。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { onSaved() }
+        }
+    }
+
+    private func errorMessage(_ err: Any) -> String {
+        if let d = err as? [String: Any], let m = d["message"] as? String { return m }
+        if let s = err as? String { return s }
+        return T("no_data")
+    }
+
+    private static func validCustomName(_ name: String) -> Bool {
+        guard (1...64).contains(name.count) else { return false }
+        let allowed = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        return name.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
 }
 
 private struct AddMCPSheet: View {

@@ -4562,7 +4562,7 @@ class AioServer:
                     "admin/tool_switches", "admin/set_tool_enabled",
                     "admin/set_tools_enabled", "admin/set_upstream_tools_enabled",
                     "admin/set_tool_limit", "admin/set_error_policy", "admin/kill_switch",
-                    "admin/remove_upstream",
+                    "admin/remove_upstream", "admin/set_static_token",
                 }
                 if method in config_write_methods:
                     with self._get_config_lock():
@@ -5533,6 +5533,65 @@ class AioServer:
                 "reason": "用户取消授权", "at": time.time()}
             self.logger.log(f"admin oauth_cancel provider={up.raw_name} pending={was}")
             return self._upstream_status(up)
+        if method == "admin/set_static_token":
+            # 2026-12-28：面板「添加授权」入口——手工写入长期凭据，落入与
+            # GitHub / 腾讯文档相同的钥匙串条目 aio-mcp/<provider>-access 与
+            # oauth_records static 记录（不新造存储）。令牌明文不写日志、不回显。
+            raw_arg = params.get("upstream")
+            if raw_arg is None:
+                raw_arg = params.get("provider")
+            if raw_arg is None:
+                raw_arg = params.get("name")
+            if not isinstance(raw_arg, str) or not raw_arg.strip():
+                raise ValueError("upstream is required")
+            token = params.get("token")
+            if not isinstance(token, str) or not token.strip():
+                raise ValueError("token is required")
+            name = raw_arg.strip()
+            up = None
+            try:
+                up = self._find_upstream(name)
+            except ValueError:
+                up = None
+            if up is not None:
+                provider = up.raw_name
+            else:
+                # 自定义名称：只允许安全字符，避免污染 oauth_records 键与钥匙串账号。
+                if len(name) > 64 or not re.match(r"^[A-Za-z0-9._-]+$", name):
+                    raise ValueError("invalid provider name")
+                provider = name
+            scopes = params.get("scopes")
+            if scopes is not None and not isinstance(scopes, list):
+                raise ValueError("scopes must be a list")
+            auth_status = self.oauth.set_static_token(provider, token, scopes=scopes)
+            result = {"provider": provider, "auth": auth_status,
+                      "matched": up is not None}
+            if up is not None:
+                self.auth_intent.pop(up.raw_name, None)
+                self.auth_failures.pop(up.raw_name, None)
+                if up.enabled and not self.kill_switch:
+                    if up.ready and getattr(up, "busy", False):
+                        # 在途调用中不打断：交给既有异步重试链稍后重载。
+                        recheck = {"ok": False, "enable_requested": False,
+                                   "deferred_busy": True,
+                                   "retry_scheduled": bool(up.retry_async())}
+                    else:
+                        # 与 OAuth 回调同一条重载路径：清鉴权失效标记并立即
+                        # 重新握手/重启进程，让新令牌当场生效并复检状态。
+                        recheck = self._finish_oauth_reload(up.raw_name)
+                else:
+                    recheck = {"ok": False, "enable_requested": False,
+                               "skipped": "upstream_disabled_or_kill_switch"}
+                result["upstream"] = up.name
+                result["recheck"] = recheck
+                result["status"] = self._upstream_status(up)
+                self.logger.log(
+                    f"admin set_static_token up={up.name} matched=True "
+                    f"recheck_ok={bool(recheck.get('ok'))} ready={up.ready}")
+            else:
+                self.logger.log(
+                    f"admin set_static_token provider={provider} matched=False")
+            return result
         if method == "admin/remove_upstream":
             raw_arg = params.get("upstream")
             if raw_arg is None:
