@@ -1,8 +1,8 @@
 # AIO MCP — Local MCP Gateway, Aggregator & Manager for macOS
 
-**One MCP server for all your MCP servers — local-first, 393 tools, native SwiftUI manager.**
+**One MCP server for all your MCP servers — local-first, 657 tools (measured 2027-01-02), native SwiftUI manager.**
 
-AIO MCP is a local-first MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one Unix-socket endpoint, merges their tools (393 with this repo's default upstream set), and exposes them to MiniMax, ZCode, Trae CN, Qoder CN, WorkBuddy, Doubao and any other MCP client allowed by the [License](LICENSE) — not for use with Claude or Claude Code. Unlike cloud MCP gateways or Go-based all-in-one servers, AIO MCP keeps credentials on-device (macOS Keychain), applies per-upstream queue policies and mutex groups, and ships a native SwiftUI MCP manager with liquid-glass UI, OAuth 2.1 + PKCE, structured JSONL logs, and live tool inventory — all in one place.
+AIO MCP is a local-first MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one Unix-socket endpoint, merges their tools (657 measured on 2027-01-02 with 11 upstreams connected), and exposes them to MiniMax, ZCode, Trae CN, Qoder CN, WorkBuddy, Doubao and any other MCP client allowed by the [License](LICENSE) — not for use with Claude or Claude Code. Unlike cloud MCP gateways or Go-based all-in-one servers, AIO MCP keeps credentials on-device (macOS Keychain), applies per-upstream queue policies and mutex groups, and ships a native SwiftUI MCP manager with liquid-glass UI, OAuth 2.1 + PKCE, structured JSONL logs, and live tool inventory — all in one place.
 
 ## Demo
 
@@ -18,7 +18,8 @@ Most MCP clients want their own server entries, their own credentials and their 
 
 ## Features
 
-- **MCP gateway / aggregator**: merges `tools/list` from every upstream; name conflicts get a stable prefix and a recorded mapping. The default install exposes **393 tools**: 350 upstream, 39 process and 4 native (`aio_cancel`, `aio_task_status`, `aio_task_result`, `aio_queue_stats`). Every discovery is snapshotted to `tool_manifest.json` next to the config, so `tools/list` stays complete while upstreams are still starting after a hub restart (until each upstream is ready its tools are listed with `_meta.upstream_ready=false`, and calls answer `UPSTREAM_NOT_READY`, retryable).
+- **MCP gateway / aggregator**: merges `tools/list` from every upstream; name conflicts get a stable prefix and a recorded mapping. The reference setup (11 upstreams connected) exposes **657 tools**: 614 upstream, 39 process and 4 native (`aio_cancel`, `aio_task_status`, `aio_task_result`, `aio_queue_stats`). Every discovery is snapshotted to `tool_manifest.json` next to the config, so `tools/list` stays complete while upstreams are still starting after a hub restart (until each upstream is ready its tools are listed with `_meta.upstream_ready=false`, and calls answer `UPSTREAM_NOT_READY`, retryable).
+  > 截至 2027-01-02 实测（measured 2027-01-02）：11 个上游 614（GitHub 46 · Kimi 浏览器 2 · Motrix 9 · Pandoc 1 · SOP 修复 1 · 会话中枢 4 · 全盘搜索 1 · 密钥管家 2 · 快捷指令 2 · 桌面管家 25 · 腾讯文档 521）＋ 39 进程工具 ＋ 4 原生功能 ＝ 657。工具总数随接入的上游变化。
 - **MCP proxy with queue policies**: per-upstream `off`, `fifo` or `limit` with configurable concurrency, timeout and priority.
 - **Local-first auth**: IDE connects over a Unix domain socket (directory `700`, socket `600`, kernel peer-uid check). No token in IDE config.
 - **OAuth 2.1 + PKCE**: the hub is the OAuth client. Authorization-code with loopback callback, refresh tokens in the macOS Keychain, automatic refresh before expiry.
