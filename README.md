@@ -1,16 +1,16 @@
 # AIO MCP — Local MCP Gateway, Aggregator & Manager for macOS
 
-**One MCP server for all your MCP servers — local-first, 131 tools, native SwiftUI manager.**
+**One MCP server for all your MCP servers — local-first, 393 tools, native SwiftUI manager.**
 
-AIO MCP is a local-first MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one Unix-socket endpoint, merges their tools (131 with this repo's default upstream set), and exposes them to Claude, Cursor, Trae, Qoder, WorkBuddy and any other MCP client. Unlike cloud MCP gateways or Go-based all-in-one servers, AIO MCP keeps credentials on-device (macOS Keychain), applies per-upstream queue policies and mutex groups, and ships a native SwiftUI MCP manager with liquid-glass UI, OAuth 2.1 + PKCE, structured JSONL logs, and live tool inventory — all in one place.
+AIO MCP is a local-first MCP gateway, MCP proxy, MCP aggregator and MCP hub for macOS. It runs every MCP server you already use behind one Unix-socket endpoint, merges their tools (393 with this repo's default upstream set), and exposes them to MiniMax, ZCode, Trae CN, Qoder CN, WorkBuddy, Doubao and any other MCP client allowed by the [License](LICENSE) — not for use with Claude or Claude Code. Unlike cloud MCP gateways or Go-based all-in-one servers, AIO MCP keeps credentials on-device (macOS Keychain), applies per-upstream queue policies and mutex groups, and ships a native SwiftUI MCP manager with liquid-glass UI, OAuth 2.1 + PKCE, structured JSONL logs, and live tool inventory — all in one place.
 
 ## Demo
 
 ![AIO MCP manager: upstream queue policy, enable switch and per-tool concurrency](docs/screenshots/aio-manager.png)
 
-[![30-second 4K promo](promo/social-preview.png)](https://github.com/zot2233/aio-mcp-server/releases/download/v0.1.0/aio-promo-4k.mp4)
+[![30-second 16:9 promo](promo/social-preview-16x9.png)](https://github.com/zot2233/aio-mcp-server/releases/download/v0.1.3/aiomcp-v0.1.3-16x9-master.mp4)
 
-▶ 点击封面观看 30 秒 4K 竖屏宣传片（字幕烧录）；轻版 1080×1920 见 [v0.1.0 release](https://github.com/zot2233/aio-mcp-server/releases/tag/v0.1.0)。
+▶ 点击封面观看 30 秒 1920×1080 横屏宣传片（16:9 桌面场景 · 字幕烧录 · 有声）；轻版 1.6 MB 与字幕见 [v0.1.3 release](https://github.com/zot2233/aio-mcp-server/releases/tag/v0.1.3)。竖屏 9:16 旧版仍保留在 [v0.1.0 release](https://github.com/zot2233/aio-mcp-server/releases/tag/v0.1.0)。
 
 ## Why
 
@@ -18,7 +18,7 @@ Most MCP clients want their own server entries, their own credentials and their 
 
 ## Features
 
-- **MCP gateway / aggregator**: merges `tools/list` from every upstream; name conflicts get a stable prefix and a recorded mapping. The default install exposes **131 tools**: 88 upstream, 39 process and 4 native (`aio_cancel`, `aio_task_status`, `aio_task_result`, `aio_queue_stats`). Every discovery is snapshotted to `tool_manifest.json` next to the config, so `tools/list` stays complete while upstreams are still starting after a hub restart (until each upstream is ready its tools are listed with `_meta.upstream_ready=false`, and calls answer `UPSTREAM_NOT_READY`, retryable).
+- **MCP gateway / aggregator**: merges `tools/list` from every upstream; name conflicts get a stable prefix and a recorded mapping. The default install exposes **393 tools**: 350 upstream, 39 process and 4 native (`aio_cancel`, `aio_task_status`, `aio_task_result`, `aio_queue_stats`). Every discovery is snapshotted to `tool_manifest.json` next to the config, so `tools/list` stays complete while upstreams are still starting after a hub restart (until each upstream is ready its tools are listed with `_meta.upstream_ready=false`, and calls answer `UPSTREAM_NOT_READY`, retryable).
 - **MCP proxy with queue policies**: per-upstream `off`, `fifo` or `limit` with configurable concurrency, timeout and priority.
 - **Local-first auth**: IDE connects over a Unix domain socket (directory `700`, socket `600`, kernel peer-uid check). No token in IDE config.
 - **OAuth 2.1 + PKCE**: the hub is the OAuth client. Authorization-code with loopback callback, refresh tokens in the macOS Keychain, automatic refresh before expiry.
@@ -233,4 +233,7 @@ No credential is ever stored in these files: `upstreams.json` only carries refs 
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT-NC (non-commercial) with a No Claude restriction. See [LICENSE](LICENSE).
+
+- **Non-Commercial Restriction**: the Software may be used, copied, modified, merged, published, distributed, and sublicensed only for Non-Commercial Purposes; any Commercial Purpose is prohibited.
+- **No Claude Restriction**: you may not use, copy, modify, merge, publish, distribute, sublicense, or otherwise exploit the Software with, in, through, or in connection with Anthropic Claude, Claude Code, any Claude model, or any related Anthropic product or service.
